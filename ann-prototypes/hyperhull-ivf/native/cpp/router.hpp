@@ -129,9 +129,9 @@ class Router {
     void route_block_z(const float* z_block, const float* resid_block, size_t count, Scratch& s, QueryStats* stats) const;
     void build_graph_impl(size_t k, const SearchParams& params, const float* z, const float* resid_q,
                           size_t n_threads, bool reverse_edges);
-    // graph_ = best k of each row's found edges (n_vectors × found_k; rows < 0 or self are skipped)
-    // [+ reverse edges], deterministic and thread-count invariant
-    void merge_graph(size_t k, const float* dist, const int64_t* rows, size_t found_k, size_t n_threads,
+    // graph_ = best k of each row's found edges (n_vectors × found_k; empty slots or self are skipped)
+    // [+ reverse edges], deterministic and thread-count invariant; consumes the candidate buffers
+    void merge_graph(size_t k, std::vector<float> dist, std::vector<uint32_t> rows, size_t found_k, size_t n_threads,
                      bool reverse_edges);
     void build_layout();
     void finish_query(const float* q, size_t slot, const SearchParams& p, Scratch& s, float* out_dist,

@@ -309,5 +309,8 @@ reordered `vectors_f16` (303 MB) = 1.52 GB, matching the measured +1.55 GB. The 
   (seed 43) at GloVe-100k, 0.7698 → 0.7687 at 1.18M; frontier within noise. The non-stream path stays bit-identical.
 - GloVe-1.18M build overhead: no graph 1,059 → **562 MB** (FAISS 548; build peak 891 vs FAISS 1,051), build s
   5.64 → 6.44 (ABBA means, +14%); with graph 1,060 → 983 MB, graph stage no measurable change (paired runs both ways).
-- With a graph the peak is now the graph scratch (~535 MB at 1.18M: rows int64 161, rev 151, dist 80, graph 76,
-  stats 47 MB).
+- Graph scratch (was ~535 MB at 1.18M: rows int64 161, rev 151, dist 80, graph 76, stats 47 MB): self-search writes
+  uint32 rows (`kNoRow` = empty) with per-block stats, reverse edges are 4 B candidate positions (distance and source
+  row derive from them), and the merge writes each row's edges into its own candidate slot, then compacts to n × k.
+  Bit-identical (graph + search hashes on f16/f32, z/re-projected/streaming paths). Graph-build overhead: GloVe-1.18M
+  983 → **790 MB**, DBpedia-305k 1,417 → 1,362 MB (z 313 + vectors 939 dominate); graph s unchanged (25.9 s).

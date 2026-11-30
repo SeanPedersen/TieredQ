@@ -2,6 +2,7 @@
 #include "router.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -24,6 +25,7 @@ using Clock = std::chrono::steady_clock;
 using Scored = std::pair<float, uint32_t>;
 constexpr uint32_t kExpandedBit = uint32_t{1} << 31;
 constexpr uint32_t kRowMask = kExpandedBit - 1;
+constexpr uint32_t kNoRow = std::numeric_limits<uint32_t>::max();  // graph candidate slot without a row
 
 // Per-thread buffers; scores and ids are kept as separate contiguous arrays for the selector.
 struct Scratch {
@@ -1362,101 +1364,104 @@ void Router::build_graph_impl(size_t k, const SearchParams& params, const float*
     SearchParams p = params;
     p.k = k + 1, p.rows = true;
     if (graph_k_ == 0) p.hops = 0;
-    const size_t n = ix_.n_vectors;
+    const size_t n = ix_.n_vectors, dim = ix_.dim;
+    const bool from_z = pre_z != nullptr && pre_resid != nullptr, is_f16 = ix_.vectors_f16 != nullptr;
+    // each row's self-search result, compacted to uint32 rows (kNoRow = empty slot)
     std::vector<float> dist(n * p.k);
-    std::vector<int64_t> rows(n * p.k);
-    std::vector<QueryStats> stats(n);
-    if (pre_z != nullptr && pre_resid != nullptr) {
-        auto work_z = [&](size_t begin, size_t end) {
-            Scratch& s = scratch();
-            if (ix_.vectors_f16 != nullptr) s.q_f32.resize(ix_.dim);
-            for (size_t first = begin; first < end; first += kQueryBlock) {
-                const size_t count = std::min(kQueryBlock, end - first);
-                route_block_z(pre_z + first * ix_.pca_dims, pre_resid + first, count, s, stats.data() + first);
-                for (size_t j = 0; j < count; ++j) {
-                    const size_t i = first + j;
-                    const float* q = ix_.vectors;
-                    if (ix_.vectors_f16 != nullptr) {
-                        f16_to_f32(ix_.vectors_f16 + i * ix_.dim, ix_.dim, s.q_f32.data());
-                        q = s.q_f32.data();
-                    } else {
-                        q = ix_.vectors + i * ix_.dim;
-                    }
-                    finish_query(q, j, p, s, dist.data() + i * p.k, rows.data() + i * p.k, stats[i]);
-                }
+    std::vector<uint32_t> rows(n * p.k);
+    auto work = [&](size_t begin, size_t end) {
+        Scratch& s = scratch();
+        std::array<QueryStats, kQueryBlock> block_stats{};
+        std::vector<int64_t> found(p.k);
+        std::vector<float> row_f32(is_f16 ? dim : 0);
+        if (is_f16 && !from_z) s.q_f32.resize(kQueryBlock * dim);
+        for (size_t first = begin; first < end; first += kQueryBlock) {
+            const size_t count = std::min(kQueryBlock, end - first);
+            if (from_z) {
+                route_block_z(pre_z + first * ix_.pca_dims, pre_resid + first, count, s, block_stats.data());
+            } else if (is_f16) {
+                f16_to_f32(ix_.vectors_f16 + first * dim, count * dim, s.q_f32.data());
+                route_block(s.q_f32.data(), count, s, block_stats.data());
+            } else {
+                route_block(ix_.vectors + first * dim, count, s, block_stats.data());
             }
-        };
-        parallel_rows(n, n_threads, work_z);
-    } else if (ix_.vectors_f16 != nullptr) {
-        auto work_f16 = [&](size_t begin, size_t end) {
-            Scratch& s = scratch();
-            s.q_f32.resize(kQueryBlock * ix_.dim);
-            for (size_t first = begin; first < end; first += kQueryBlock) {
-                const size_t count = std::min(kQueryBlock, end - first);
-                f16_to_f32(ix_.vectors_f16 + first * ix_.dim, count * ix_.dim, s.q_f32.data());
-                route_block(s.q_f32.data(), count, s, stats.data() + first);
-                for (size_t j = 0; j < count; ++j) {
-                    const size_t i = first + j;
-                    finish_query(s.q_f32.data() + j * ix_.dim, j, p, s, dist.data() + i * p.k, rows.data() + i * p.k, stats[i]);
+            for (size_t j = 0; j < count; ++j) {
+                const size_t i = first + j;
+                const float* q = nullptr;
+                if (!is_f16) {
+                    q = ix_.vectors + i * dim;
+                } else if (from_z) {
+                    f16_to_f32(ix_.vectors_f16 + i * dim, dim, row_f32.data());
+                    q = row_f32.data();
+                } else {
+                    q = s.q_f32.data() + j * dim;
                 }
+                finish_query(q, j, p, s, dist.data() + i * p.k, found.data(), block_stats[j]);
+                uint32_t* out = rows.data() + i * p.k;
+                for (size_t t = 0; t < p.k; ++t) out[t] = found[t] < 0 ? kNoRow : static_cast<uint32_t>(found[t]);
             }
-        };
-        parallel_rows(n, n_threads, work_f16);
-    } else {
-        search_batch(ix_.vectors, n, p, n_threads, dist.data(), rows.data(), stats.data());
-    }
-    merge_graph(k, dist.data(), rows.data(), p.k, n_threads, reverse_edges);
+        }
+    };
+    parallel_rows(n, n_threads, work);
+    merge_graph(k, std::move(dist), std::move(rows), p.k, n_threads, reverse_edges);
 }
 
-void Router::merge_graph(size_t k, const float* dist, const int64_t* rows, size_t found_k, size_t n_threads,
-                         bool reverse_edges) {
+void Router::merge_graph(size_t k, std::vector<float> dist, std::vector<uint32_t> rows, size_t found_k,
+                         size_t n_threads, bool reverse_edges) {
     const size_t n = ix_.n_vectors;
-    auto valid = [&](size_t r, size_t j) { return rows[r * found_k + j] >= 0 && static_cast<size_t>(rows[r * found_k + j]) != r; };
+    if (n * found_k >= kNoRow) throw std::length_error("merge_graph: n × found_k must fit uint32 positions");
+    auto valid = [&](size_t pos, size_t r) { return rows[pos] != kNoRow && rows[pos] != r; };
 
-    // Parallel CSR reverse edges (r found c ⇒ candidate r for c, same distance); merge sorts per row
-    // so output is 100% deterministic and thread-count invariant.
-    std::vector<size_t> rev_begin(n + 1, 0);
-    std::vector<Scored> rev;
+    // Reverse edges as CSR of candidate positions pos = r·found_k + j (r found c ⇒ candidate r for c at the same
+    // distance; both derive from pos). The merge sorts per row, so output is deterministic and thread-count invariant.
+    std::vector<uint32_t> rev_begin(n + 1, 0), rev;
     if (reverse_edges) {
         std::vector<std::atomic<uint32_t>> deg(n);
         for (size_t r = 0; r < n; ++r) deg[r].store(0, std::memory_order_relaxed);
         parallel_rows(n, n_threads, [&](size_t b, size_t e) {
             for (size_t r = b; r < e; ++r)
                 for (size_t j = 0; j < found_k; ++j)
-                    if (valid(r, j)) deg[static_cast<size_t>(rows[r * found_k + j])].fetch_add(1, std::memory_order_relaxed);
+                    if (valid(r * found_k + j, r)) deg[rows[r * found_k + j]].fetch_add(1, std::memory_order_relaxed);
         });
         for (size_t r = 0; r < n; ++r) rev_begin[r + 1] = rev_begin[r] + deg[r].load(std::memory_order_relaxed);
         rev.resize(rev_begin[n]);
-        std::vector<std::atomic<size_t>> at(n);
-        for (size_t r = 0; r < n; ++r) at[r].store(rev_begin[r], std::memory_order_relaxed);
+        for (size_t r = 0; r < n; ++r) deg[r].store(rev_begin[r], std::memory_order_relaxed);
         parallel_rows(n, n_threads, [&](size_t b, size_t e) {
             for (size_t r = b; r < e; ++r)
-                for (size_t j = 0; j < found_k; ++j)
-                    if (valid(r, j)) {
-                        const size_t c = static_cast<size_t>(rows[r * found_k + j]);
-                        rev[at[c].fetch_add(1, std::memory_order_relaxed)] = {dist[r * found_k + j], static_cast<uint32_t>(r)};
-                    }
+                for (size_t j = 0; j < found_k; ++j) {
+                    const size_t pos = r * found_k + j;
+                    if (valid(pos, r)) rev[deg[rows[pos]].fetch_add(1, std::memory_order_relaxed)] = static_cast<uint32_t>(pos);
+                }
         });
     }
-    graph_.assign(n * k, 0);
+    // Row r's merged edges overwrite its own candidate slot: only row r reads its forward candidates, and reverse
+    // edges read dist (never rows).
     auto merge = [&](size_t begin, size_t end) {
         std::vector<Scored> cand;
         for (size_t r = begin; r < end; ++r) {
             cand.clear();
+            uint32_t* slot = rows.data() + r * found_k;
             for (size_t j = 0; j < found_k; ++j)
-                if (valid(r, j)) cand.emplace_back(dist[r * found_k + j], static_cast<uint32_t>(rows[r * found_k + j]));
-            if (reverse_edges)
-                cand.insert(cand.end(), rev.begin() + static_cast<std::ptrdiff_t>(rev_begin[r]),
-                            rev.begin() + static_cast<std::ptrdiff_t>(rev_begin[r + 1]));
+                if (valid(r * found_k + j, r)) cand.emplace_back(dist[r * found_k + j], slot[j]);
+            for (uint32_t e = rev_begin[r]; e < rev_begin[r + 1]; ++e)
+                cand.emplace_back(dist[rev[e]], static_cast<uint32_t>(rev[e] / found_k));
             std::sort(cand.begin(), cand.end());
-            uint32_t* out = graph_.data() + r * k;
             size_t filled = 0;
             for (size_t i = 0; i < cand.size() && filled < k; ++i)
-                if (std::find(out, out + filled, cand[i].second) == out + filled) out[filled++] = cand[i].second;
-            for (; filled < k; ++filled) out[filled] = static_cast<uint32_t>(r);  // self: always already seen
+                if (std::find(slot, slot + filled, cand[i].second) == slot + filled) slot[filled++] = cand[i].second;
+            for (; filled < k; ++filled) slot[filled] = static_cast<uint32_t>(r);  // self: always already seen
         }
     };
     parallel_rows(n, n_threads, merge);
+    rev = {};
+    dist = {};
+    rev_begin = {};
+    // compact the n × found_k slots to n × k (forward copy: destination never passes its source)
+    for (size_t r = 1; r < n && found_k != k; ++r)
+        std::copy_n(rows.data() + r * found_k, k, rows.data() + r * k);
+    rows.resize(n * k);
+    rows.shrink_to_fit();
+    graph_ = std::move(rows);
     graph_k_ = k;
 }
 
@@ -1464,7 +1469,7 @@ void Router::build_graph_from_candidates(size_t k, const uint32_t* candidates, s
                                          bool reverse_edges) {
     const size_t n = ix_.n_vectors;
     std::vector<float> dist(n * k, 0.0f);
-    std::vector<int64_t> rows(n * k, -1);
+    std::vector<uint32_t> rows(n * k, kNoRow);
     parallel_rows(n, n_threads, [&](size_t begin, size_t end) {
         std::vector<Scored> scored;
         std::vector<uint32_t> valid_rows;
@@ -1486,7 +1491,7 @@ void Router::build_graph_from_candidates(size_t k, const uint32_t* candidates, s
             }
         }
     });
-    merge_graph(k, dist.data(), rows.data(), k, n_threads, reverse_edges);
+    merge_graph(k, std::move(dist), std::move(rows), k, n_threads, reverse_edges);
 }
 
 void Router::refine_graph(size_t fanout, size_t n_threads) {

@@ -18,9 +18,8 @@ Paste into a new Claude Code session in `ann-prototypes/hyperhull-ivf`. Read `CL
 - In zsh, run command sequences through a shell function, not `$VAR` (no word splitting).
 
 ## Steps (smallest decisive first)
-1. **Build RAM: graph scratch.** Streaming z is done (GloVe-1.18M no-graph overhead 1,059 → 562 MB, FAISS 548).
-   With a graph the peak is the self-search scratch (~535 MB): rows int64 → uint32, drop the per-row stats array,
-   free candidate buffers before the merge allocates reverse edges.
+1. **Build RAM (done 2026-11-30):** GloVe-1.18M build overhead no graph 1,551 → 562 MB, graph 1,561 → 790 MB
+   (FAISS 548). Left: DBpedia graph builds hold z (313 MB, re-projection +55% graph time at 1536-d) + vectors.
 2. **Attach-later design** (serve the `graph_k=0` index, build the graph in the background):
    - `set_graph` mutates `graph_` without synchronisation: swap an immutable graph via an atomic pointer
      (searches read the pointer once per query), or gate on a published `graph_k_`.
