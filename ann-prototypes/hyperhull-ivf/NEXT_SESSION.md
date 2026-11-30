@@ -7,7 +7,7 @@ Paste into a new Claude Code session in `ann-prototypes/hyperhull-ivf`. Read `CL
 - `graph_k=0` builds faster at full scale (GloVe-1.18M 29–32 → 5.2–5.5 s, 5.5–6×; DBpedia-305k 10.9 → 6.8 s, 1.6×)
   and costs latency at a fixed recall (GloVe +36–44%; DBpedia +15–19% at R .90, +46–58% at .95/.99; SIFT-100k 2–3×).
 - DBpedia: no-graph beats FAISS PQ192x4fs on build, RAM and latency. GloVe: FAISS PQ50x4fs wins peak build RAM
-  (1.05 vs 1.88 GB; HyperHull's builder adds ~1.55 GB above its input, independent of the graph) and latency.
+  (1.05 vs 1.39 GB after the z fixes; builder overhead 1,059 vs 548 MB) and latency.
 - Graph stays the default; `graph_k=0` is the fast-build mode. Cheap graph params are dominated: do not retry.
 
 ## Hardware
@@ -18,10 +18,10 @@ Paste into a new Claude Code session in `ann-prototypes/hyperhull-ivf`. Read `CL
 - In zsh, run command sequences through a shell function, not `$VAR` (no word splitting).
 
 ## Steps (smallest decisive first)
-1. **Build RAM overhead (~1.55 GB above input on GloVe-1.18M and DBpedia-305k, graph or not; FAISS adds 548 MB on
-   GloVe).** `bench_fair.py` now reports input / build peak / build extra separately (harness copies excluded). Find
-   the builder stage that sets the peak: sample VmRSS per `FastBuild` stage (projection slabs, z, e-means scratch,
-   reorder, quantize, ctor). Suspects: z (n·pca_dims·4 B = 606 MB GloVe) coexisting with reordered z / codes.
+1. **Build RAM: stream z.** Cause found (CLAUDE.md "Build RAM"): z + z_ordered + reordered vectors at the reorder
+   step. In-place permutation + early z release cut GloVe-1.18M build overhead 1,551 → 1,059 MB (FAISS 548).
+   Remaining: the full fp32 z (606 MB). Never materialise it: coarse-assign per projected slab, project each coarse
+   list for fine e-means, project reordered slabs for the sketch codes. Judge on build overhead and build s.
 2. **Attach-later design** (serve the `graph_k=0` index, build the graph in the background):
    - `set_graph` mutates `graph_` without synchronisation: swap an immutable graph via an atomic pointer
      (searches read the pointer once per query), or gate on a published `graph_k_`.

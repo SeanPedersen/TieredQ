@@ -341,7 +341,7 @@ NB_MODULE(_hyperhull, m) {
         [](Any2 rows, size_t coarse_lists, size_t fine_per_coarse, size_t pca_dims, size_t coarse_dims,
            size_t pca_sample, double coarse_epochs, uint32_t sample_rows_per_list, double fine_epochs,
            float gamma, float beta, bool residual, bool bitplane, size_t graph_k, size_t graph_shortlist,
-           size_t graph_fine_cells, size_t graph_rerank, size_t graph_refine, bool graph_reverse,
+           size_t graph_fine_cells, size_t graph_rerank, size_t graph_refine, bool graph_reverse, std::optional<bool> graph_reproject,
            const std::string& graph_method, size_t graph_coarse_probe, size_t graph_pool_cells,
            size_t graph_candidates, size_t graph_descent_k, size_t graph_descent_candidates,
            size_t graph_descent_iters, float graph_descent_delta, uint64_t seed, size_t n_threads) {
@@ -374,13 +374,26 @@ NB_MODULE(_hyperhull, m) {
                 built = std::make_shared<hh::FastBuild>(
                     is_f32 ? static_cast<const float*>(rows.data()) : nullptr,
                     is_f16 ? static_cast<const uint16_t*>(rows.data()) : nullptr, n, d, cfg);
+                // z (n × pca_dims fp32) is the largest build buffer; free it before the router constructor when
+                // nothing reads it (no graph, or a graph that re-projects its rows block by block)
+                // re-projecting a row costs dim·pca_dims FLOPs: negligible at 128-d, +55% graph time at 1536-d
+                const bool cheap_projection = d <= 2 * pca_dims;
+                const bool reproject = graph_method == "search" && graph_reproject.value_or(cheap_projection);
+                if (graph_k == 0 || reproject) {
+                    built->z_ordered.clear(); built->z_ordered.shrink_to_fit();
+                    built->centered_norm2.clear(); built->centered_norm2.shrink_to_fit();
+                }
                 const auto tc = std::chrono::steady_clock::now();
                 router = std::make_unique<PyRouter>(built, gamma, bitplane, residual);
                 ctor_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count();
                 if (graph_k > 0) {
                     const auto tg = std::chrono::steady_clock::now();
                     const size_t g_thr = n_threads ? n_threads : static_cast<size_t>(omp_get_max_threads());
-                    if (graph_method == "search") {
+                    const hh::SearchParams graph_params{graph_k, graph_shortlist, graph_fine_cells, graph_rerank,
+                                                        graph_refine};
+                    if (reproject) {
+                        router->native_router().build_graph(graph_k, graph_params, g_thr, graph_reverse);
+                    } else if (graph_method == "search") {
                         router->native_router().build_graph_from_z(
                             graph_k, {graph_k, graph_shortlist, graph_fine_cells, graph_rerank, graph_refine},
                             built->z_ordered.data(), built->sketch_resid.data(), g_thr, graph_reverse);
@@ -432,7 +445,7 @@ NB_MODULE(_hyperhull, m) {
         "pca_sample"_a = 32768, "coarse_epochs"_a = 2.5, "sample_rows_per_list"_a = 256, "fine_epochs"_a = 2.5,
         "gamma"_a = 0.5f, "beta"_a = 0.0f, "residual"_a = true, "bitplane"_a = true,
         "graph_k"_a = 16, "graph_shortlist"_a = 64, "graph_fine_cells"_a = 128, "graph_rerank"_a = 40,
-        "graph_refine"_a = 350, "graph_reverse"_a = true,
+        "graph_refine"_a = 350, "graph_reverse"_a = true, "graph_reproject"_a = nb::none(),
         "graph_method"_a = "search", "graph_coarse_probe"_a = 8, "graph_pool_cells"_a = 48, "graph_candidates"_a = 32,
         "graph_descent_k"_a = 24, "graph_descent_candidates"_a = 24, "graph_descent_iters"_a = 10,
         "graph_descent_delta"_a = 0.001f,

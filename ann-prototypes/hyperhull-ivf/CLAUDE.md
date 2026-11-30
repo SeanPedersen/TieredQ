@@ -288,3 +288,19 @@ stage (non-graph stages 4.5–5.5 s GloVe, 5.5–6.8 s DBpedia). 8-thr QPS also 
 - DBpedia: no-graph beats FAISS on build, input+build RAM, query RAM, latency. GloVe: FAISS wins peak RAM and latency.
 - Decision: graph stays default; `graph_k=0` is the documented fast-build mode (high-dim data). Attach-later is the
   route to both.
+
+## Build RAM: where the overhead was and what was cut (2026-11-30, same day)
+Peak was the reorder step: input-order `z` + `z_ordered` copy (n·pca_dims·4 B each, 606 MB at GloVe-1.18M) + the
+reordered `vectors_f16` (303 MB) = 1.52 GB, matching the measured +1.55 GB. The graph phase then held `z_ordered` plus
+~535 MB scratch (rows int64 161, rev 151, dist 80, graph 76, stats 47 MB).
+- `permute_rows_in_place` (cycle following, n-byte map) replaces the `z_ordered` copy: bit-identical output (hash of
+  graph + search ids), reorder 0.26 s at 1.18M.
+- `build_router` frees z before the router ctor when `graph_k=0`, or with `graph_reproject` (default: auto,
+  dim ≤ 2·pca_dims), where the self-search re-projects rows per 64-row block. Graph recall@16 identical
+  (GloVe-1.18M 0.7698, GloVe-100k 0.749, DBpedia-100k 0.901); graph s equal at 128-d (ABBA 23.5–29.4 s), +55% at
+  1536-d (DBpedia stays on z).
+- Build overhead above input (`build_extra_mb`): GloVe-1.18M 1,551 → **1,059 MB** (graph and no-graph), DBpedia-305k
+  graph 1,580 → 1,417, no-graph 1,582 → 1,351. FAISS: 548 (GloVe), 1,875 (DBpedia).
+- Remaining GloVe peak = full fp32 z (606) + reordered vectors (303) + codes during quantize. Next lever: never
+  materialise z — assign coarse per projected slab, project each coarse list for fine e-means, project reordered
+  slabs for the sketch codes (≈ 2 extra projections: ~0.6 s GloVe, ~2.5 s DBpedia).

@@ -61,6 +61,26 @@ void group_by(const uint32_t* labels, size_t n, size_t n_groups, std::vector<int
     for (size_t i = 0; i < n; ++i) members[cursor[labels[i]]++] = static_cast<uint32_t>(i);
 }
 
+// In-place row gather rows[i] = rows_old[order[i]] by cycle following: one row of scratch and an n-byte
+// visited map instead of a second (n, width) buffer.
+void permute_rows_in_place(float* rows, size_t width, const int64_t* order, size_t n) {
+    std::vector<uint8_t> placed(n, 0);
+    std::vector<float> held(width);
+    for (size_t start = 0; start < n; ++start) {
+        if (placed[start]) continue;
+        std::copy_n(rows + start * width, width, held.data());
+        size_t dst = start;
+        for (;;) {
+            placed[dst] = 1;
+            const size_t src = static_cast<size_t>(order[dst]);
+            if (src == start) break;
+            std::copy_n(rows + src * width, width, rows + dst * width);
+            dst = src;
+        }
+        std::copy_n(held.data(), width, rows + dst * width);
+    }
+}
+
 std::vector<float> mean_row(const float* rows, size_t n, size_t dim) {
     std::vector<float> mean(dim, 0.0f);
     for (size_t i = 0; i < n; ++i)
@@ -306,9 +326,12 @@ FastBuild::FastBuild(const float* rows_f32, const uint16_t* rows_f16, size_t n_r
     std::partial_sum(fine_offsets.begin(), fine_offsets.end(), fine_offsets.begin());
     stats.fine_s = secs_since(t0);
 
-    // 3c. Parallel reorder of stored vectors, z_ordered, and resid2_ordered
+    // 3c. Reorder z in place (no second n×pca_dims buffer), then stored vectors and per-row norms in parallel
     t0 = std::chrono::steady_clock::now();
-    z_ordered.resize(n_rows * pca_dims);
+    members.clear(); members.shrink_to_fit();
+    assignment.clear(); assignment.shrink_to_fit();
+    permute_rows_in_place(z.data(), pca_dims, ids.data(), n_rows);
+    z_ordered = std::move(z);
     std::vector<float> resid2_ord(n_rows);
     centered_norm2.resize(n_rows);
     if (is_f16)
@@ -318,7 +341,6 @@ FastBuild::FastBuild(const float* rows_f32, const uint16_t* rows_f16, size_t n_r
 #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < n_rows; ++i) {
         const size_t src = static_cast<size_t>(ids[i]);
-        std::copy_n(z.data() + src * pca_dims, pca_dims, z_ordered.data() + i * pca_dims);
         resid2_ord[i] = resid2[src];
         centered_norm2[i] = norm2[src];
         if (is_f16)
@@ -326,7 +348,6 @@ FastBuild::FastBuild(const float* rows_f32, const uint16_t* rows_f16, size_t n_r
         else
             std::copy_n(rows_f32 + src * dim, dim, vectors_f32.data() + i * dim);
     }
-    z.clear(); z.shrink_to_fit();
     norm2.clear(); norm2.shrink_to_fit();
     resid2.clear(); resid2.shrink_to_fit();
     stats.reorder_s = secs_since(t0);
