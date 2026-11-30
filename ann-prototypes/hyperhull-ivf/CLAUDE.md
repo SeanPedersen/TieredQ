@@ -14,26 +14,29 @@ than plain centroid routing at equal Recall@10? Python 3.12 + uv, numpy; faiss-c
 - `uv run hyperhull-native-bench [n_coarse] [m] [n_queries]` – C++ hull router (± k-NN graph expansion) vs FAISS IVF-PQ4fs+refine, wall time.
 
 ## Native kernel (`native/`, uv workspace member `hyperhull-native`)
-C++20 + nanobind, built by scikit-build-core on `uv sync` (`-O3 -march=native`, 256-bit AVX2+FMA kernels;
+C++20 + nanobind, built by scikit-build-core on `uv sync` (`-O3 -march=native`, 256-bit AVX2+FMA+F16C kernels;
 512-bit only with `-DHH_AVX512` – on Skylake-X they drop the core to the lowest turbo licence and lose).
-`cpp/kernels.hpp` SIMD kernels (4-bit×int8 `maddubs` rows, projection GEMM micro-kernel) · `cpp/select.hpp`
-top-n selection (sampled threshold + SIMD compress + bisection on int keys; `select_about` approximate) ·
-`cpp/router.hpp/.cpp` search: per 32-query block projection + coarse scores as small GEMMs → coarse top T →
-4-bit fine hull top ≈F → pass 1 streams a prefix sketch (first prefix_dims) of the selected fine cells →
-pass 2 completes the 256-dim sketch for top `refine` → exact rerank of top V.
-Optional k-NN graph (`build_graph` self-search + reverse edges, `refine_graph`, `set_graph`): after the rerank,
-`hops` rounds sketch-score the graph neighbours of the best `expand_from` and score the best `expand_exact` exactly.
-Sketch records: 64 B aligned prefix / suffix code rows + per-record aux [bias, o_P, o]; pass 1 = 4-record gather kernel. Layout: coarse cells / fine
-cells renumbered along nearest-neighbour chains of their centroids (cells picked together are contiguous).
-`cpp/bindings.cpp` `make_router(native_arrays(index, pca_dims=256), prefix_dims=128)`; `search(..., refine=R)`;
-`set_graph(graph)` adopts an external graph.
-`cpp/partition.cpp` `Partition` (Python `hyperhull_native.Partition`): two-level partition trained with TieredQ e-means —
-coarse lists as `TieredQIVFFlatIndex` trains them (sample of 256 rows/list, 2.5 epochs, exact BLAS assignment to
-binary16-rounded centroids, no index / no FP32 copy), fine cells by e-means inside each list, one list per thread
-(OpenBLAS pinned to 1 thread). Links the TieredQ static library via `add_subdirectory` of the repo root
-(`TIEREDQ_ROOT`, default `../../..`); partition.cpp is compiled with TieredQ's flags (no -march, -ffp-contract=off).
-On hartmut sync the mirrored layout (TieredQ `CMakeLists.txt src include cmake` + this folder under
-`ann-prototypes/`, e.g. `~/projects/playground/tq-hh`).
+`cpp/kernels.hpp` SIMD kernels (AVX2+F16C `l2sq_f16`, register-pinned 2-bit `U2Weights128`, 4-bit `U4Weights<NB>`,
+unified mixed-tier 4/2/1-bit `TieredWeights<N4,N2,N1>`, K-blocked 6×16 projection GEMM micro-kernel) ·
+`cpp/select.hpp` top-n selection (8-bit MSB radix select + non-mutating `nth_element`, prime `kStride=17` in
+`select_about` to avoid phase-locking on `m=32` chain-ordered blocks, branchless SIMD `positions_at_most`) ·
+`cpp/router.hpp/.cpp` search: 64-query block projection + coarse GEMM → coarse top T → fine top ≈F → sketch pass 1 →
+pass 2 on top `refine` → exact FP32 or FP16 rerank of top V → optional k-NN graph expansion (`expand()` deduplicates
+hop-2 seeds via `kExpandedBit`, uses sliding `kExpandAhead=12` prefetch window and 4-row SIMD scoring).
+Supports three sketch/fine modes: legacy 4-bit prefix/suffix, single-pass 64 B inline-aux TieredQ residual, and
+**bit-plane nested TieredQ** (`bitplane=true`, `residual=true`, default in `build_router`): splits Gaussian-clipped
+4-bit PCA-256 codes (`c = 4·c_hi + c_lo`, `fine_span=2.55`, `sketch_span=2.40`) into 32 B 2-bit MSBs scanned in
+Pass 1 with `U2Weights128` (−47% Pass-1 DRAM traffic: 40 B/vec vs 76 B/vec) + 96 B Pass-2 suffix recovering exact
+4-bit clipped PCA-256 with 4-row SIMD (zero extra total storage). `fine_codes_` / `fine_bias_` stored directly in
+layout `pos = slot·m + k` order. `build_graph_from_z` skips 1536→256 re-projection during graph build and merges
+reverse edges deterministically via parallel atomic CSR.
+`cpp/builder.hpp/.cpp` `FastBuild` (Python `hyperhull_native.build_router(...)`): all-C++ streaming PCA-first builder —
+computes partial top-`pca_dims` PCA (`ssyrk_` + `dsyevr_`) directly from FP16 or FP32 input (no FP32 copy), projects
+in 8,192-row slabs, runs two-level TieredQ e-means coarse + fine clustering **directly in PCA space** (6× fewer FLOPs
+on 1536-d and tighter routing Voronoi cells), reorders vectors + Gaussian-clipped 4-bit quantizes in parallel, constructs
+`HullRouter` zero-copy, builds the 16-NN reverse-edge graph via `build_graph_from_z`, and frees build intermediates.
+Compiled with TieredQ's flags (`-march=x86-64`, `-ffp-contract=off`) alongside `cpp/partition.cpp`.
+`cpp/bindings.cpp` `HullRouter` (accepts FP32 or FP16 vectors), `make_router`, `build_router`, `Partition`.
 `native/bench/hullbench.cpp` standalone bench on an exported index (`T,F,V,R` args, env HH_PREFIX_DIMS).
 Rebuild after C++ edits: `uv sync` (cache-keys watch cpp/**). Exclude `native/build` when rsyncing.
 
@@ -52,8 +55,11 @@ GloVe-100k subset + ground truth cached in `.cache/glove100k.npz`.
 - `bounded_search.py` two-level cell-hull search · `va_search.py` per-vector SQ-box hulls · `tightness.py` bound diagnostics
 
 ## Experiments (`experiments/`, run with `uv run python experiments/<dir>/<script>.py` from this folder)
-- `native/` C++ router tooling: `check_router.py` (correctness incl. graph), `export_index.py` / `bench_export.py`
-  (standalone-bench exports), `rank_gap.py` / `rank_tune.py` (fine-cell ranking gap to the hull oracle),
+- `experiments/native/` C++ router tooling: `check_router.py` (correctness incl. graph, FP16, TieredQ residual,
+  bit-plane nested, `build_router`), `bench_fair.py` (process-isolated 6-index benchmark: build time, peak build RAM,
+  query RAM, 1-thr µs, N-thr QPS at fixed recalls), `bench_datasets.py` (full-scale DBpedia/SIFT/GloVe), `bench_local.py`,
+  `validate_tiered_residual.py`, `export_index.py` / `bench_export.py` (standalone-bench exports),
+  `rank_gap.py` / `rank_tune.py` (fine-cell ranking gap to the hull oracle),
   `graph_gap.py` / `sketch_gap.py` (member-level idea validation), `sweep_graph.py` (hullbench frontier sweeps),
   kernel / selector microbenches (`*.cpp`).
 - `lab/lab.py` fast estimator lab · `diag/` early bound / margin diagnostics.
@@ -197,3 +203,23 @@ rsync the project (exclude .venv/.cache), data in ~/data/ann, `.cache/dbpedia100
   global PCA-16 sketch: worse than centroid.
 - Hull-native partitions lose to k-means: balanced PCA hyperplane tree (centroid 34.3 / 89.3, exact polytope
   bound 76 / 175 — huge polytopes in 1536-d), greedy k-center (unbalanced 1–3107; sub-ball m=32 19.2 / 53.8).
+
+## FastBuild + Bit-Plane Nested TieredQ + FP16 Rerank (2026-11-30, local i7-8550U, 8 cores, AVX2+FMA+F16C)
+Implemented and empirically validated every bottleneck from GH issue #61 review:
+1. **Native FP16 rerank (`l2sq_f16`)**: −50% vector RAM (`1,791 → 896 MB` on DBpedia-1536), faster rerank & graph build, zero recall loss (`0.9995–1.0000` exhaustive).
+2. **Hot-path & correctness fixes**: `kStride=17` (prime, fixed phase-locking bug in `select_about` on `m=32` chain blocks), 8-bit radix `kth_key` (non-mutating), `kQueryBlock=64`, direct layout-order `fine_codes_`/`fine_bias_`, `expand()` hop-2 dedup (`kExpandedBit`) + sliding prefetch (`kExpandAhead=12`) + 4-row SIMD scoring.
+3. **Bit-plane nested TieredQ (`bitplane=True, residual=True`)**: splits Gaussian-clipped 4-bit PCA-256 codes (`c = 4·c_hi + c_lo`) into 32 B 2-bit MSBs scanned in Pass 1 via register-pinned `U2Weights128` (−47% Pass-1 DRAM traffic: 40 B/vec vs 76 B/vec) + 96 B Pass-2 suffix recovering exact clipped 4-bit PCA-256 (0 extra total storage; beats single-pass 56 B mixed-bit TieredQ `(0,192,64)` whose `V@0.99=70` vs `35–38` and higher ALU µops lost at tight `V`).
+4. **All-C++ streaming PCA-first `FastBuild` + `build_graph_from_z`**: streams FP16 directly (`ssyrk_` + `dsyevr_`), projects in 50 MB slabs, runs coarse + fine TieredQ e-means **in PCA space** (6× fewer FLOPs on 1536-d AND tighter Voronoi cells in routing space, cutting scanned vectors `sk` by 36–45%), skips 1536→256 re-projection during graph build, releases build intermediates before returning.
+
+**Full-scale local results (8 thr build, core 0 pinned 1-thr query, Q=500):**
+- **DBpedia-1536 (305,696 × 1536):**
+  - Baseline (`2c41a20`): build `45.55 s` (incl. f16→f32), peak RSS `5.62 GB`; 1-thr `66.0 / 90.3 / 238.7 µs` (only R=0.9884).
+  - FAISS `IVF1024,PQ192x4fs,Refine(Flat)`: build `62.10 s`; 1-thr `103.6 / 164.6 / 406.0 µs`; 8-thr `13.7k / 6.0k / 3.6k q/s`.
+  - **HyperHull (FP16 rerank)**: build **`13.58 s`** (`6.50 s` no-graph + `7.08 s` graph; **3.35×** vs baseline, **4.57×** vs FAISS), peak RSS **`2.47 GB`** (−56%); 1-thr **`49.3 / 70.2 / 186.1 µs`** @ R≥0.90/0.95/0.99 (**2.10–2.34×** faster than FAISS).
+- **SIFT-1M (1,000,000 × 128, FP16 lossless):** HyperHull `82.0 / 125.5 µs` (23.0k / 12.6k q/s) vs FAISS `PQ64x4fs` `118.1 / 167.7 µs` (10.6k / 9.3k q/s) @ R≥0.90/0.95 (**1.34–1.44×** 1-thr, **1.35–2.18×** 8-thr).
+- **GloVe-1.18M (1,183,514 × 100 norm, padded 128):** HyperHull `196.1 / 422.5 µs` vs FAISS `PQ50x4fs` `194.1 / 431.8 µs` @ R≥0.90/0.95 (matches/beats 1-thr even on flat spectrum; 8-thr QPS lower because 40 B padded Pass-1 across 1,200 tiny cells vs FAISS 25 B contiguous lists).
+
+**Process-isolated 100k comparison (`experiments/native/bench_fair.py`, 8 thr, exact subset GT, `VmHWM` peak / post-`malloc_trim(0)` `VmRSS` query RAM):**
+- **DBpedia-1536 (100k):** HyperHull dominates ALL 5 metrics at ALL recalls (`5.76 s` build, `878 MB` peak, `403 MB` query RAM; **52.3 / 71.4 / 154.7 µs**, **60.5k / 41.8k / 19.7k q/s** @ R≥0.90/0.95/0.99) vs FAISS `PQ192x4fs` (`8.07 s`, `1269/705 MB`, `96.8 / 159.8 / 388.8 µs`, `15.7k / 12.2k / 5.2k q/s`), FAISS `IVF-RaBitQ1fs` (`8.12 s`, `1290/720 MB`, `155 / 376 / 1164 µs`), FAISS `RR+RaBitQ1fs` (`19.44 s`, `1965/841 MB`, `236 / 497 / 1206 µs`), FAISS `RR+RaBitQ4fs` (`27.48 s`, `1964/931 MB`, `462 / 784 / 1478 µs`), Annoy 100t (`28.35 s`, `1420/822 MB`, `2753 / 6607 / 18521 µs`).
+- **SIFT-128 (100k):** HyperHull lowest query RAM (`108 MB` vs `141–232 MB`), **25.0 / 27.5 / 53.0 µs** (**163.7k / 149.5k / 79.4k q/s**) vs FAISS `PQ64x4fs` (`25.0 / 30.2 / 51.3 µs`, `167.2k / 133.9k / 77.3k q/s`), 3.1–4.4× faster than FAISS RaBitQ1fs/4fs, 13–36× faster than Annoy.
+- **GloVe-100 (100k):** HyperHull lowest query RAM (`109 MB` vs `130–238 MB`), **73.9 / 127.4 µs** (**58.9k / 32.4k q/s**) @ R≥0.90/0.95 — 4.8–6.0× faster than FAISS RaBitQ1fs/4fs and 17–23× faster than Annoy, slightly behind FAISS `PQ50x4fs` (`61.9 / 93.8 µs`) due to 100→128 zero-padding at small N.

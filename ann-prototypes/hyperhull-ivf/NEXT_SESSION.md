@@ -12,28 +12,36 @@ rsync -az --exclude .venv --exclude __pycache__ --exclude .cache --exclude nativ
 ssh hartmut 'cd ~/projects/playground/hyperhull-ivf && uv sync -q && ...'
 ```
 
-## Status (2026-11-20, end of session 2): router + k-NN graph beats FAISS 1.5–1.6× single-thread, 2.2–2.6× at 32 threads
-End-to-end `uv run hyperhull-native-bench` (fresh index, single thread on core 20, 500 test queries), µs/query:
-| Recall | Router | Router + 16-NN graph | FAISS IVF1024,PQ192x4fs,Refine(Flat) |
-|---|---|---|---|
-| ≥0.90 | 68 | **55** | 84 |
-| ≥0.95 | 100 | **83** | 135 |
-| ≥0.99 | 321 | **234** | 370 |
-32 threads q/s: router+graph 110k / 109k / 50k vs FAISS 50k / 43k / 21k. Build 38 s + 1.9 s graph vs 7 s;
-extra memory 46 + 19 MB vs 36 MB. Exact graph (FAISS flat, ~5 min build) would give ~208 µs @R≥0.99.
+## Status (2026-11-30): HyperHull (FP16 rerank) — FastBuild + Bit-Plane 2→4-bit Residual Sketches + FP16 Rerank
+Process-isolated local comparison (`experiments/native/bench_fair.py`, 8-core i7-8550U AVX2+FMA+F16C, 100k DBpedia-1536, Q=500):
+| Method | Build (s) | Peak RAM | Query RAM | R≥0.95 (1t / 8t) | R≥0.99 (1t / 8t) |
+|---|---:|---:|---:|---:|---:|
+| **HyperHull (FP16 rerank)** | **5.76** | **878 MB** | **403 MB** | **71.4 µs / 41.8k q/s** | **154.7 µs / 19.7k q/s** |
+| FAISS IVF-PQ192x4fs+Refine | 8.07 | 1,269 MB | 705 MB | 159.8 µs / 12.2k q/s | 388.8 µs / 5.2k q/s |
+| FAISS IVF-RaBitQ1fs+Refine | 8.12 | 1,290 MB | 720 MB | 375.8 µs / 5.5k q/s | 1,163.9 µs / 1.9k q/s |
+| FAISS RR+IVF-RaBitQ1fs+Refine | 19.44 | 1,965 MB | 841 MB | 497.4 µs / 4.0k q/s | 1,205.5 µs / 1.7k q/s |
+| FAISS RR+IVF-RaBitQ4fs+Refine | 27.48 | 1,964 MB | 931 MB | 783.8 µs / 3.2k q/s | 1,477.7 µs / 1.4k q/s |
+| Annoy (100 trees) | 28.35 | 1,420 MB | 822 MB | 6,606.8 µs / 320 q/s | 18,521.4 µs / 130 q/s |
 
-Done this session (correctness: `check_router.py` passed after the kernel/layout changes; graph code has no
-Python test yet):
-- Projection: K-blocked 6×16 GEMM tile (GCC needed `#pragma GCC unroll` to keep accumulators in registers) 12 → 10 µs.
-- Pass 1: 64 B aligned prefix-code rows + per-record aux [bias, o_P, o]; 4-record gather kernel across cell
-  boundaries, SIMD score, `U4Weights<NB>` register-resident weights; pass 2 reads one 64 B line. 185 → 160 µs @0.99.
-  Pass 1 is now near the single-core streaming floor (~1.7 MB/query) → only fewer/smaller records help.
-- Ranking-gap diagnostics + member-level validations (see CLAUDE.md "Fine-cell ranking gap", "Member-level ideas").
-- Graph expansion in C++: `SearchParams{hops, expand_from, expand_k, expand_exact}`, `Router::build_graph`
-  (self-search, `reverse_edges`), `refine_graph` (NN-descent round), `set_graph`. Bench args
-  `T,F,V,R,G,H,P,K,E`, env `HH_GRAPH=k:T,F,V,R`, `HH_GRAPH_REVERSE=1`, `HH_GRAPH_REFINE=fanout,rounds`,
-  `HH_GRAPH_REBUILD=...`, `HH_GRAPH_FILE=~/hullexport256/knn32.bin` (exact graph; also graph-recall reference).
-  Frontier sweep: `experiments/native/sweep_graph.py <bench> <export> <label> [ENV=..]`.
+Full DBpedia-1536 (305k, 8 thr): build **13.58 s** (3.35× vs baseline `45.55 s`, 4.57× vs FAISS `62.10 s`), peak RSS **2.47 GB** (−56%),
+1-thr latency **49.3 / 70.2 / 186.1 µs** @ R≥0.90/0.95/0.99 (**2.10–2.34×** faster than FAISS PQ192x4fs).
+Full details + SIFT-100k/1M and GloVe-100k/1.18M tables in `CLAUDE.md`.
+
+Completed (all passing `experiments/native/check_router.py`):
+- Native FP16 exact rerank (`l2sq_f16` AVX2+F16C / AVX-512), accepting FP16/FP32 in `HullRouter` and `build_router`.
+- Hot-path fixes: prime `kStride=17` in `select_about`, 8-bit radix non-mutating `kth_key`, `kQueryBlock=64`, direct
+  layout-order `fine_codes_`/`fine_bias_`, `expand()` hop-2 dedup (`kExpandedBit`) + sliding prefetch (`kExpandAhead=12`) + 4-row SIMD.
+- Bit-plane nested TieredQ (`bitplane=True, residual=True`): 32 B 2-bit MSB Pass 1 (`U2Weights128`, −47% DRAM) →
+  exact Gaussian-clipped 4-bit PCA-256 Pass 2 (0 extra total bytes).
+- All-C++ streaming PCA-first `FastBuild` (`cpp/builder.hpp/.cpp`) + `build_graph_from_z` (clusters coarse+fine directly
+  in PCA space, skips re-projection during graph build, frees intermediates zero-copy).
+
+## Next opportunities (when hartmut is back / for next iteration)
+1. **Low-dim / non-multiple-of-32 support (e.g. GloVe-100)**: eliminate 100→128 zero-padding and skip 8 B `p1_aux` `resid`
+   when `pca_dims == D` (cuts GloVe Pass-1 bytes from 40 B → 28 B/vec, closing the 100k GloVe gap vs FAISS PQ50x4fs).
+2. **FP16/int8 rerank store compression (TieredQ codec)** for billion-scale / SSD-backed rerank.
+3. **Adaptive `expand_exact`** (early-stop exact graph evaluations when sketch lower bound exceeds current k-th distance).
+4. **Full-scale validation on hartmut** (36 cores, 62 GB) on full DBpedia-305k, SIFT-1M, GloVe-1.18M, and 10M+ datasets.
 
 ## Tooling (all on hartmut)
 - Standalone bench: `cd native && g++ -std=c++20 -O3 -g -march=native bench/hullbench.cpp cpp/router.cpp -o ~/hullbench`

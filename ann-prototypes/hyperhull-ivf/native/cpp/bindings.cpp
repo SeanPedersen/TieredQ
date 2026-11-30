@@ -1,14 +1,19 @@
 // nanobind bindings: HullRouter keeps references to the numpy arrays it views (no copies).
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/tuple.h>
+#include <nanobind/stl/unique_ptr.h>
 #include <omp.h>
 
 #include <algorithm>
+#include <chrono>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <tuple>
 
+#include "builder.hpp"
 #include "kernels.hpp"
 #include "partition.hpp"
 #include "router.hpp"
@@ -22,6 +27,7 @@ template <typename T, typename Dim>
 using Array = nb::ndarray<const T, Dim, nb::c_contig, nb::device::cpu>;
 using F1 = Array<float, nb::ndim<1>>;
 using F2 = Array<float, nb::ndim<2>>;
+using Any2 = nb::ndarray<nb::ro, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 using U2 = Array<uint8_t, nb::ndim<2>>;
 using I1 = Array<int64_t, nb::ndim<1>>;
 using U32_2 = Array<uint32_t, nb::ndim<2>>;
@@ -46,13 +52,36 @@ void expect(bool ok, const std::string& what) {
 
 class PyRouter {
    public:
+    using Shape3 = std::tuple<size_t, size_t, size_t>;
     PyRouter(F1 mean, F2 proj, F1 proj_offset, F2 coarse_z, U2 fine_codes, F1 fine_lo, F1 fine_step, F1 fine_bias,
-             U2 sketch_codes, F1 sketch_lo, F1 sketch_step, F1 sketch_bias, F1 sketch_resid, F2 vectors, I1 ids,
+             U2 sketch_codes, F1 sketch_lo, F1 sketch_step, F1 sketch_bias, F1 sketch_resid, Any2 vectors, I1 ids,
              I1 coarse_offsets, I1 fine_offsets, size_t fine_per_coarse, float gamma, size_t prefix_dims,
-             size_t fine_used_dims)
+             size_t fine_used_dims, Shape3 fine_shape, Shape3 sketch_shape, bool residual_sketch,
+             std::optional<F1> fine_rank_bias, bool bitplane)
         : arrays_(mean, proj, proj_offset, coarse_z, fine_codes, fine_lo, fine_step, fine_bias, sketch_codes,
                   sketch_lo, sketch_step, sketch_bias, sketch_resid, vectors, ids, coarse_offsets, fine_offsets),
-          router_(make_view(fine_per_coarse, gamma, prefix_dims, fine_used_dims)) {}
+          fine_rank_bias_(fine_rank_bias),
+          router_(make_view(fine_per_coarse, gamma, prefix_dims, fine_used_dims, fine_shape, sketch_shape,
+                            residual_sketch, bitplane)) {}
+
+    // Zero-copy constructor owning a C++ FastBuild directly (avoids duplicating 896 MB vectors in Python).
+    PyRouter(std::shared_ptr<hh::FastBuild> owned, float gamma, bool bitplane, bool residual_sketch)
+        : owned_(std::move(owned)),
+          dim_(owned_->dim),
+          n_vectors_(owned_->n_rows),
+          router_(make_owned_view(*owned_, gamma, bitplane, residual_sketch)) {
+        // Router has copied fine/sketch codes into its bitplane arrays; release raw input code buffers immediately.
+        owned_->fine_codes.clear(); owned_->fine_codes.shrink_to_fit();
+        owned_->sketch_codes.clear(); owned_->sketch_codes.shrink_to_fit();
+    }
+
+    hh::Router& native_router() { return router_; }
+    void release_z() {
+        if (owned_) {
+            owned_->z_ordered.clear();
+            owned_->z_ordered.shrink_to_fit();
+        }
+    }
 
     std::tuple<nb::ndarray<nb::numpy, float, nb::ndim<2>>, nb::ndarray<nb::numpy, int64_t, nb::ndim<2>>,
                nb::ndarray<nb::numpy, uint32_t, nb::ndim<2>>>
@@ -73,9 +102,16 @@ class PyRouter {
     }
 
     void build_graph(size_t k, size_t shortlist, size_t fine_cells, size_t rerank, size_t refine, bool reverse_edges,
-                     size_t refine_fanout, size_t n_threads) {
+                     size_t refine_fanout, size_t n_threads, std::optional<F2> z, std::optional<F1> resid) {
+        if (z.has_value() || resid.has_value()) {
+            expect(z.has_value() && resid.has_value(), "both z and resid must be provided");
+            expect(z->shape(0) == n_vectors_ && resid->shape(0) == n_vectors_, "z/resid row mismatch");
+        }
         nb::gil_scoped_release release;
-        router_.build_graph(k, {k, shortlist, fine_cells, rerank, refine}, n_threads, reverse_edges);
+        if (z.has_value())
+            router_.build_graph_from_z(k, {k, shortlist, fine_cells, rerank, refine}, z->data(), resid->data(), n_threads, reverse_edges);
+        else
+            router_.build_graph(k, {k, shortlist, fine_cells, rerank, refine}, n_threads, reverse_edges);
         if (refine_fanout > 0) router_.refine_graph(refine_fanout, n_threads);
     }
 
@@ -93,24 +129,78 @@ class PyRouter {
     }
 
    private:
-    hh::IndexView make_view(size_t m, float gamma, size_t prefix_dims, size_t fine_used_dims) {
+    static hh::IndexView make_owned_view(const hh::FastBuild& b, float gamma, bool bitplane, bool residual_sketch) {
+        return {b.n_rows,
+                b.dim,
+                b.pca_dims,
+                b.coarse_dims,
+                b.pca_dims,
+                4,
+                b.n_coarse,
+                b.fine_per_coarse,
+                b.mean.data(),
+                b.proj.data(),
+                b.proj_offset.data(),
+                b.coarse_z.data(),
+                b.fine_codes.data(),
+                b.fine_lo.data(),
+                b.fine_step.data(),
+                b.fine_bias.data(),
+                b.sketch_codes.data(),
+                b.sketch_lo.data(),
+                b.sketch_step.data(),
+                b.sketch_bias.data(),
+                b.sketch_resid.data(),
+                b.is_f16 ? nullptr : b.vectors_f32.data(),
+                b.ids.data(),
+                b.coarse_offsets.data(),
+                b.fine_offsets.data(),
+                gamma,
+                bitplane ? 0 : size_t{128},
+                0,
+                b.is_f16 ? b.vectors_f16.data() : nullptr,
+                0, 0, 0, 0, 0, 0,
+                residual_sketch,
+                b.fine_rank_bias.data(),
+                bitplane};
+    }
+
+    hh::IndexView make_view(size_t m, float gamma, size_t prefix_dims, size_t fine_used_dims,
+                            Shape3 fine_shape, Shape3 sketch_shape, bool residual_sketch, bool bitplane) {
         const auto& [mean, proj, proj_offset, coarse_z, fine_codes, fine_lo, fine_step, fine_bias, sketch_codes,
                      sketch_lo, sketch_step, sketch_bias, sketch_resid, vectors, ids, coarse_offsets,
                      fine_offsets] = arrays_;
         const size_t n = vectors.shape(0), pca = proj.shape(0), n_coarse = coarse_z.shape(0);
-        const size_t fine_dims = 2 * fine_codes.shape(1);
+        const auto [fn4, fn2, fn1] = fine_shape;
+        const auto [sn4, sn2, sn1] = sketch_shape;
+        const bool tiered_fine = (fn4 + fn2 + fn1) > 0;
+        const bool tiered_sketch = (sn4 + sn2 + sn1) > 0;
+        const size_t fine_dims = tiered_fine ? (fn4 + fn2 + fn1) : 2 * fine_codes.shape(1);
         dim_ = vectors.shape(1);
         n_vectors_ = n;
         expect(proj.shape(1) == dim_ && mean.shape(0) == dim_ && proj_offset.shape(0) == pca, "projection shape");
         expect(fine_codes.shape(0) == n_coarse * m && fine_lo.shape(0) == fine_dims && fine_step.shape(0) == fine_dims,
                "fine_codes shape");
-        const size_t sketch_bits = 8 * sketch_codes.shape(1) / pca;
-        expect(sketch_codes.shape(0) == n && sketch_codes.shape(1) * 8 == pca * sketch_bits, "sketch_codes shape");
+        if (tiered_fine) expect(fine_codes.shape(1) == fn4 / 2 + fn2 / 4 + fn1 / 8, "tiered fine_codes width");
+        size_t sketch_bits = 0;
+        if (tiered_sketch) {
+            const size_t sdims = sn4 + sn2 + sn1;
+            expect(sketch_codes.shape(0) == n && sketch_codes.shape(1) == sn4 / 2 + sn2 / 4 + sn1 / 8, "tiered sketch_codes shape");
+            expect(sketch_lo.shape(0) == sdims && sketch_step.shape(0) == sdims, "tiered sketch_lo/step shape");
+        } else {
+            sketch_bits = 8 * sketch_codes.shape(1) / pca;
+            expect(sketch_codes.shape(0) == n && sketch_codes.shape(1) * 8 == pca * sketch_bits, "sketch_codes shape");
+        }
         expect(fine_bias.shape(0) == n_coarse * m && sketch_bias.shape(0) == n && sketch_resid.shape(0) == n,
                "bias shape");
+        if (fine_rank_bias_.has_value()) expect(fine_rank_bias_->shape(0) == n_coarse * m, "fine_rank_bias shape");
         expect(ids.shape(0) == n && coarse_offsets.shape(0) == n_coarse + 1 &&
                    fine_offsets.shape(0) == n_coarse * m + 1,
                "offsets shape");
+        const auto dt = vectors.dtype();
+        const bool is_f32 = dt.code == static_cast<uint8_t>(nb::dlpack::dtype_code::Float) && dt.bits == 32;
+        const bool is_f16 = dt.code == static_cast<uint8_t>(nb::dlpack::dtype_code::Float) && dt.bits == 16;
+        expect(is_f32 || is_f16, "vectors must be float32 or float16");
         return {n,
                 dim_,
                 pca,
@@ -132,16 +222,28 @@ class PyRouter {
                 sketch_step.data(),
                 sketch_bias.data(),
                 sketch_resid.data(),
-                vectors.data(),
+                is_f32 ? static_cast<const float*>(vectors.data()) : nullptr,
                 ids.data(),
                 coarse_offsets.data(),
                 fine_offsets.data(),
                 gamma,
                 prefix_dims,
-                fine_used_dims};
+                fine_used_dims,
+                is_f16 ? static_cast<const uint16_t*>(vectors.data()) : nullptr,
+                fn4,
+                fn2,
+                fn1,
+                sn4,
+                sn2,
+                sn1,
+                residual_sketch,
+                fine_rank_bias_.has_value() ? fine_rank_bias_->data() : nullptr,
+                bitplane};
     }
 
-    std::tuple<F1, F2, F1, F2, U2, F1, F1, F1, U2, F1, F1, F1, F1, F2, I1, I1, I1> arrays_;
+    std::tuple<F1, F2, F1, F2, U2, F1, F1, F1, U2, F1, F1, F1, F1, Any2, I1, I1, I1> arrays_;
+    std::optional<F1> fine_rank_bias_;
+    std::shared_ptr<hh::FastBuild> owned_;
     size_t dim_ = 0, n_vectors_ = 0;
     hh::Router router_;
 };
@@ -200,11 +302,14 @@ class PyPartition {
 NB_MODULE(_hyperhull, m) {
     m.attr("SIMD_LEVEL") = hh::kSimdLevel;
     nb::class_<PyRouter>(m, "HullRouter")
-        .def(nb::init<F1, F2, F1, F2, U2, F1, F1, F1, U2, F1, F1, F1, F1, F2, I1, I1, I1, size_t, float, size_t, size_t>(),
+        .def(nb::init<F1, F2, F1, F2, U2, F1, F1, F1, U2, F1, F1, F1, F1, Any2, I1, I1, I1, size_t, float, size_t, size_t,
+                      PyRouter::Shape3, PyRouter::Shape3, bool, std::optional<F1>, bool>(),
              "mean"_a, "proj"_a, "proj_offset"_a, "coarse_z"_a, "fine_codes"_a, "fine_lo"_a, "fine_step"_a,
              "fine_bias"_a, "sketch_codes"_a, "sketch_lo"_a, "sketch_step"_a, "sketch_bias"_a, "sketch_resid"_a,
              "vectors"_a, "ids"_a, "coarse_offsets"_a, "fine_offsets"_a, "fine_per_coarse"_a, "gamma"_a,
-             "prefix_dims"_a = 0, "fine_used_dims"_a = 0)
+             "prefix_dims"_a = 0, "fine_used_dims"_a = 0,
+             "fine_shape"_a = PyRouter::Shape3{0, 0, 0}, "sketch_shape"_a = PyRouter::Shape3{0, 0, 0},
+             "residual_sketch"_a = false, "fine_rank_bias"_a = nb::none(), "bitplane"_a = false)
         .def("search", &PyRouter::search, "queries"_a, "k"_a = 10, "shortlist"_a, "fine_cells"_a, "rerank"_a,
              "refine"_a = 0, "gap"_a = 0, "hops"_a = 0, "expand_from"_a = 0, "expand_k"_a = 0, "expand_exact"_a = 0,
              "n_threads"_a = 1,
@@ -213,10 +318,77 @@ NB_MODULE(_hyperhull, m) {
              "hops > 0 expands the results along the k-NN graph (see build_graph).")
         .def("build_graph", &PyRouter::build_graph, "k"_a = 16, "shortlist"_a = 64, "fine_cells"_a = 128, "rerank"_a = 60,
              "refine"_a = 400, "reverse_edges"_a = true, "refine_fanout"_a = 0, "n_threads"_a = 32,
+             "z"_a = nb::none(), "resid"_a = nb::none(),
              "k-NN graph by self-search with the given params (+ reverse edges, + optional NN-descent round).")
         .def("set_graph", &PyRouter::set_graph, "graph"_a,
              "Adopt an external k-NN graph: n_vectors × k neighbour rows (stored-row space, uint32).")
         .def("graph", &PyRouter::graph, "Copy of the k-NN graph (rows × k neighbour rows in index order).");
+
+    m.def(
+        "build_router",
+        [](Any2 rows, size_t coarse_lists, size_t fine_per_coarse, size_t pca_dims, size_t coarse_dims,
+           size_t pca_sample, double coarse_epochs, uint32_t sample_rows_per_list, double fine_epochs,
+           float gamma, float beta, bool residual, bool bitplane, size_t graph_k, size_t graph_shortlist,
+           size_t graph_fine_cells, size_t graph_rerank, size_t graph_refine, bool graph_reverse,
+           uint64_t seed, size_t n_threads) {
+            const auto dt = rows.dtype();
+            const bool is_f32 = dt.code == static_cast<uint8_t>(nb::dlpack::dtype_code::Float) && dt.bits == 32;
+            const bool is_f16 = dt.code == static_cast<uint8_t>(nb::dlpack::dtype_code::Float) && dt.bits == 16;
+            expect(is_f32 || is_f16, "build_router: rows must be float32 or float16");
+            const size_t n = rows.shape(0), d = rows.shape(1);
+            hh::BuildConfig cfg;
+            cfg.coarse_lists = coarse_lists;
+            cfg.fine_per_coarse = fine_per_coarse;
+            cfg.pca_dims = pca_dims;
+            cfg.coarse_dims = coarse_dims;
+            cfg.pca_sample = pca_sample;
+            cfg.coarse_epochs = coarse_epochs;
+            cfg.sample_rows_per_list = sample_rows_per_list;
+            cfg.fine_epochs = fine_epochs;
+            cfg.beta = beta;
+            cfg.residual = residual;
+            cfg.seed = seed;
+            double ctor_s = 0.0, graph_s = 0.0;
+            std::shared_ptr<hh::FastBuild> built;
+            std::unique_ptr<PyRouter> router;
+            {
+                nb::gil_scoped_release release;
+                const OmpThreads threads(n_threads);
+                built = std::make_shared<hh::FastBuild>(
+                    is_f32 ? static_cast<const float*>(rows.data()) : nullptr,
+                    is_f16 ? static_cast<const uint16_t*>(rows.data()) : nullptr, n, d, cfg);
+                const auto tc = std::chrono::steady_clock::now();
+                router = std::make_unique<PyRouter>(built, gamma, bitplane, residual);
+                ctor_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count();
+                if (graph_k > 0) {
+                    const auto tg = std::chrono::steady_clock::now();
+                    const size_t g_thr = n_threads ? n_threads : static_cast<size_t>(omp_get_max_threads());
+                    router->native_router().build_graph_from_z(
+                        graph_k, {graph_k, graph_shortlist, graph_fine_cells, graph_rerank, graph_refine},
+                        built->z_ordered.data(), built->sketch_resid.data(), g_thr, graph_reverse);
+                    graph_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg).count();
+                }
+                router->release_z();
+            }
+            nb::dict stats;
+            stats["pca_s"] = built->stats.pca_s;
+            stats["project_s"] = built->stats.project_s;
+            stats["coarse_s"] = built->stats.coarse_s;
+            stats["fine_s"] = built->stats.fine_s;
+            stats["reorder_s"] = built->stats.reorder_s;
+            stats["quantize_s"] = built->stats.quantize_s;
+            stats["ctor_s"] = ctor_s;
+            stats["graph_s"] = graph_s;
+            stats["total_s"] = built->stats.pca_s + built->stats.project_s + built->stats.coarse_s +
+                               built->stats.fine_s + built->stats.reorder_s + built->stats.quantize_s + ctor_s + graph_s;
+            return std::make_tuple(std::move(router), stats);
+        },
+        "rows"_a, "coarse_lists"_a = 1024, "fine_per_coarse"_a = 32, "pca_dims"_a = 256, "coarse_dims"_a = 64,
+        "pca_sample"_a = 32768, "coarse_epochs"_a = 2.5, "sample_rows_per_list"_a = 256, "fine_epochs"_a = 2.5,
+        "gamma"_a = 0.5f, "beta"_a = 0.0f, "residual"_a = true, "bitplane"_a = true,
+        "graph_k"_a = 16, "graph_shortlist"_a = 64, "graph_fine_cells"_a = 128, "graph_rerank"_a = 40,
+        "graph_refine"_a = 350, "graph_reverse"_a = true, "seed"_a = 42, "n_threads"_a = 0,
+        "All-C++ streaming PCA-first builder + zero-reprojection k-NN graph build; returns (HullRouter, stats).");
 
     nb::class_<PyPartition>(m, "Partition",
                             "Two-level partition trained with TieredQ e-means: coarse lists as TieredQIVFFlatIndex trains them, "

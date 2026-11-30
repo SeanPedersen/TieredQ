@@ -89,15 +89,17 @@ def build_two_level(base: np.ndarray, n_coarse: int, m: int, trainer: str = "fai
     )
 
 
-def build_two_level_tieredq(base: np.ndarray, n_coarse: int, m: int, seed: int = 42, n_threads: int = 0):
+def build_two_level_tieredq(base: np.ndarray, n_coarse: int, m: int, seed: int = 42, n_threads: int = 0,
+                            keep_f16: bool = False):
     """TieredQ e-means at both levels (native Partition). Returns (TwoLevel, build_stats)."""
     from hyperhull_native import Partition
 
     rows = np.ascontiguousarray(base, dtype=np.float32)
     partition = Partition(rows, coarse_lists=n_coarse, fine_per_coarse=m, seed=seed, n_threads=n_threads)
     order = partition.order
+    stored = np.ascontiguousarray(base[order], dtype=np.float16) if (keep_f16 and base.dtype == np.float16) else rows[order]
     index = TwoLevel(
-        vectors=rows[order],
+        vectors=stored,
         ids=order,
         coarse_centroids=partition.coarse_centroids,
         coarse_offsets=partition.coarse_offsets,

@@ -20,15 +20,16 @@ namespace hh {
 
 struct SelectScratch {
     std::vector<int32_t> sample, keys;
-    std::vector<uint32_t> positions;
+    std::vector<uint32_t> positions, bucket;
 };
 
 namespace select_detail {
-constexpr size_t kStride = 16;
+constexpr size_t kStride = 17;       // prime: coprime to fine_per_coarse (16, 32) so chain-ordered cells sample uniformly
 constexpr size_t kMinSampled = 512;  // below this, selecting over everything is cheapest
 constexpr float kSlack = 1.5f;
 constexpr size_t kSlackAbs = 8;
 constexpr size_t kLanes = 8;
+constexpr size_t kNthCutoff = 96;
 
 // For each 8-bit lane mask: the indices of its set lanes, packed to the front (AVX2 compress).
 inline const std::array<std::array<uint32_t, kLanes>, 256>& compress_table() {
@@ -70,48 +71,50 @@ inline int32_t float_key(float f) {
 }
 inline float key_float(int32_t key) { return std::bit_cast<float>(key ^ ((key >> 31) & 0x7FFFFFFF)); }
 
-// Exact rank-th smallest (0-based) key by bisection over the key range: each step is one SIMD
-// counting pass, ≤ 32 steps (much cheaper than nth_element for the few-thousand-key inputs here).
-inline int32_t kth_key(const int32_t* keys, size_t count, size_t rank) {
-    const size_t whole = count / kLanes * kLanes;
-    auto load = [keys](size_t i) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(keys + i)); };
-    auto hsum = [](__m256i v) {
-        __m128i x = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
-        x = _mm_add_epi32(x, _mm_shuffle_epi32(x, 0x4E));
-        return _mm_cvtsi128_si32(_mm_add_epi32(x, _mm_shuffle_epi32(x, 0xB1)));
-    };
-    int32_t lo = keys[0], hi = keys[0];
-    if (whole > 0) {
-        __m256i vmin = load(0), vmax = vmin;
-        for (size_t i = kLanes; i < whole; i += kLanes) vmin = _mm256_min_epi32(vmin, load(i)), vmax = _mm256_max_epi32(vmax, load(i));
-        alignas(32) int32_t lanes_min[kLanes], lanes_max[kLanes];
-        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes_min), vmin);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes_max), vmax);
-        lo = *std::min_element(lanes_min, lanes_min + kLanes), hi = *std::max_element(lanes_max, lanes_max + kLanes);
+// Exact rank-th smallest (0-based) key via 8-bit MSB radix select (1-2 passes) with nth_element cutoff.
+// Replaces the 32-pass bit bisection: narrows 256x per pass on the highest varying byte. Does not mutate keys.
+inline int32_t kth_key(const int32_t* keys, size_t count, size_t rank, std::vector<uint32_t>& bucket) {
+    constexpr uint32_t kSignFlip = 0x80000000u;
+    bucket.resize(count);
+    uint32_t umin = ~uint32_t{0}, umax = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t u = static_cast<uint32_t>(keys[i]) ^ kSignFlip;
+        bucket[i] = u;
+        if (u < umin) umin = u;
+        if (u > umax) umax = u;
     }
-    for (size_t i = whole; i < count; ++i) lo = std::min(lo, keys[i]), hi = std::max(hi, keys[i]);
-    // count of keys ≤ limit; the compare masks (-1 per hit) are accumulated in two vector registers
-    auto count_le = [&](int32_t limit) {
-        const __m256i bound = _mm256_set1_epi32(limit);
-        __m256i acc0 = _mm256_setzero_si256(), acc1 = acc0;
-        size_t i = 0;
-        for (; i + 2 * kLanes <= whole; i += 2 * kLanes) {
-            acc0 = _mm256_add_epi32(acc0, _mm256_cmpgt_epi32(load(i), bound));
-            acc1 = _mm256_add_epi32(acc1, _mm256_cmpgt_epi32(load(i + kLanes), bound));
+    if (umin == umax) return static_cast<int32_t>(umin ^ kSignFlip);
+    size_t cur_n = count, cur_rank = rank;
+    uint32_t* data = bucket.data();
+    while (cur_n > kNthCutoff && umin < umax) {
+        const unsigned msb = 31u - static_cast<unsigned>(std::countl_zero(umin ^ umax));
+        const unsigned shift = msb >= 7u ? msb - 7u : 0u;
+        uint32_t hist[256]{};
+        for (size_t i = 0; i < cur_n; ++i) ++hist[(data[i] >> shift) & 0xFFu];
+        size_t acc = 0;
+        unsigned target = 0;
+        for (; target < 256; ++target) {
+            if (acc + hist[target] > cur_rank) break;
+            acc += hist[target];
         }
-        for (; i < whole; i += kLanes) acc0 = _mm256_add_epi32(acc0, _mm256_cmpgt_epi32(load(i), bound));
-        size_t greater = static_cast<size_t>(-hsum(_mm256_add_epi32(acc0, acc1)));
-        for (; i < count; ++i) greater += keys[i] > limit;
-        return count - greater;
-    };
-    while (lo < hi) {
-        const auto mid = static_cast<int32_t>(lo + ((static_cast<int64_t>(hi) - lo) >> 1));
-        if (count_le(mid) > rank)
-            hi = mid;
-        else
-            lo = mid + 1;
+        cur_rank -= acc;
+        size_t next_n = 0;
+        uint32_t next_min = ~uint32_t{0}, next_max = 0;
+        for (size_t i = 0; i < cur_n; ++i) {
+            const uint32_t u = data[i];
+            if (((u >> shift) & 0xFFu) == target) {
+                data[next_n++] = u;
+                if (u < next_min) next_min = u;
+                if (u > next_max) next_max = u;
+            }
+        }
+        cur_n = next_n;
+        umin = next_min;
+        umax = next_max;
     }
-    return lo;
+    if (umin == umax) return static_cast<int32_t>(umin ^ kSignFlip);
+    std::nth_element(data, data + cur_rank, data + cur_n);
+    return static_cast<int32_t>(data[cur_rank] ^ kSignFlip);
 }
 }  // namespace select_detail
 
@@ -132,7 +135,7 @@ inline void select_smallest(const float* scores, const uint32_t* ids, size_t cou
         auto position = [pos](size_t j) { return pos ? pos[j] : static_cast<uint32_t>(j); };
         s.keys.resize(m);
         for (size_t j = 0; j < m; ++j) s.keys[j] = float_key(scores[position(j)]);
-        const int32_t v = kth_key(s.keys.data(), m, n - 1);
+        const int32_t v = kth_key(s.keys.data(), m, n - 1, s.bucket);
         for (size_t j = 0; j < m; ++j)
             if (s.keys[j] < v) out.push_back(id_at(position(j)));
         for (size_t j = 0; j < m && out.size() < n; ++j)
@@ -144,7 +147,7 @@ inline void select_smallest(const float* scores, const uint32_t* ids, size_t cou
         const size_t rank = std::min(m - 1, static_cast<size_t>(kSlack * n * m / count) + kSlackAbs);
         s.sample.resize(m);
         for (size_t j = 0; j < m; ++j) s.sample[j] = float_key(scores[j * kStride]);
-        const float threshold = key_float(kth_key(s.sample.data(), m, rank));
+        const float threshold = key_float(kth_key(s.sample.data(), m, rank, s.bucket));
         s.positions.resize(count + kLanes);
         const size_t kept = positions_at_most(scores, count, threshold, s.positions.data());
         if (kept >= n) return pick_from(s.positions.data(), kept);
@@ -162,7 +165,7 @@ inline void select_about(const float* scores, const uint32_t* ids, size_t count,
     const size_t rank = std::min(m - 1, n * m / count);
     s.sample.resize(m);
     for (size_t j = 0; j < m; ++j) s.sample[j] = float_key(scores[j * kStride]);
-    const float threshold = key_float(kth_key(s.sample.data(), m, rank));
+    const float threshold = key_float(kth_key(s.sample.data(), m, rank, s.bucket));
     out.resize(count + kLanes);
     const size_t kept = positions_at_most(scores, count, threshold, out.data());
     out.resize(kept);
