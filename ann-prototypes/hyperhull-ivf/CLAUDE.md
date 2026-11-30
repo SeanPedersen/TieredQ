@@ -36,7 +36,10 @@ in 8,192-row slabs, runs two-level TieredQ e-means coarse + fine clustering **di
 on 1536-d and tighter routing Voronoi cells), reorders vectors + Gaussian-clipped 4-bit quantizes in parallel, constructs
 `HullRouter` zero-copy, builds the 16-NN reverse-edge graph via `build_graph_from_z`, and frees build intermediates.
 Compiled with TieredQ's flags (`-march=x86-64`, `-ffp-contract=off`) alongside `cpp/partition.cpp`.
-`cpp/bindings.cpp` `HullRouter` (accepts FP32 or FP16 vectors), `make_router`, `build_router`, `Partition`.
+`cpp/cell_graph.hpp/.cpp` opt-in cell-batched graph candidates (`build_router(..., graph_cells=True)`, GH #67 negative
+result, see below) + `Router::build_graph_from_candidates` (exact rerank + shared reverse-edge `merge_graph`).
+`cpp/bindings.cpp` `HullRouter` (accepts FP32 or FP16 vectors; `stored_ids()` = stored row → original id), `make_router`,
+`build_router`, `Partition`.
 `native/bench/hullbench.cpp` standalone bench on an exported index (`T,F,V,R` args, env HH_PREFIX_DIMS).
 Rebuild after C++ edits: `uv sync` (cache-keys watch cpp/**). Exclude `native/build` when rsyncing.
 
@@ -58,7 +61,9 @@ GloVe-100k subset + ground truth cached in `.cache/glove100k.npz`.
 - `experiments/native/` C++ router tooling: `check_router.py` (correctness incl. graph, FP16, TieredQ residual,
   bit-plane nested, `build_router`), `bench_fair.py` (process-isolated 6-index benchmark: build time, peak build RAM,
   query RAM, 1-thr µs, N-thr QPS at fixed recalls), `bench_datasets.py` (full-scale DBpedia/SIFT/GloVe), `bench_local.py`,
-  `validate_tiered_residual.py`, `export_index.py` / `bench_export.py` (standalone-bench exports),
+  `validate_tiered_residual.py`, `graph_probe.py` (build stats + graph recall@16 vs exact on 2k sampled rows per
+  build_router config), `sweep_build.py` (bench_fair frontier per build config; `bench_fair.py --hh '<json>' --tag t`
+  overrides build_router args), `export_index.py` / `bench_export.py` (standalone-bench exports),
   `rank_gap.py` / `rank_tune.py` (fine-cell ranking gap to the hull oracle),
   `graph_gap.py` / `sketch_gap.py` (member-level idea validation), `sweep_graph.py` (hullbench frontier sweeps),
   kernel / selector microbenches (`*.cpp`).
@@ -223,3 +228,34 @@ Implemented and empirically validated every bottleneck from GH issue #61 review:
 - **DBpedia-1536 (100k):** HyperHull dominates ALL 5 metrics at ALL recalls (`5.76 s` build, `878 MB` peak, `403 MB` query RAM; **52.3 / 71.4 / 154.7 µs**, **60.5k / 41.8k / 19.7k q/s** @ R≥0.90/0.95/0.99) vs FAISS `PQ192x4fs` (`8.07 s`, `1269/705 MB`, `96.8 / 159.8 / 388.8 µs`, `15.7k / 12.2k / 5.2k q/s`), FAISS `IVF-RaBitQ1fs` (`8.12 s`, `1290/720 MB`, `155 / 376 / 1164 µs`), FAISS `RR+RaBitQ1fs` (`19.44 s`, `1965/841 MB`, `236 / 497 / 1206 µs`), FAISS `RR+RaBitQ4fs` (`27.48 s`, `1964/931 MB`, `462 / 784 / 1478 µs`), Annoy 100t (`28.35 s`, `1420/822 MB`, `2753 / 6607 / 18521 µs`).
 - **SIFT-128 (100k):** HyperHull lowest query RAM (`108 MB` vs `141–232 MB`), **25.0 / 27.5 / 53.0 µs** (**163.7k / 149.5k / 79.4k q/s**) vs FAISS `PQ64x4fs` (`25.0 / 30.2 / 51.3 µs`, `167.2k / 133.9k / 77.3k q/s`), 3.1–4.4× faster than FAISS RaBitQ1fs/4fs, 13–36× faster than Annoy.
 - **GloVe-100 (100k):** HyperHull lowest query RAM (`109 MB` vs `130–238 MB`), **73.9 / 127.4 µs** (**58.9k / 32.4k q/s**) @ R≥0.90/0.95 — 4.8–6.0× faster than FAISS RaBitQ1fs/4fs and 17–23× faster than Annoy, slightly behind FAISS `PQ50x4fs` (`61.9 / 93.8 µs`) due to 100→128 zero-padding at small N.
+
+## GH #67 build-time proposals: all negative (2026-11-30, local i7-8550U 8 thr, same-window comparisons)
+Laptop thermals move the same build by up to 40% within a session (DBpedia-100k 2.50 → 3.51 s); compare stage timers.
+- **Cell-batched BLAS graph** (`graph_cells=True`): pool per fine cell (or per coarse list) chosen by member-mean centroid,
+  exact PCA-space sgemm scores (+ γ·o_x·o_y residual term, no effect), exact rerank, reverse edges. Graph recall@16 /
+  graph s vs self-search: DBpedia-100k 0.81–0.89 / 1.4–4.8 s vs 0.901 / 0.86 s; GloVe-100k 0.57–0.64 / 1.0–1.8 s vs
+  0.749 / 0.82 s; GloVe-1.18M 0.546 / 19.4 s vs 0.770 / 24.3 s. Candidates 32 → 160 (exactly reranked) +0.006 only:
+  centroid-chosen pools miss the neighbours of edge rows (worst on flat-spectrum GloVe); per-row routing is essential.
+  Cost: fp32 z is 1 KB per candidate vs 40 B 2-bit sketch, and 12–36 rows/cell give too little reuse (profile: sgemm
+  packing, memcpy gathers, OpenMP waits). Self-search measured 46 / 33 µs/vec (DBpedia / GloVe 100k, 1 thr), 65 µs at
+  GloVe-1.18M (~5k sketched) — not the ~30 → 1–2 µs the issue assumed. Only route left: a multi-query sketch kernel
+  scoring sibling rows per code load (router change).
+- **Coarse sample/epochs**: 100k: coarse 0.27 → 0.11–0.15 s at 64 rows/list, equal frontier on DBpedia/SIFT/GloVe (but
+  ≤5% of build). GloVe-1.18M: coarse 2.6–2.9 s for 256/64/128×1.5 (baseline 2.7/4.0 s): the exact full assignment
+  (1.18M × 1024) dominates, not training. Defaults unchanged.
+- **graph_k**: 8 loses R≥0.99 on DBpedia-100k, 12 saves no graph time. Keep 16.
+- GloVe-1.18M build = 29 s, graph self-search 24 s (84%).
+- **Follow-ups (same day)**, `graph_probe.py` / `selfsearch_bench.py` (pinned 1-thr per-row cost + ids hash):
+  - Graph params have no slack (GloVe-1.18M graph recall@16 / graph s): 48,96,32,200 0.770 / 22–27 · shortlist 24 0.762 /
+    24 · shortlist 16 0.750 / 22 · rerank 24 refine 120 0.761 / 23 · 32,64 0.732 · 24,48 0.698 · 16,32 0.649 / ~14.
+  - Recall is routing-coverage bound: exact rerank of *every* routed candidate (rerank = refine = 4000) gives GloVe-100k
+    0.7513 vs 0.7491, so exact pair scoring would not allow fewer cells (a pair kernel saves ≤ ~25% scan compute only).
+  - Native NN-descent (`graph_method="descent"`, cell-candidate seed, new/old flags, hashed-priority sampling, striped
+    locks, PCA space + γ term): DBpedia-100k 0.73–0.82 in 1.2–1.9 s vs self-search 0.90 / 1.0 s; GloVe-100k 0.55–0.63 at
+    equal time, 0.78 at 3.7× the time. lance-projector's NN-descent shows the same ceiling (~1.1 s, ~0.77 in PCA space at
+    100k before exact full-D passes). The 2-bit sketch router at ~7 ns/candidate is the cheaper k-NN engine here.
+  - Self-search profile (1.18M): pass-1 scan 24%, selection (kth_key + select_smallest) ~21%, finish_query 13%, pass-2
+    lambdas 8%; static row chunks balanced (max/mean 1.06). 4-way sub-histogram + branchless kth_key: identical ids,
+    no measurable gain (57–59 µs/row, noise ±6%) → reverted.
+  - Left: sibling-batched multi-query 2-bit kernel (share code loads/unpacking across rows of a fine cell, est. ≤20–30%
+    of graph); coarse assignment on coarse_dims (2–4× fewer FLOPs, changes partition, needs frontier + seed check).

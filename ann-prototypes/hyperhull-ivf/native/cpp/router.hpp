@@ -110,6 +110,10 @@ class Router {
     // to skip the expensive 1536 -> pca_dims projection for every database vector.
     void build_graph_from_z(size_t k, const SearchParams& params, const float* z, const float* resid_q,
                             size_t n_threads, bool reverse_edges = false);
+    // Exact rerank of precomputed candidates (n_vectors × n_candidates stored rows, padded with UINT32_MAX; e.g.
+    // from cell_graph_candidates), keep the best k per row, then the same reverse-edge merge as build_graph.
+    void build_graph_from_candidates(size_t k, const uint32_t* candidates, size_t n_candidates, size_t n_threads,
+                                     bool reverse_edges = true);
     // one NN-descent round: candidates = current neighbours + the first `fanout` neighbours of the first
     // `fanout` neighbours; every candidate gets its exact distance and the best graph_k remain
     void refine_graph(size_t fanout, size_t n_threads);
@@ -125,6 +129,10 @@ class Router {
     void route_block_z(const float* z_block, const float* resid_block, size_t count, Scratch& s, QueryStats* stats) const;
     void build_graph_impl(size_t k, const SearchParams& params, const float* z, const float* resid_q,
                           size_t n_threads, bool reverse_edges);
+    // graph_ = best k of each row's found edges (n_vectors × found_k; rows < 0 or self are skipped)
+    // [+ reverse edges], deterministic and thread-count invariant
+    void merge_graph(size_t k, const float* dist, const int64_t* rows, size_t found_k, size_t n_threads,
+                     bool reverse_edges);
     void build_layout();
     void finish_query(const float* q, size_t slot, const SearchParams& p, Scratch& s, float* out_dist,
                       int64_t* out_ids, QueryStats& stats) const;

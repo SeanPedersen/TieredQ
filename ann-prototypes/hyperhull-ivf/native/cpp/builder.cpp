@@ -309,7 +309,8 @@ FastBuild::FastBuild(const float* rows_f32, const uint16_t* rows_f16, size_t n_r
     // 3c. Parallel reorder of stored vectors, z_ordered, and resid2_ordered
     t0 = std::chrono::steady_clock::now();
     z_ordered.resize(n_rows * pca_dims);
-    std::vector<float> resid2_ord(n_rows), norm2_ord(n_rows);
+    std::vector<float> resid2_ord(n_rows);
+    centered_norm2.resize(n_rows);
     if (is_f16)
         vectors_f16.resize(n_rows * dim);
     else
@@ -319,7 +320,7 @@ FastBuild::FastBuild(const float* rows_f32, const uint16_t* rows_f16, size_t n_r
         const size_t src = static_cast<size_t>(ids[i]);
         std::copy_n(z.data() + src * pca_dims, pca_dims, z_ordered.data() + i * pca_dims);
         resid2_ord[i] = resid2[src];
-        norm2_ord[i] = norm2[src];
+        centered_norm2[i] = norm2[src];
         if (is_f16)
             std::copy_n(rows_f16 + src * dim, dim, vectors_f16.data() + i * dim);
         else
@@ -375,7 +376,7 @@ FastBuild::FastBuild(const float* rows_f32, const uint16_t* rows_f16, size_t n_r
         if (cfg.beta != 0.0f && fine_offsets[f + 1] > fine_offsets[f]) {
             const int64_t rb = fine_offsets[f], re = fine_offsets[f + 1];
             double m_x = 0.0;
-            for (int64_t r = rb; r < re; ++r) m_x += norm2_ord[static_cast<size_t>(r)];
+            for (int64_t r = rb; r < re; ++r) m_x += centered_norm2[static_cast<size_t>(r)];
             m_x /= static_cast<double>(re - rb);
             float cn2_pca = 0.0f;
             for (size_t d = 0; d < pca_dims; ++d) cn2_pca += src[d] * src[d];

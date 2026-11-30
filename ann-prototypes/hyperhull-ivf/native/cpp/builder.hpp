@@ -3,7 +3,7 @@
 // 2. Chunked parallel FP16->FP32 projection + exact norm2/resid2 computation via sgemm.
 // 3. Two-level TieredQ e-means partition directly in PCA space (6x fewer FLOPs on 1536-d, tighter cells).
 // 4. Parallel OpenMP Gaussian-clipped 4-bit quantization of fine centroids & cell residuals.
-// 5. Retains ordered z and resid so Router::build_graph_from_z skips re-projection.
+// 5. Retains ordered z, resid and centered norms so graph builds skip re-projection.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -52,6 +52,7 @@ class FastBuild {
     std::vector<int64_t> coarse_offsets;
     std::vector<int64_t> fine_offsets;
     std::vector<float> z_ordered;       // (n_rows, pca_dims) in stored-row order (for zero-reproj graph build)
+    std::vector<float> centered_norm2;  // (n_rows) ||x - mean||² in stored-row order (cell graph scores)
     BuildStats stats;
 };
 

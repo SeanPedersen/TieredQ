@@ -12,12 +12,12 @@ find_package(nanobind CONFIG REQUIRED)
 set(TIEREDQ_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../.." CACHE PATH "TieredQ source tree")
 add_subdirectory(${TIEREDQ_ROOT} tieredq EXCLUDE_FROM_ALL)
 
-nanobind_add_module(_hyperhull NOMINSIZE cpp/bindings.cpp cpp/router.cpp cpp/partition.cpp cpp/builder.cpp)
+nanobind_add_module(_hyperhull NOMINSIZE NOSTRIP cpp/bindings.cpp cpp/router.cpp cpp/partition.cpp cpp/builder.cpp cpp/cell_graph.cpp cpp/nn_descent.cpp)
 target_compile_options(_hyperhull PRIVATE -O3 -g -march=native -Wall -Wextra)
-# partition.cpp & builder.cpp use TieredQ's e-means trainer and BLAS assignment, internal headers under src/
+# partition.cpp, builder.cpp & cell_graph.cpp use TieredQ's e-means trainer and BLAS assignment, internal headers under src/
 target_include_directories(_hyperhull PRIVATE ${TIEREDQ_ROOT}/src)
 # ... and are compiled like the TieredQ library (runtime SIMD dispatch, no FMA contraction), so inline trainer code
 # shared with the library is identical in both
-set_source_files_properties(cpp/partition.cpp cpp/builder.cpp PROPERTIES COMPILE_OPTIONS "-march=x86-64;-ffp-contract=off")
+set_source_files_properties(cpp/partition.cpp cpp/builder.cpp cpp/cell_graph.cpp PROPERTIES COMPILE_OPTIONS "-march=x86-64;-ffp-contract=off")
 target_link_libraries(_hyperhull PRIVATE TieredQ::TieredQ)
 install(TARGETS _hyperhull LIBRARY DESTINATION hyperhull_native)

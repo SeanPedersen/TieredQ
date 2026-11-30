@@ -2,6 +2,7 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/unique_ptr.h>
 #include <omp.h>
@@ -14,6 +15,8 @@
 #include <tuple>
 
 #include "builder.hpp"
+#include "cell_graph.hpp"
+#include "nn_descent.hpp"
 #include "kernels.hpp"
 #include "partition.hpp"
 #include "router.hpp"
@@ -80,6 +83,8 @@ class PyRouter {
         if (owned_) {
             owned_->z_ordered.clear();
             owned_->z_ordered.shrink_to_fit();
+            owned_->centered_norm2.clear();
+            owned_->centered_norm2.shrink_to_fit();
         }
     }
 
@@ -119,6 +124,12 @@ class PyRouter {
         expect(graph.shape(0) == n_vectors_, "graph rows must equal the vector count");
         nb::gil_scoped_release release;
         router_.set_graph(graph.data(), graph.shape(1));
+    }
+
+    // stored row → original id (graph rows are stored rows)
+    nb::ndarray<nb::numpy, int64_t, nb::ndim<1>> stored_ids() const {
+        const int64_t* src = owned_ ? owned_->ids.data() : std::get<14>(arrays_).data();
+        return owned_1d(std::vector<int64_t>(src, src + n_vectors_));
     }
 
     nb::ndarray<nb::numpy, uint32_t, nb::ndim<2>> graph() const {
@@ -322,7 +333,8 @@ NB_MODULE(_hyperhull, m) {
              "k-NN graph by self-search with the given params (+ reverse edges, + optional NN-descent round).")
         .def("set_graph", &PyRouter::set_graph, "graph"_a,
              "Adopt an external k-NN graph: n_vectors × k neighbour rows (stored-row space, uint32).")
-        .def("graph", &PyRouter::graph, "Copy of the k-NN graph (rows × k neighbour rows in index order).");
+        .def("graph", &PyRouter::graph, "Copy of the k-NN graph (rows × k neighbour rows in index order).")
+        .def("stored_ids", &PyRouter::stored_ids, "Original id of every stored row (the graph's row space).");
 
     m.def(
         "build_router",
@@ -330,7 +342,11 @@ NB_MODULE(_hyperhull, m) {
            size_t pca_sample, double coarse_epochs, uint32_t sample_rows_per_list, double fine_epochs,
            float gamma, float beta, bool residual, bool bitplane, size_t graph_k, size_t graph_shortlist,
            size_t graph_fine_cells, size_t graph_rerank, size_t graph_refine, bool graph_reverse,
-           uint64_t seed, size_t n_threads) {
+           const std::string& graph_method, size_t graph_coarse_probe, size_t graph_pool_cells,
+           size_t graph_candidates, size_t graph_descent_k, size_t graph_descent_candidates,
+           size_t graph_descent_iters, float graph_descent_delta, uint64_t seed, size_t n_threads) {
+            expect(graph_method == "search" || graph_method == "cells" || graph_method == "descent",
+                   "graph_method must be search, cells or descent");
             const auto dt = rows.dtype();
             const bool is_f32 = dt.code == static_cast<uint8_t>(nb::dlpack::dtype_code::Float) && dt.bits == 32;
             const bool is_f16 = dt.code == static_cast<uint8_t>(nb::dlpack::dtype_code::Float) && dt.bits == 16;
@@ -348,7 +364,8 @@ NB_MODULE(_hyperhull, m) {
             cfg.beta = beta;
             cfg.residual = residual;
             cfg.seed = seed;
-            double ctor_s = 0.0, graph_s = 0.0;
+            double ctor_s = 0.0, graph_s = 0.0, graph_cand_s = 0.0;
+            size_t descent_iters = 0;
             std::shared_ptr<hh::FastBuild> built;
             std::unique_ptr<PyRouter> router;
             {
@@ -363,9 +380,35 @@ NB_MODULE(_hyperhull, m) {
                 if (graph_k > 0) {
                     const auto tg = std::chrono::steady_clock::now();
                     const size_t g_thr = n_threads ? n_threads : static_cast<size_t>(omp_get_max_threads());
-                    router->native_router().build_graph_from_z(
-                        graph_k, {graph_k, graph_shortlist, graph_fine_cells, graph_rerank, graph_refine},
-                        built->z_ordered.data(), built->sketch_resid.data(), g_thr, graph_reverse);
+                    if (graph_method == "search") {
+                        router->native_router().build_graph_from_z(
+                            graph_k, {graph_k, graph_shortlist, graph_fine_cells, graph_rerank, graph_refine},
+                            built->z_ordered.data(), built->sketch_resid.data(), g_thr, graph_reverse);
+                    } else {
+                        const bool descent = graph_method == "descent";
+                        const size_t n_cand = std::max(descent ? graph_descent_k : graph_candidates, graph_k);
+                        const hh::CellGraphInput input{built->n_rows, built->pca_dims, built->coarse_dims,
+                                                       built->n_coarse, built->fine_per_coarse,
+                                                       built->z_ordered.data(), built->centered_norm2.data(),
+                                                       built->sketch_resid.data(), built->coarse_z.data(),
+                                                       built->coarse_offsets.data(), built->fine_offsets.data()};
+                        auto candidates = hh::cell_graph_candidates(input, {graph_coarse_probe, graph_pool_cells, n_cand, gamma});
+                        graph_cand_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg).count();
+                        if (descent) {
+                            const bool exact_space = built->pca_dims == built->dim;
+                            const hh::DescentSpace space{built->n_rows, built->pca_dims, built->z_ordered.data(),
+                                                         exact_space ? nullptr : built->sketch_resid.data(), gamma};
+                            hh::DescentStats dstats;
+                            candidates = hh::nn_descent(space, candidates.data(), n_cand,
+                                                        {n_cand, graph_descent_candidates, graph_descent_iters,
+                                                         graph_descent_delta, seed},
+                                                        &dstats);
+                            descent_iters = dstats.iterations;
+                        }
+                        router->release_z();
+                        router->native_router().build_graph_from_candidates(graph_k, candidates.data(), n_cand, g_thr,
+                                                                            graph_reverse);
+                    }
                     graph_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg).count();
                 }
                 router->release_z();
@@ -379,6 +422,8 @@ NB_MODULE(_hyperhull, m) {
             stats["quantize_s"] = built->stats.quantize_s;
             stats["ctor_s"] = ctor_s;
             stats["graph_s"] = graph_s;
+            stats["graph_cand_s"] = graph_cand_s;
+            stats["graph_descent_iters"] = descent_iters;
             stats["total_s"] = built->stats.pca_s + built->stats.project_s + built->stats.coarse_s +
                                built->stats.fine_s + built->stats.reorder_s + built->stats.quantize_s + ctor_s + graph_s;
             return std::make_tuple(std::move(router), stats);
@@ -387,8 +432,15 @@ NB_MODULE(_hyperhull, m) {
         "pca_sample"_a = 32768, "coarse_epochs"_a = 2.5, "sample_rows_per_list"_a = 256, "fine_epochs"_a = 2.5,
         "gamma"_a = 0.5f, "beta"_a = 0.0f, "residual"_a = true, "bitplane"_a = true,
         "graph_k"_a = 16, "graph_shortlist"_a = 64, "graph_fine_cells"_a = 128, "graph_rerank"_a = 40,
-        "graph_refine"_a = 350, "graph_reverse"_a = true, "seed"_a = 42, "n_threads"_a = 0,
-        "All-C++ streaming PCA-first builder + zero-reprojection k-NN graph build; returns (HullRouter, stats).");
+        "graph_refine"_a = 350, "graph_reverse"_a = true,
+        "graph_method"_a = "search", "graph_coarse_probe"_a = 8, "graph_pool_cells"_a = 48, "graph_candidates"_a = 32,
+        "graph_descent_k"_a = 24, "graph_descent_candidates"_a = 24, "graph_descent_iters"_a = 10,
+        "graph_descent_delta"_a = 0.001f,
+        "seed"_a = 42, "n_threads"_a = 0,
+        "All-C++ streaming PCA-first builder + k-NN graph; returns (HullRouter, stats). graph_method: 'search' = router "
+        "self-search per vector (graph_shortlist / graph_fine_cells / graph_rerank / graph_refine), 'cells' = cell-batched "
+        "candidates (graph_coarse_probe / graph_pool_cells / graph_candidates, see cell_graph.hpp), 'descent' = cell "
+        "candidates as the seed of NN-descent (graph_descent_*, see nn_descent.hpp); all end in exact rerank + reverse edges.");
 
     nb::class_<PyPartition>(m, "Partition",
                             "Two-level partition trained with TieredQ e-means: coarse lists as TieredQIVFFlatIndex trains them, "

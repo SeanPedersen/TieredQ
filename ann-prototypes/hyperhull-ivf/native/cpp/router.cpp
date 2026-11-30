@@ -1405,7 +1405,13 @@ void Router::build_graph_impl(size_t k, const SearchParams& params, const float*
     } else {
         search_batch(ix_.vectors, n, p, n_threads, dist.data(), rows.data(), stats.data());
     }
-    auto valid = [&](size_t r, size_t j) { return rows[r * p.k + j] >= 0 && static_cast<size_t>(rows[r * p.k + j]) != r; };
+    merge_graph(k, dist.data(), rows.data(), p.k, n_threads, reverse_edges);
+}
+
+void Router::merge_graph(size_t k, const float* dist, const int64_t* rows, size_t found_k, size_t n_threads,
+                         bool reverse_edges) {
+    const size_t n = ix_.n_vectors;
+    auto valid = [&](size_t r, size_t j) { return rows[r * found_k + j] >= 0 && static_cast<size_t>(rows[r * found_k + j]) != r; };
 
     // Parallel CSR reverse edges (r found c ⇒ candidate r for c, same distance); merge sorts per row
     // so output is 100% deterministic and thread-count invariant.
@@ -1416,8 +1422,8 @@ void Router::build_graph_impl(size_t k, const SearchParams& params, const float*
         for (size_t r = 0; r < n; ++r) deg[r].store(0, std::memory_order_relaxed);
         parallel_rows(n, n_threads, [&](size_t b, size_t e) {
             for (size_t r = b; r < e; ++r)
-                for (size_t j = 0; j < p.k; ++j)
-                    if (valid(r, j)) deg[static_cast<size_t>(rows[r * p.k + j])].fetch_add(1, std::memory_order_relaxed);
+                for (size_t j = 0; j < found_k; ++j)
+                    if (valid(r, j)) deg[static_cast<size_t>(rows[r * found_k + j])].fetch_add(1, std::memory_order_relaxed);
         });
         for (size_t r = 0; r < n; ++r) rev_begin[r + 1] = rev_begin[r] + deg[r].load(std::memory_order_relaxed);
         rev.resize(rev_begin[n]);
@@ -1425,10 +1431,10 @@ void Router::build_graph_impl(size_t k, const SearchParams& params, const float*
         for (size_t r = 0; r < n; ++r) at[r].store(rev_begin[r], std::memory_order_relaxed);
         parallel_rows(n, n_threads, [&](size_t b, size_t e) {
             for (size_t r = b; r < e; ++r)
-                for (size_t j = 0; j < p.k; ++j)
+                for (size_t j = 0; j < found_k; ++j)
                     if (valid(r, j)) {
-                        const size_t c = static_cast<size_t>(rows[r * p.k + j]);
-                        rev[at[c].fetch_add(1, std::memory_order_relaxed)] = {dist[r * p.k + j], static_cast<uint32_t>(r)};
+                        const size_t c = static_cast<size_t>(rows[r * found_k + j]);
+                        rev[at[c].fetch_add(1, std::memory_order_relaxed)] = {dist[r * found_k + j], static_cast<uint32_t>(r)};
                     }
         });
     }
@@ -1437,8 +1443,8 @@ void Router::build_graph_impl(size_t k, const SearchParams& params, const float*
         std::vector<Scored> cand;
         for (size_t r = begin; r < end; ++r) {
             cand.clear();
-            for (size_t j = 0; j < p.k; ++j)
-                if (valid(r, j)) cand.emplace_back(dist[r * p.k + j], static_cast<uint32_t>(rows[r * p.k + j]));
+            for (size_t j = 0; j < found_k; ++j)
+                if (valid(r, j)) cand.emplace_back(dist[r * found_k + j], static_cast<uint32_t>(rows[r * found_k + j]));
             if (reverse_edges)
                 cand.insert(cand.end(), rev.begin() + static_cast<std::ptrdiff_t>(rev_begin[r]),
                             rev.begin() + static_cast<std::ptrdiff_t>(rev_begin[r + 1]));
@@ -1452,6 +1458,35 @@ void Router::build_graph_impl(size_t k, const SearchParams& params, const float*
     };
     parallel_rows(n, n_threads, merge);
     graph_k_ = k;
+}
+
+void Router::build_graph_from_candidates(size_t k, const uint32_t* candidates, size_t n_candidates, size_t n_threads,
+                                         bool reverse_edges) {
+    const size_t n = ix_.n_vectors;
+    std::vector<float> dist(n * k, 0.0f);
+    std::vector<int64_t> rows(n * k, -1);
+    parallel_rows(n, n_threads, [&](size_t begin, size_t end) {
+        std::vector<Scored> scored;
+        std::vector<uint32_t> valid_rows;
+        std::vector<float> q_f32(ix_.vectors_f16 != nullptr ? ix_.dim : 0);
+        for (size_t r = begin; r < end; ++r) {
+            const uint32_t* cand = candidates + r * n_candidates;
+            valid_rows.clear();
+            for (size_t j = 0; j < n_candidates; ++j)
+                if (cand[j] != UINT32_MAX && cand[j] != r) valid_rows.push_back(cand[j]);
+            const float* q = ix_.vectors != nullptr ? ix_.vectors + r * ix_.dim : q_f32.data();
+            if (ix_.vectors_f16 != nullptr) f16_to_f32(ix_.vectors_f16 + r * ix_.dim, ix_.dim, q_f32.data());
+            scored.clear();
+            append_exact(q, valid_rows.data(), valid_rows.size(), ix_, scored);
+            const size_t keep = std::min(k, scored.size());
+            std::partial_sort(scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(keep), scored.end());
+            for (size_t j = 0; j < keep; ++j) {
+                dist[r * k + j] = scored[j].first;
+                rows[r * k + j] = scored[j].second;
+            }
+        }
+    });
+    merge_graph(k, dist.data(), rows.data(), k, n_threads, reverse_edges);
 }
 
 void Router::refine_graph(size_t fanout, size_t n_threads) {
