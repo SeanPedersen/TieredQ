@@ -301,6 +301,13 @@ reordered `vectors_f16` (303 MB) = 1.52 GB, matching the measured +1.55 GB. The 
   1536-d (DBpedia stays on z).
 - Build overhead above input (`build_extra_mb`): GloVe-1.18M 1,551 → **1,059 MB** (graph and no-graph), DBpedia-305k
   graph 1,580 → 1,417, no-graph 1,582 → 1,351. FAISS: 548 (GloVe), 1,875 (DBpedia).
-- Remaining GloVe peak = full fp32 z (606) + reordered vectors (303) + codes during quantize. Next lever: never
-  materialise z — assign coarse per projected slab, project each coarse list for fine e-means, project reordered
-  slabs for the sketch codes (≈ 2 extra projections: ~0.6 s GloVe, ~2.5 s DBpedia).
+- **Streaming z** (`stream_z`, default auto: dim ≤ 2·pca_dims and no consumer of z, i.e. `graph_k=0` or
+  `graph_reproject`): `Projector` re-projects per stage — coarse sample only, assignment per 8k slab, each coarse list
+  inside the fine loop, reordered vectors per slab for the codes; sketch stats from per-cell Σz / per-list Σz² (fp64)
+  gathered in the fine loop. ~3.2 projections instead of 1. Not bit-identical (batch-dependent sgemm rounding →
+  e-means picks another partition, like a seed change): graph recall@16 0.7490 → 0.7502 (seed 42), 0.7528 → 0.7525
+  (seed 43) at GloVe-100k, 0.7698 → 0.7687 at 1.18M; frontier within noise. The non-stream path stays bit-identical.
+- GloVe-1.18M build overhead: no graph 1,059 → **562 MB** (FAISS 548; build peak 891 vs FAISS 1,051), build s
+  5.64 → 6.44 (ABBA means, +14%); with graph 1,060 → 983 MB, graph stage no measurable change (paired runs both ways).
+- With a graph the peak is now the graph scratch (~535 MB at 1.18M: rows int64 161, rev 151, dist 80, graph 76,
+  stats 47 MB).

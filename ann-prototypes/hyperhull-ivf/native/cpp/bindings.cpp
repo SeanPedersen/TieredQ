@@ -341,7 +341,7 @@ NB_MODULE(_hyperhull, m) {
         [](Any2 rows, size_t coarse_lists, size_t fine_per_coarse, size_t pca_dims, size_t coarse_dims,
            size_t pca_sample, double coarse_epochs, uint32_t sample_rows_per_list, double fine_epochs,
            float gamma, float beta, bool residual, bool bitplane, size_t graph_k, size_t graph_shortlist,
-           size_t graph_fine_cells, size_t graph_rerank, size_t graph_refine, bool graph_reverse, std::optional<bool> graph_reproject,
+           size_t graph_fine_cells, size_t graph_rerank, size_t graph_refine, bool graph_reverse, std::optional<bool> graph_reproject, std::optional<bool> stream_z,
            const std::string& graph_method, size_t graph_coarse_probe, size_t graph_pool_cells,
            size_t graph_candidates, size_t graph_descent_k, size_t graph_descent_candidates,
            size_t graph_descent_iters, float graph_descent_delta, uint64_t seed, size_t n_threads) {
@@ -364,6 +364,12 @@ NB_MODULE(_hyperhull, m) {
             cfg.beta = beta;
             cfg.residual = residual;
             cfg.seed = seed;
+            // re-projecting a row costs dim·pca_dims FLOPs: negligible at 128-d, +55% graph time at 1536-d
+            const bool cheap_projection = d <= 2 * pca_dims;
+            const bool reproject = graph_method == "search" && graph_reproject.value_or(cheap_projection);
+            const bool z_unused = graph_k == 0 || reproject;
+            cfg.stream_z = stream_z.value_or(cheap_projection && z_unused);
+            expect(!cfg.stream_z || z_unused, "build_router: stream_z needs graph_k=0 or graph_reproject");
             double ctor_s = 0.0, graph_s = 0.0, graph_cand_s = 0.0;
             size_t descent_iters = 0;
             std::shared_ptr<hh::FastBuild> built;
@@ -376,10 +382,7 @@ NB_MODULE(_hyperhull, m) {
                     is_f16 ? static_cast<const uint16_t*>(rows.data()) : nullptr, n, d, cfg);
                 // z (n × pca_dims fp32) is the largest build buffer; free it before the router constructor when
                 // nothing reads it (no graph, or a graph that re-projects its rows block by block)
-                // re-projecting a row costs dim·pca_dims FLOPs: negligible at 128-d, +55% graph time at 1536-d
-                const bool cheap_projection = d <= 2 * pca_dims;
-                const bool reproject = graph_method == "search" && graph_reproject.value_or(cheap_projection);
-                if (graph_k == 0 || reproject) {
+                if (z_unused) {
                     built->z_ordered.clear(); built->z_ordered.shrink_to_fit();
                     built->centered_norm2.clear(); built->centered_norm2.shrink_to_fit();
                 }
@@ -445,7 +448,7 @@ NB_MODULE(_hyperhull, m) {
         "pca_sample"_a = 32768, "coarse_epochs"_a = 2.5, "sample_rows_per_list"_a = 256, "fine_epochs"_a = 2.5,
         "gamma"_a = 0.5f, "beta"_a = 0.0f, "residual"_a = true, "bitplane"_a = true,
         "graph_k"_a = 16, "graph_shortlist"_a = 64, "graph_fine_cells"_a = 128, "graph_rerank"_a = 40,
-        "graph_refine"_a = 350, "graph_reverse"_a = true, "graph_reproject"_a = nb::none(),
+        "graph_refine"_a = 350, "graph_reverse"_a = true, "graph_reproject"_a = nb::none(), "stream_z"_a = nb::none(),
         "graph_method"_a = "search", "graph_coarse_probe"_a = 8, "graph_pool_cells"_a = 48, "graph_candidates"_a = 32,
         "graph_descent_k"_a = 24, "graph_descent_candidates"_a = 24, "graph_descent_iters"_a = 10,
         "graph_descent_delta"_a = 0.001f,

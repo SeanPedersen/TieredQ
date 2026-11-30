@@ -89,6 +89,65 @@ std::vector<float> mean_row(const float* rows, size_t n, size_t dim) {
     return mean;
 }
 
+// z = Pᵀ(x − mean) for blocks of input rows: centred fp32 copy in a caller-owned slab, one sgemm per block.
+class Projector {
+   public:
+    Projector(const float* rows_f32, const uint16_t* rows_f16, size_t dim, const std::vector<float>& mean,
+              const std::vector<float>& proj, size_t pca_dims, const tq::tieredq_detail::TrainingLinalg& linalg)
+        : f32_(rows_f32), f16_(rows_f16), dim_(dim), pca_dims_(pca_dims), mean_(mean), proj_(proj), linalg_(linalg) {}
+
+    // Rows row_of(0 .. count) -> z (count × pca_dims); norm2 (nullable) receives ||x − mean||².
+    // parallel: OpenMP decode + the caller's BLAS threads; otherwise a single-threaded decode (inside omp loops).
+    template <typename RowOf>
+    void project(RowOf row_of, size_t count, float* slab, float* z, float* norm2, bool parallel) const {
+        auto centre = [&](size_t i) {
+            const size_t r = row_of(i);
+            float* dst = slab + i * dim_;
+            if (f16_ != nullptr)
+                decode_f16_row(f16_ + r * dim_, dim_, dst);
+            else
+                std::copy_n(f32_ + r * dim_, dim_, dst);
+            float n2 = 0.0f;
+            for (size_t d = 0; d < dim_; ++d) {
+                const float c = dst[d] - mean_[d];
+                dst[d] = c;
+                n2 += c * c;
+            }
+            if (norm2 != nullptr) norm2[i] = n2;
+        };
+        if (parallel) {
+#pragma omp parallel for schedule(static)
+            for (size_t i = 0; i < count; ++i) centre(i);
+        } else {
+            for (size_t i = 0; i < count; ++i) centre(i);
+        }
+        const char trans_t = 'T', trans_n = 'N';
+        const int m_pca = static_cast<int>(pca_dims_), k_dim = static_cast<int>(dim_), n_cnt = static_cast<int>(count);
+        const float one = 1.0f, zero = 0.0f;
+        linalg_.gemm(&trans_t, &trans_n, &m_pca, &n_cnt, &k_dim, &one, proj_.data(), &k_dim, slab, &k_dim, &zero, z,
+                     &m_pca);
+    }
+
+   private:
+    const float* f32_;
+    const uint16_t* f16_;
+    size_t dim_, pca_dims_;
+    const std::vector<float>& mean_;
+    const std::vector<float>& proj_;
+    const tq::tieredq_detail::TrainingLinalg& linalg_;
+};
+
+// resid2 = max(||x − mean||² − ||z||², 0): the energy outside the PCA subspace.
+void outside_energy(const float* z, const float* norm2, size_t count, size_t pca_dims, float* resid2) {
+#pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < count; ++i) {
+        const float* zr = z + i * pca_dims;
+        float zn2 = 0.0f;
+        for (size_t d = 0; d < pca_dims; ++d) zn2 += zr[d] * zr[d];
+        resid2[i] = std::max(norm2[i] - zn2, 0.0f);
+    }
+}
+
 // Pack 4-bit codes (dims multiple of 64) into the AVX2 layout: block b byte j = c[64b+j] | (c[64b+32+j] << 4).
 inline void pack4_row(const uint8_t* c, size_t dims, uint8_t* dst) {
     const size_t n_blocks = dims / 64;
@@ -201,51 +260,27 @@ FastBuild::FastBuild(const float* rows_f32, const uint16_t* rows_f16, size_t n_r
     }
     stats.pca_s = secs_since(t0);
 
-    // 2. Chunked parallel FP16/FP32 -> centered slab -> sgemm projection + exact norm2 & resid2
+    // 2. Chunked parallel FP16/FP32 -> centered slab -> sgemm projection + exact norm2 & resid2.
+    // Streaming (cfg.stream_z) never holds the full (n_rows, pca_dims) z: each stage re-projects the rows it needs.
     t0 = std::chrono::steady_clock::now();
-    std::vector<float> z(n_rows * pca_dims);
+    const bool stream = cfg.stream_z;
+    const Projector projector(rows_f32, rows_f16, dim, mean, proj, pca_dims, linalg);
+    std::vector<float> z;
     std::vector<float> norm2(n_rows), resid2(n_rows);
     constexpr size_t kChunk = 8192;
     std::vector<float> slab(std::min(n_rows, kChunk) * dim);
-    {
+    if (!stream) {
+        z.resize(n_rows * pca_dims);
         const tqd::BlasThreads blas_threads;
-        const char trans_t = 'T', trans_n = 'N';
-        const int m_pca = static_cast<int>(pca_dims), k_dim = static_cast<int>(dim);
-        const float one = 1.0f, zero = 0.0f;
         for (size_t first = 0; first < n_rows; first += kChunk) {
             const size_t cnt = std::min(kChunk, n_rows - first);
-#pragma omp parallel for schedule(static)
-            for (size_t i = 0; i < cnt; ++i) {
-                const size_t r = first + i;
-                float* dst = slab.data() + i * dim;
-                if (is_f16)
-                    decode_f16_row(rows_f16 + r * dim, dim, dst);
-                else
-                    std::copy_n(rows_f32 + r * dim, dim, dst);
-                float n2 = 0.0f;
-                for (size_t d = 0; d < dim; ++d) {
-                    const float c = dst[d] - mean[d];
-                    dst[d] = c;
-                    n2 += c * c;
-                }
-                norm2[r] = n2;
-            }
-            const int n_cnt = static_cast<int>(cnt);
-            linalg.gemm(&trans_t, &trans_n, &m_pca, &n_cnt, &k_dim, &one,
-                        proj.data(), &k_dim, slab.data(), &k_dim, &zero,
-                        z.data() + first * pca_dims, &m_pca);
-#pragma omp parallel for schedule(static)
-            for (size_t i = 0; i < cnt; ++i) {
-                const size_t r = first + i;
-                const float* zr = z.data() + r * pca_dims;
-                float zn2 = 0.0f;
-                for (size_t d = 0; d < pca_dims; ++d) zn2 += zr[d] * zr[d];
-                resid2[r] = std::max(norm2[r] - zn2, 0.0f);
-            }
+            float* z_block = z.data() + first * pca_dims;
+            projector.project([first](size_t i) { return first + i; }, cnt, slab.data(), z_block, norm2.data() + first, true);
+            outside_energy(z_block, norm2.data() + first, cnt, pca_dims, resid2.data() + first);
         }
+        slab.clear();
+        slab.shrink_to_fit();
     }
-    slab.clear();
-    slab.shrink_to_fit();
     stats.project_s = secs_since(t0);
 
     // 3a. Coarse TieredQ e-means partition directly in PCA space
@@ -253,10 +288,23 @@ FastBuild::FastBuild(const float* rows_f32, const uint16_t* rows_f16, size_t n_r
     const size_t coarse_sample = std::min(n_rows, n_coarse * cfg.sample_rows_per_list);
     auto coarse_picked = tqd::TrainingRng(cfg.seed).choice(n_rows, coarse_sample);
     std::sort(coarse_picked.begin(), coarse_picked.end());
+    std::vector<float> coarse_rows;  // streaming: the projected training sample only
+    if (stream) {
+        coarse_rows.resize(coarse_sample * pca_dims);
+        const tqd::BlasThreads blas_threads;
+        for (size_t first = 0; first < coarse_sample; first += kChunk) {
+            const size_t cnt = std::min(kChunk, coarse_sample - first);
+            projector.project([&](size_t i) { return static_cast<size_t>(coarse_picked[first + i]); }, cnt,
+                              slab.data(), coarse_rows.data() + first * pca_dims, nullptr, true);
+        }
+    }
     const tqd::TrainingRowSource source = [&](const uint32_t* positions, size_t n, float* out) {
 #pragma omp parallel for schedule(static)
-        for (size_t i = 0; i < n; ++i)
-            std::copy_n(z.data() + static_cast<size_t>(coarse_picked[positions[i]]) * pca_dims, pca_dims, out + i * pca_dims);
+        for (size_t i = 0; i < n; ++i) {
+            const float* src = stream ? coarse_rows.data() + static_cast<size_t>(positions[i]) * pca_dims
+                                      : z.data() + static_cast<size_t>(coarse_picked[positions[i]]) * pca_dims;
+            std::copy_n(src, pca_dims, out + i * pca_dims);
+        }
     };
     tq::TieredQCoarseTraining training;
     training.assignment_supers = 0;
@@ -267,8 +315,22 @@ FastBuild::FastBuild(const float* rows_f32, const uint16_t* rows_f16, size_t n_r
     coarse_z.resize(n_coarse * coarse_dims);
     for (size_t c = 0; c < n_coarse; ++c)
         std::copy_n(coarse_full.data() + c * pca_dims, coarse_dims, coarse_z.data() + c * coarse_dims);
+    coarse_rows.clear(); coarse_rows.shrink_to_fit();
     std::vector<uint32_t> assignment(n_rows);
-    tqd::BlasAssigner(coarse).assign(z.data(), n_rows, assignment.data());
+    const tqd::BlasAssigner assigner(coarse);
+    if (!stream) {
+        assigner.assign(z.data(), n_rows, assignment.data());
+    } else {
+        std::vector<float> z_block(std::min(n_rows, kChunk) * pca_dims);
+        const tqd::BlasThreads blas_threads;
+        for (size_t first = 0; first < n_rows; first += kChunk) {
+            const size_t cnt = std::min(kChunk, n_rows - first);
+            projector.project([first](size_t i) { return first + i; }, cnt, slab.data(), z_block.data(),
+                              norm2.data() + first, true);
+            outside_energy(z_block.data(), norm2.data() + first, cnt, pca_dims, resid2.data() + first);
+            assigner.assign(z_block.data(), cnt, assignment.data() + first);
+        }
+    }
     stats.coarse_s = secs_since(t0);
 
     // 3b. Fine TieredQ e-means inside each coarse list in PCA space (one list per thread)
@@ -280,6 +342,8 @@ FastBuild::FastBuild(const float* rows_f32, const uint16_t* rows_f16, size_t n_r
     ids.resize(n_rows);
     fine_offsets.assign(n_fine + 1, 0);
     std::vector<float> fine_cent_z(n_fine * pca_dims);
+    // streaming: per-cell Σz and per-list Σz² (fp64) replace the later pass over z for the sketch statistics
+    std::vector<double> cell_sum(stream ? n_fine * pca_dims : 0), list_sq(stream ? n_coarse * pca_dims : 0);
     {
         const tqd::BlasThreads single_blas(1);
 #pragma omp parallel
@@ -291,8 +355,14 @@ FastBuild::FastBuild(const float* rows_f32, const uint16_t* rows_f16, size_t n_r
                 const size_t count = static_cast<size_t>(coarse_offsets[list + 1] - first);
                 const uint32_t* list_rows = members.data() + first;
                 std::vector<float> cell(count * pca_dims), centroids, half_norms;
-                for (size_t i = 0; i < count; ++i)
-                    std::copy_n(z.data() + static_cast<size_t>(list_rows[i]) * pca_dims, pca_dims, cell.data() + i * pca_dims);
+                if (stream) {
+                    std::vector<float> list_slab(count * dim);
+                    projector.project([list_rows](size_t i) { return static_cast<size_t>(list_rows[i]); }, count,
+                                      list_slab.data(), cell.data(), nullptr, false);
+                } else {
+                    for (size_t i = 0; i < count; ++i)
+                        std::copy_n(z.data() + static_cast<size_t>(list_rows[i]) * pca_dims, pca_dims, cell.data() + i * pca_dims);
+                }
                 const size_t k = std::min(m, count);
                 std::vector<uint32_t> labels(count, 0), fine_members;
                 if (k >= 2) {
@@ -313,6 +383,19 @@ FastBuild::FastBuild(const float* rows_f32, const uint16_t* rows_f16, size_t n_r
                 std::vector<int64_t> fine_local;
                 group_by(labels.data(), count, trained, fine_local, fine_members);
                 for (size_t i = 0; i < count; ++i) ids[first + static_cast<int64_t>(i)] = list_rows[fine_members[i]];
+                if (stream) {
+                    double* sq = list_sq.data() + list * pca_dims;
+                    for (size_t c = 0; c < trained; ++c) {
+                        double* sum = cell_sum.data() + (list * m + c) * pca_dims;
+                        for (int64_t j = fine_local[c]; j < fine_local[c + 1]; ++j) {
+                            const float* zr = cell.data() + static_cast<size_t>(fine_members[static_cast<size_t>(j)]) * pca_dims;
+                            for (size_t d = 0; d < pca_dims; ++d) {
+                                sum[d] += zr[d];
+                                sq[d] += static_cast<double>(zr[d]) * zr[d];
+                            }
+                        }
+                    }
+                }
                 for (size_t slot = 0; slot < m; ++slot) {
                     const size_t src_c = slot % trained;
                     const size_t sz = slot < trained ? static_cast<size_t>(fine_local[src_c + 1] - fine_local[src_c]) : 0;
@@ -330,8 +413,10 @@ FastBuild::FastBuild(const float* rows_f32, const uint16_t* rows_f16, size_t n_r
     t0 = std::chrono::steady_clock::now();
     members.clear(); members.shrink_to_fit();
     assignment.clear(); assignment.shrink_to_fit();
-    permute_rows_in_place(z.data(), pca_dims, ids.data(), n_rows);
-    z_ordered = std::move(z);
+    if (!stream) {
+        permute_rows_in_place(z.data(), pca_dims, ids.data(), n_rows);
+        z_ordered = std::move(z);
+    }
     std::vector<float> resid2_ord(n_rows);
     centered_norm2.resize(n_rows);
     if (is_f16)
@@ -414,23 +499,40 @@ FastBuild::FastBuild(const float* rows_f32, const uint16_t* rows_f16, size_t n_r
             cell_of_row[static_cast<size_t>(r)] = static_cast<uint32_t>(f);
 
     std::vector<double> s_sum(pca_dims, 0.0), s_sum2(pca_dims, 0.0);
-#pragma omp parallel
-    {
-        std::vector<double> lsum(pca_dims, 0.0), lsum2(pca_dims, 0.0);
-#pragma omp for schedule(static)
-        for (size_t r = 0; r < n_rows; ++r) {
-            const float* zr = z_ordered.data() + r * pca_dims;
-            const float* ch = cfg.residual ? (cent_hat.data() + static_cast<size_t>(cell_of_row[r]) * pca_dims) : nullptr;
+    if (stream) {
+        // Σ(z − ĉ) = Σ_f (S1_f − n_f ĉ_f), Σ(z − ĉ)² = Σz² − 2 Σ_f ĉ_f·S1_f + Σ_f n_f ĉ_f² (ĉ = 0 without residual)
+        for (size_t list = 0; list < n_coarse; ++list)
+            for (size_t d = 0; d < pca_dims; ++d) s_sum2[d] += list_sq[list * pca_dims + d];
+        for (size_t f = 0; f < n_fine; ++f) {
+            const double n_f = static_cast<double>(fine_offsets[f + 1] - fine_offsets[f]);
+            const double* sum = cell_sum.data() + f * pca_dims;
+            const float* ch = cent_hat.data() + f * pca_dims;
             for (size_t d = 0; d < pca_dims; ++d) {
-                const double v = ch ? (zr[d] - ch[d]) : zr[d];
-                lsum[d] += v;
-                lsum2[d] += v * v;
+                const double c = cfg.residual ? static_cast<double>(ch[d]) : 0.0;
+                s_sum[d] += sum[d] - n_f * c;
+                s_sum2[d] += n_f * c * c - 2.0 * c * sum[d];
             }
         }
+        cell_sum.clear(); cell_sum.shrink_to_fit();
+    } else {
+#pragma omp parallel
+        {
+            std::vector<double> lsum(pca_dims, 0.0), lsum2(pca_dims, 0.0);
+#pragma omp for schedule(static)
+            for (size_t r = 0; r < n_rows; ++r) {
+                const float* zr = z_ordered.data() + r * pca_dims;
+                const float* ch = cfg.residual ? (cent_hat.data() + static_cast<size_t>(cell_of_row[r]) * pca_dims) : nullptr;
+                for (size_t d = 0; d < pca_dims; ++d) {
+                    const double v = ch ? (zr[d] - ch[d]) : zr[d];
+                    lsum[d] += v;
+                    lsum2[d] += v * v;
+                }
+            }
 #pragma omp critical
-        for (size_t d = 0; d < pca_dims; ++d) {
-            s_sum[d] += lsum[d];
-            s_sum2[d] += lsum2[d];
+            for (size_t d = 0; d < pca_dims; ++d) {
+                s_sum[d] += lsum[d];
+                s_sum2[d] += lsum2[d];
+            }
         }
     }
     sketch_lo.resize(pca_dims);
@@ -446,27 +548,46 @@ FastBuild::FastBuild(const float* rows_f32, const uint16_t* rows_f16, size_t n_r
     sketch_codes.resize(n_rows * (pca_dims / 2));
     sketch_bias.resize(n_rows);
     sketch_resid.resize(n_rows);
-#pragma omp parallel
-    {
-        std::vector<uint8_t> c(pca_dims);
-#pragma omp for schedule(static)
-        for (size_t r = 0; r < n_rows; ++r) {
-            const float* zr = z_ordered.data() + r * pca_dims;
-            const float* ch = cfg.residual ? (cent_hat.data() + static_cast<size_t>(cell_of_row[r]) * pca_dims) : nullptr;
-            float en2 = 0.0f, cross = 0.0f;
-            for (size_t d = 0; d < pca_dims; ++d) {
-                const float val = ch ? (zr[d] - ch[d]) : zr[d];
-                const float qv = std::clamp(std::rint((val - sketch_lo[d]) / sketch_step[d]), 0.0f, 15.0f);
-                c[d] = static_cast<uint8_t>(qv);
-                const float eh = sketch_lo[d] + sketch_step[d] * qv;
-                en2 += eh * eh;
-                if (ch) cross += ch[d] * eh;
-            }
-            pack4_row(c.data(), pca_dims, sketch_codes.data() + r * (pca_dims / 2));
-            const float r2 = resid2_ord[r];
-            sketch_bias[r] = en2 + 2.0f * cross + r2;
-            sketch_resid[r] = std::sqrt(r2);
+    auto encode_row = [&](size_t r, const float* zr, uint8_t* c) {
+        const float* ch = cfg.residual ? (cent_hat.data() + static_cast<size_t>(cell_of_row[r]) * pca_dims) : nullptr;
+        float en2 = 0.0f, cross = 0.0f;
+        for (size_t d = 0; d < pca_dims; ++d) {
+            const float val = ch ? (zr[d] - ch[d]) : zr[d];
+            const float qv = std::clamp(std::rint((val - sketch_lo[d]) / sketch_step[d]), 0.0f, 15.0f);
+            c[d] = static_cast<uint8_t>(qv);
+            const float eh = sketch_lo[d] + sketch_step[d] * qv;
+            en2 += eh * eh;
+            if (ch) cross += ch[d] * eh;
         }
+        pack4_row(c, pca_dims, sketch_codes.data() + r * (pca_dims / 2));
+        const float r2 = resid2_ord[r];
+        sketch_bias[r] = en2 + 2.0f * cross + r2;
+        sketch_resid[r] = std::sqrt(r2);
+    };
+    if (!stream) {
+#pragma omp parallel
+        {
+            std::vector<uint8_t> c(pca_dims);
+#pragma omp for schedule(static)
+            for (size_t r = 0; r < n_rows; ++r) encode_row(r, z_ordered.data() + r * pca_dims, c.data());
+        }
+    } else {
+        // re-project the reordered stored vectors slab by slab
+        const Projector ordered(is_f16 ? nullptr : vectors_f32.data(), is_f16 ? vectors_f16.data() : nullptr, dim, mean,
+                                proj, pca_dims, linalg);
+        std::vector<float> z_block(std::min(n_rows, kChunk) * pca_dims);
+        const tqd::BlasThreads blas_threads;
+        for (size_t first = 0; first < n_rows; first += kChunk) {
+            const size_t cnt = std::min(kChunk, n_rows - first);
+            ordered.project([first](size_t i) { return first + i; }, cnt, slab.data(), z_block.data(), nullptr, true);
+#pragma omp parallel
+            {
+                std::vector<uint8_t> c(pca_dims);
+#pragma omp for schedule(static)
+                for (size_t i = 0; i < cnt; ++i) encode_row(first + i, z_block.data() + i * pca_dims, c.data());
+            }
+        }
+        slab.clear(); slab.shrink_to_fit();
     }
     stats.quantize_s = secs_since(t0);
 }

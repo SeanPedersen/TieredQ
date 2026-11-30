@@ -3,7 +3,7 @@
 // 2. Chunked parallel FP16->FP32 projection + exact norm2/resid2 computation via sgemm.
 // 3. Two-level TieredQ e-means partition directly in PCA space (6x fewer FLOPs on 1536-d, tighter cells).
 // 4. Parallel OpenMP Gaussian-clipped 4-bit quantization of fine centroids & cell residuals.
-// 5. Retains ordered z, resid and centered norms so graph builds skip re-projection.
+// 5. Retains ordered z, resid and centered norms so graph builds skip re-projection (unless stream_z).
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +25,9 @@ struct BuildConfig {
     float beta = 0.0f;
     bool residual = true;
     uint64_t seed = 42;
+    // never hold the full (n_rows, pca_dims) fp32 z: re-project rows per stage (~3 projections instead of 1);
+    // z_ordered stays empty, so graphs must re-project their rows
+    bool stream_z = false;
 };
 
 struct BuildStats {
