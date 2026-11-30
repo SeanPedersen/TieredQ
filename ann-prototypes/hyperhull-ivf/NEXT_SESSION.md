@@ -1,80 +1,53 @@
-# Follow-up prompt (paste into a new Claude Code session in this repo)
+# Follow-up prompt: attach-later graph + GloVe build peak RAM (GH #67)
 
-Continue the hyperhull-ivf experiment. Read `CLAUDE.md` first (findings + layout), then this file.
+Paste into a new Claude Code session in `ann-prototypes/hyperhull-ivf`. Read `CLAUDE.md` first, especially
+"Graph optional? `graph_k=0` vs graph vs FAISS" and "GH #67 build-time proposals".
 
-**Hard rule:** run ALL compute on host `hartmut` (36 cores, 62 GB, i9-7980XE Skylake-X). The local laptop has
-~6 GB free and crashed once. Locally only edit files, then sync and run remotely (remote shell is zsh: split
-lists with `${=VAR}`):
+## Context (2026-11-30, result of the no-graph study)
+- `graph_k=0` builds faster at full scale (GloVe-1.18M 29–32 → 5.2–5.5 s, 5.5–6×; DBpedia-305k 10.9 → 6.8 s, 1.6×)
+  and costs latency at a fixed recall (GloVe +36–44%; DBpedia +15–19% at R .90, +46–58% at .95/.99; SIFT-100k 2–3×).
+- DBpedia: no-graph beats FAISS PQ192x4fs on build, RAM and latency. GloVe: FAISS PQ50x4fs wins peak build RAM
+  (1.05 vs 1.88 GB; HyperHull's builder adds ~1.55 GB above its input, independent of the graph) and latency.
+- Graph stays the default; `graph_k=0` is the fast-build mode. Cheap graph params are dominated: do not retry.
 
-```bash
-rsync -az --exclude .venv --exclude __pycache__ --exclude .cache --exclude native/build --exclude .git \
-  ~/projects/TieredQ/ann-prototypes/hyperhull-ivf hartmut:projects/playground/
-ssh hartmut 'cd ~/projects/playground/hyperhull-ivf && uv sync -q && ...'
-```
+## Hardware
+- Runs are local (i7-8550U, 4 cores / 8 threads, ~10 GB free). Data is in `~/data/ann`. Use hartmut only if it is
+  reachable again.
+- Laptop timings swing ±6–10% within a session and up to 2.4× on a thermally drifted build (DBpedia 10.9 → 26.4 s).
+  Compare only configs run back to back, bracket with the baseline, and read stage timers.
+- In zsh, run command sequences through a shell function, not `$VAR` (no word splitting).
 
-## Status (2026-11-30): HyperHull (FP16 rerank) — FastBuild + Bit-Plane 2→4-bit Residual Sketches + FP16 Rerank
-Process-isolated local comparison (`experiments/native/bench_fair.py`, 8-core i7-8550U AVX2+FMA+F16C, 100k DBpedia-1536, Q=500):
-| Method | Build (s) | Peak RAM | Query RAM | R≥0.95 (1t / 8t) | R≥0.99 (1t / 8t) |
-|---|---:|---:|---:|---:|---:|
-| **HyperHull (FP16 rerank)** | **5.76** | **878 MB** | **403 MB** | **71.4 µs / 41.8k q/s** | **154.7 µs / 19.7k q/s** |
-| FAISS IVF-PQ192x4fs+Refine | 8.07 | 1,269 MB | 705 MB | 159.8 µs / 12.2k q/s | 388.8 µs / 5.2k q/s |
-| FAISS IVF-RaBitQ1fs+Refine | 8.12 | 1,290 MB | 720 MB | 375.8 µs / 5.5k q/s | 1,163.9 µs / 1.9k q/s |
-| FAISS RR+IVF-RaBitQ1fs+Refine | 19.44 | 1,965 MB | 841 MB | 497.4 µs / 4.0k q/s | 1,205.5 µs / 1.7k q/s |
-| FAISS RR+IVF-RaBitQ4fs+Refine | 27.48 | 1,964 MB | 931 MB | 783.8 µs / 3.2k q/s | 1,477.7 µs / 1.4k q/s |
-| Annoy (100 trees) | 28.35 | 1,420 MB | 822 MB | 6,606.8 µs / 320 q/s | 18,521.4 µs / 130 q/s |
+## Steps (smallest decisive first)
+1. **Build RAM overhead (~1.55 GB above input on GloVe-1.18M and DBpedia-305k, graph or not; FAISS adds 548 MB on
+   GloVe).** `bench_fair.py` now reports input / build peak / build extra separately (harness copies excluded). Find
+   the builder stage that sets the peak: sample VmRSS per `FastBuild` stage (projection slabs, z, e-means scratch,
+   reorder, quantize, ctor). Suspects: z (n·pca_dims·4 B = 606 MB GloVe) coexisting with reordered z / codes.
+2. **Attach-later design** (serve the `graph_k=0` index, build the graph in the background):
+   - `set_graph` mutates `graph_` without synchronisation: swap an immutable graph via an atomic pointer
+     (searches read the pointer once per query), or gate on a published `graph_k_`.
+   - `build_router` releases `z_ordered`; a later `build_graph(z=None)` re-projects (cheap at 128-d, costly at
+     1536-d). Keeping z costs n·pca_dims·4 B (600 MB GloVe-1.18M, 312 MB DBpedia) — prefer re-projection in slabs.
+   - Measure time to first query, graph attach time while serving at 8 thr, and the latency during/after attach.
+     Verify with `check_router.py` plus a concurrent search + `set_graph` stress test.
+3. **Record:** update `CLAUDE.md`; comment on #67 (ask the user before posting).
 
-Full DBpedia-1536 (305k, 8 thr): build **13.58 s** (3.35× vs baseline `45.55 s`, 4.57× vs FAISS `62.10 s`), peak RSS **2.47 GB** (−56%),
-1-thr latency **49.3 / 70.2 / 186.1 µs** @ R≥0.90/0.95/0.99 (**2.10–2.34×** faster than FAISS PQ192x4fs).
-Full details + SIFT-100k/1M and GloVe-100k/1.18M tables in `CLAUDE.md`.
+## Do not redo
+- Cell-batched pools (`graph_method="cells"`) and native NN-descent (`graph_method="descent"`): both lose graph
+  recall at equal time.
+- Graph param cuts as a "free" speedup: each one loses graph recall (table in CLAUDE.md). The cheap graph here is
+  judged on the query frontier, not on graph recall.
+- Coarse e-means sampling or epochs: no gain at 1.18M, where the assignment dominates.
+- Selection micro-optimisation: identical output, no measurable gain.
+- The no-graph / cheap-graph frontier study (results in CLAUDE.md): cheap graph params lose to both alternatives.
 
-Completed (all passing `experiments/native/check_router.py`):
-- Native FP16 exact rerank (`l2sq_f16` AVX2+F16C / AVX-512), accepting FP16/FP32 in `HullRouter` and `build_router`.
-- Hot-path fixes: prime `kStride=17` in `select_about`, 8-bit radix non-mutating `kth_key`, `kQueryBlock=64`, direct
-  layout-order `fine_codes_`/`fine_bias_`, `expand()` hop-2 dedup (`kExpandedBit`) + sliding prefetch (`kExpandAhead=12`) + 4-row SIMD.
-- Bit-plane nested TieredQ (`bitplane=True, residual=True`): 32 B 2-bit MSB Pass 1 (`U2Weights128`, −47% DRAM) →
-  exact Gaussian-clipped 4-bit PCA-256 Pass 2 (0 extra total bytes).
-- All-C++ streaming PCA-first `FastBuild` (`cpp/builder.hpp/.cpp`) + `build_graph_from_z` (clusters coarse+fine directly
-  in PCA space, skips re-projection during graph build, frees intermediates zero-copy).
-
-## Next opportunities (when hartmut is back / for next iteration)
-1. **Low-dim / non-multiple-of-32 support (e.g. GloVe-100)**: eliminate 100→128 zero-padding and skip 8 B `p1_aux` `resid`
-   when `pca_dims == D` (cuts GloVe Pass-1 bytes from 40 B → 28 B/vec, closing the 100k GloVe gap vs FAISS PQ50x4fs).
-2. **FP16/int8 rerank store compression (TieredQ codec)** for billion-scale / SSD-backed rerank.
-3. **Adaptive `expand_exact`** (early-stop exact graph evaluations when sketch lower bound exceeds current k-th distance).
-4. **Full-scale validation on hartmut** (36 cores, 62 GB) on full DBpedia-305k, SIFT-1M, GloVe-1.18M, and 10M+ datasets.
-
-## Tooling (all on hartmut)
-- Standalone bench: `cd native && g++ -std=c++20 -O3 -g -march=native bench/hullbench.cpp cpp/router.cpp -o ~/hullbench`
-  `HH_PREFIX_DIMS=128 taskset -c 20 ~/hullbench ~/hullexport256 3 T,F,V,R[,G] ...` → recall, µs/query, stage µs
-  (project, coarse, fine, sketch = pass 1 + its selection, refine = pass 2, rerank). `HH_SAME_QUERY=1` = cache-hot
-  compute floor (any value, even empty, enables it). `HH_FINE_DIMS=64` ranks fine cells on 64 dims.
-- Exported indexes: `~/hullexport256` (m32, PCA-256, 4-bit; reference), `~/hx_m{16,32}_p256_b{2,4}`.
-- Python on an export: `uv run python experiments/native/bench_export.py ~/hullexport256 128 T,F,V,R ...`
-- Correctness: `uv run python experiments/native/check_router.py` (exhaustive = brute force,
-  single and two-pass, threads equal). Selector microbenches: `select_bench.cpp`, `select_parts.cpp` there.
-- Profiling: `perf record -F 4999` + `perf report --sort sym|srcline`; no call graphs available.
-
-## What is known (do not redo)
-- Single core is limited by ~12 line-fill buffers: scattered ~2 KB reads reach ~8 GB/s, FAISS's long lists ~13.
-  Prefetch hint/distance (also per-record in pass 1), gap-merging, streaming top-n: no gain.
-- Cell-level hulls cannot approach the oracle in 1536-d (directional spread carries no signal; see CLAUDE.md).
-  Only free win at cell level: + β·r² in the fine bias (needs accurate, e.g. PCA-256, fine centroids).
-- Graph: self-search graphs miss the hard neighbours; reverse edges fix most of it. Rebuild-with-expansion and
-  extra NN-descent rounds are not worth their build time.
-
-## Next steps (in order)
-Done: graph in Python bindings (`HullRouter.build_graph`, `search(..., hops, expand_from, expand_k, expand_exact)`),
-parallel reverse-edge merge, graph checks in `check_router.py` (all pass), end-to-end bench above.
-1. ~~Build time~~ done (CLAUDE.md "Build time"): eigh PCA + TieredQ e-means partition, 38 s → ~9 s wall on a
-   loaded host (186 CPU-s vs 655), equal recall. Next if needed: projection/quantize in C++, graph self-search
-   (2.2 s) params, then the TieredQ codec for the exact-rerank store (recall per RAM; full vectors on SSD).
-2. **Cheaper expansion**: exact distances dominate (E per hop × ~0.6 µs); try sketch-only first hop + one exact
-   round, expand_exact adaptive (stop when sketch score > current kth bound).
-3. **Residual 2-bit PCA-256 sketch** (validated: 64 B, V@0.99 80 vs 200 for current pass 1) → likely drops
-   pass 2 and helps expansion scoring. Needs `native_arrays` change + re-export.
-4. **Fine ranking**: β·r² in fine bias + two-stage fine ranking (128 → 256 dims on survivors), validated −30% vectors.
-5. Memory: graph k=8 or delta-coded ids; sketch aux as fp16.
-
-## Later
-- Memory (46 MB vs 36 MB): sketch bias/residual as fp16, or PCA-192 sketch.
-- Repeat on GloVe / another dataset and a non-Skylake-X CPU (AVX-512 licence effects differ).
+## Tooling
+- **`experiments/native/sweep_build.py <ds> [--n 0] '<json>' ...`:** process-isolated frontier per config, with
+  build, coarse and graph stage s, peak MB and µs at 0.90 / 0.95 / 0.99.
+- **`experiments/native/bench_fair.py --hh '<json>' --tag t`:** `build_router` overrides; adds `build_stats` to the
+  JSON in `.cache/`.
+- **`experiments/native/graph_probe.py`:** graph recall@16 against exact k-NN on 2,000 sampled rows.
+- **`experiments/native/selfsearch_bench.py`:** pinned single-thread per-row self-search cost plus a hash of the
+  result ids.
+- **Correctness:** `uv run python experiments/native/check_router.py`.
+- **`bench_fair.py` grid:** widened scans/reranks for every build; `hops=0` added to graph builds, only `hops=0` for
+  `graph_k=0`. Full-scale results in `.cache/fair_{glove,dbpedia}_full_*_{g1,ng,fz,g2}.json`.

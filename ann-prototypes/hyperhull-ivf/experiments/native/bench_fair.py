@@ -16,6 +16,8 @@ Methods:
 
 Usage:
   uv run python experiments/native/bench_fair.py dbpedia|sift|glove [--methods m1,m2,...] [--threads 8]
+      [--hh '{"graph_cells": false}'] [--tag name]
+  --hh overrides build_router keyword arguments of the hyperhull worker (JSON); --tag suffixes the result files.
 """
 
 from __future__ import annotations
@@ -104,6 +106,33 @@ def release_heap() -> None:
         pass
 
 
+def reset_peak_rss() -> None:
+    """Reset VmHWM to the current RSS (Linux clear_refs 5), so a later VmHWM read covers only what follows."""
+    with open("/proc/self/clear_refs", "w", encoding="utf-8") as fh:
+        fh.write("5")
+
+
+def measured_build(build, base: np.ndarray):
+    """Run build() with a fresh peak counter. Returns (result, seconds, memory dict in MB).
+
+    input_mb is the resident set just before the build (loaded vectors + queries + GT + libraries),
+    build_peak_mb the VmHWM during the build alone (input included, loading excluded),
+    build_extra_mb = build_peak_mb - input_mb, the memory the index build adds on top of its input.
+    """
+    _, load_peak_mb = proc_mem_mb()
+    release_heap()
+    reset_peak_rss()
+    input_mb, _ = proc_mem_mb()
+    t0 = time.perf_counter()
+    result = build()
+    build_s = time.perf_counter() - t0
+    _, build_peak_mb = proc_mem_mb()
+    mem = dict(load_peak_mb=load_peak_mb, input_mb=input_mb, input_vectors_mb=base.nbytes / 2**20,
+               build_peak_mb=build_peak_mb,
+               build_extra_mb=build_peak_mb - input_mb)
+    return result, build_s, mem
+
+
 def timed(fn, repeats: int = 3):
     best_s, best_out = float("inf"), None
     for _ in range(repeats):
@@ -138,8 +167,8 @@ def load_for_method(dataset: str, method: str, n: int):
             pq_m=192, raw_dim=1536, metric="euclidean", small=small,
         )
         if method == "hyperhull":
-            return base_mm, q_test, gt, cfg
-        return np.ascontiguousarray(base_mm, dtype=np.float32), q_test, gt, cfg
+            return np.array(base_mm, dtype=np.float16, copy=True), q_test, gt, cfg
+        return np.array(base_mm, dtype=np.float32, copy=True), q_test, gt, cfg
 
     if dataset == "sift":
         queries = np.fromfile(DATA_DIR / "sift_q.f32", dtype=np.float32).reshape(-1, 128)
@@ -153,8 +182,8 @@ def load_for_method(dataset: str, method: str, n: int):
             pq_m=64, raw_dim=128, metric="euclidean", small=small,
         )
         if method == "hyperhull":
-            return np.ascontiguousarray(base_mm, dtype=np.float16), q_test, gt, cfg
-        return np.ascontiguousarray(base_mm, dtype=np.float32), q_test, gt, cfg
+            return np.array(base_mm, dtype=np.float16, copy=True), q_test, gt, cfg
+        return np.array(base_mm, dtype=np.float32, copy=True), q_test, gt, cfg
 
     if dataset == "glove":
         raw = np.array(np.load(DATA_DIR / "glove_base.npy", mmap_mode="r")[sl], dtype=np.float32, copy=True)
@@ -181,13 +210,25 @@ def load_for_method(dataset: str, method: str, n: int):
     raise ValueError(f"unknown dataset: {dataset}")
 
 
-def worker_hyperhull(dataset: str, n: int, threads: int) -> dict:
+def widen_grid(scans: tuple, rrs: tuple, hops: tuple, nlist: int, has_graph: bool) -> tuple[tuple, tuple, tuple]:
+    """Wider scans / reranks so plain search can reach R@10 0.99, plus a no-hop config.
+
+    A graph build keeps its hop configs next to hops=0, so its frontier contains the plain-search frontier of the
+    same partition; a graph_k=0 build gets hops=0 only (the router ignores hops without a graph).
+    """
+    widen = (1.5, 2.0, 3.0)
+    (t_last, f_last), (v_last, r_last) = scans[-1], rrs[-1]
+    wider_scans = tuple(dict.fromkeys((min(round(t_last * w), nlist), round(f_last * w)) for w in widen))
+    wider_rrs = tuple((round(v_last * w), round(r_last * w)) for w in widen[:2])
+    no_hop = ((0, 0, 0),)
+    return scans + wider_scans, rrs + wider_rrs, no_hop + hops if has_graph else no_hop
+
+
+def worker_hyperhull(dataset: str, n: int, threads: int, overrides: dict) -> dict:
     from hyperhull_native import build_router
 
     base, q, gt, cfg = load_for_method(dataset, "hyperhull", n)
-    t0 = time.perf_counter()
-    router, st = build_router(
-        base,
+    build_args = dict(
         coarse_lists=cfg["nlist"],
         fine_per_coarse=cfg["fine_per_coarse"],
         pca_dims=cfg["pca_dims"],
@@ -205,8 +246,8 @@ def worker_hyperhull(dataset: str, n: int, threads: int) -> dict:
         seed=42,
         n_threads=threads,
     )
-    build_s = time.perf_counter() - t0
-    _, build_peak_mb = proc_mem_mb()
+    build_args.update(overrides)
+    (router, st), build_s, mem = measured_build(lambda: build_router(base, **build_args), base)
 
     del base
     release_heap()
@@ -238,15 +279,18 @@ def worker_hyperhull(dataset: str, n: int, threads: int) -> dict:
         rrs = ((16, 120), (24, 180), (36, 260), (48, 350), (64, 480))
         hops = ((1, 12, 6), (2, 16, 8), (2, 20, 12), (2, 30, 18), (2, 36, 24))
 
-    router.search(q[:64], K, n_threads=threads, shortlist=scans[0][0], fine_cells=scans[0][1],
-                  rerank=rrs[0][0], refine=rrs[0][1], hops=1, expand_from=10, expand_k=GRAPH_K, expand_exact=5)
+    has_graph = build_args["graph_k"] > 0
+    scans, rrs, hops = widen_grid(scans, rrs, hops, cfg["nlist"], has_graph)
+    warm_hop = hops[-1]
+    warm = dict(shortlist=scans[0][0], fine_cells=scans[0][1], rerank=rrs[0][0], refine=rrs[0][1],
+                hops=warm_hop[0], expand_from=warm_hop[1], expand_k=GRAPH_K, expand_exact=warm_hop[2])
+    router.search(q[:64], K, n_threads=threads, **warm)
     query_rss_mb, _ = proc_mem_mb()
 
     prev = os.sched_getaffinity(0)
     os.sched_setaffinity(0, {BENCH_CORE})
     time.sleep(1.5)
-    router.search(q[:64], K, n_threads=1, shortlist=scans[0][0], fine_cells=scans[0][1],
-                  rerank=rrs[0][0], refine=rrs[0][1], hops=1, expand_from=10, expand_k=GRAPH_K, expand_exact=5)
+    router.search(q[:64], K, n_threads=1, **warm)
     pts = []
     for (T, F), (V, R), (H, P, E) in itertools.product(scans, rrs, hops):
         p = dict(shortlist=T, fine_cells=F, rerank=V, refine=R, hops=H, expand_from=P, expand_k=GRAPH_K, expand_exact=E)
@@ -271,7 +315,7 @@ def worker_hyperhull(dataset: str, n: int, threads: int) -> dict:
         dt_mt, _ = timed(lambda: router.search(q, K, n_threads=threads, **b["p"]), repeats=3)
         b["qps"] = len(q) / dt_mt
 
-    post_rss_mb, final_hwm_mb = proc_mem_mb()
+    post_rss_mb, _ = proc_mem_mb()
     return dict(
         method="hyperhull",
         label="HyperHull (FP16 rerank)",
@@ -279,7 +323,9 @@ def worker_hyperhull(dataset: str, n: int, threads: int) -> dict:
         n=n,
         build_s=build_s,
         build_no_graph_s=build_s - float(st["graph_s"]),
-        build_peak_mb=max(build_peak_mb, final_hwm_mb),
+        build_stats={k: float(v) for k, v in st.items()},
+        build_overrides=overrides,
+        **mem,
         query_rss_mb=max(query_rss_mb, post_rss_mb),
         max_recall=max(x["r"] for x in pts),
         targets=results,
@@ -300,12 +346,14 @@ def worker_faiss(dataset: str, method: str, n: int, threads: int) -> dict:
     spec, label = specs[method]
 
     faiss.omp_set_num_threads(threads)
-    t0 = time.perf_counter()
-    index = faiss.index_factory(dim, spec)
-    index.train(base)
-    index.add(base)
-    build_s = time.perf_counter() - t0
-    _, build_peak_mb = proc_mem_mb()
+
+    def build():
+        idx = faiss.index_factory(dim, spec)
+        idx.train(base)
+        idx.add(base)
+        return idx
+
+    index, build_s, mem = measured_build(build, base)
 
     del base
     release_heap()
@@ -361,7 +409,7 @@ def worker_faiss(dataset: str, method: str, n: int, threads: int) -> dict:
         dt_mt, _ = timed(lambda: index.search(q, K), repeats=3)
         b["qps"] = len(q) / dt_mt
 
-    post_rss_mb, final_hwm_mb = proc_mem_mb()
+    post_rss_mb, _ = proc_mem_mb()
     return dict(
         method=method,
         label=label,
@@ -369,7 +417,7 @@ def worker_faiss(dataset: str, method: str, n: int, threads: int) -> dict:
         dataset=dataset,
         n=n,
         build_s=build_s,
-        build_peak_mb=max(build_peak_mb, final_hwm_mb),
+        **mem,
         query_rss_mb=max(query_rss_mb, post_rss_mb),
         max_recall=max(x["r"] for x in pts),
         targets=results,
@@ -381,16 +429,21 @@ def worker_annoy(dataset: str, n: int, threads: int) -> dict:
 
     base, q, gt, cfg = load_for_method(dataset, "annoy", n)
     dim, metric = cfg["raw_dim"], cfg["metric"]
-    t0 = time.perf_counter()
-    idx = AnnoyIndex(dim, metric)
-    for i in range(len(base)):
-        idx.add_item(i, base[i])
-    t_add = time.perf_counter() - t0
-    t1 = time.perf_counter()
-    idx.build(ANNOY_TREES, n_jobs=threads)
-    t_tree = time.perf_counter() - t1
-    build_s = t_add + t_tree
-    _, build_peak_mb = proc_mem_mb()
+    stage_s = {}
+
+    def build():
+        t0 = time.perf_counter()
+        index = AnnoyIndex(dim, metric)
+        for i in range(len(base)):
+            index.add_item(i, base[i])
+        stage_s["add"] = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        index.build(ANNOY_TREES, n_jobs=threads)
+        stage_s["tree"] = time.perf_counter() - t1
+        return index
+
+    idx, build_s, mem = measured_build(build, base)
+    t_add, t_tree = stage_s["add"], stage_s["tree"]
 
     del base
     release_heap()
@@ -440,7 +493,7 @@ def worker_annoy(dataset: str, n: int, threads: int) -> dict:
         dt_mt, _ = timed(run_mt, repeats=reps)
         b["qps"] = len(q_list) / dt_mt
 
-    post_rss_mb, final_hwm_mb = proc_mem_mb()
+    post_rss_mb, _ = proc_mem_mb()
     return dict(
         method="annoy",
         label=f"Annoy ({ANNOY_TREES} trees)",
@@ -449,7 +502,7 @@ def worker_annoy(dataset: str, n: int, threads: int) -> dict:
         build_s=build_s,
         add_s=t_add,
         tree_s=t_tree,
-        build_peak_mb=max(build_peak_mb, final_hwm_mb),
+        **mem,
         query_rss_mb=max(query_rss_mb, post_rss_mb),
         max_recall=max(x["r"] for x in pts),
         targets=results,
@@ -462,17 +515,19 @@ def print_summary(dataset: str, n: int, records: list[dict], threads: int) -> No
     for target in TARGETS:
         tk = f"{target:.2f}"
         print(f"\n### Recall@10 >= {tk}", flush=True)
-        print(f"| {'Method':<30} | {'Build (s)':>9} | {'Peak RAM':>10} | {'Query RAM':>10} | {'1-thr (us)':>10} | {f'{threads}-thr QPS':>10} | {'Recall':>7} |", flush=True)
-        print(f"|{'-'*32}|{'-'*11}|{'-'*12}|{'-'*12}|{'-'*12}|{'-'*12}|{'-'*9}|", flush=True)
+        print(f"| {'Method':<30} | {'Build (s)':>9} | {'Input':>9} | {'+Build':>9} | {'Peak RAM':>10} | {'Query RAM':>10} | {'1-thr (us)':>10} | {f'{threads}-thr QPS':>10} | {'Recall':>7} |", flush=True)
+        print(f"|{'-'*32}|{'-'*11}|{'-'*11}|{'-'*11}|{'-'*12}|{'-'*12}|{'-'*12}|{'-'*12}|{'-'*9}|", flush=True)
         for rec in records:
             b_s = f"{rec['build_s']:.2f}"
             pk = f"{rec['build_peak_mb']:6.0f} MB"
+            inp = f"{rec['input_mb']:5.0f} MB"
+            extra = f"{rec['build_extra_mb']:5.0f} MB"
             qr = f"{rec['query_rss_mb']:6.0f} MB"
             t = rec["targets"].get(tk)
             if t is None:
-                print(f"| {rec['label']:<30} | {b_s:>9} | {pk:>10} | {qr:>10} | {'N/R':>10} | {'N/R':>10} | {rec['max_recall']:7.4f} |", flush=True)
+                print(f"| {rec['label']:<30} | {b_s:>9} | {inp:>9} | {extra:>9} | {pk:>10} | {qr:>10} | {'N/R':>10} | {'N/R':>10} | {rec['max_recall']:7.4f} |", flush=True)
             else:
-                print(f"| {rec['label']:<30} | {b_s:>9} | {pk:>10} | {qr:>10} | {t['us']:10.1f} | {t['qps']:10.0f} | {t['r']:7.4f} |", flush=True)
+                print(f"| {rec['label']:<30} | {b_s:>9} | {inp:>9} | {extra:>9} | {pk:>10} | {qr:>10} | {t['us']:10.1f} | {t['qps']:10.0f} | {t['r']:7.4f} |", flush=True)
 
 
 def main() -> None:
@@ -481,6 +536,8 @@ def main() -> None:
     ap.add_argument("--n", type=int, default=100_000, help="Subset size (0 = full dataset)")
     ap.add_argument("--methods", default=",".join(DEFAULT_METHODS))
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 8)
+    ap.add_argument("--hh", default="{}", help="JSON build_router overrides for the hyperhull worker")
+    ap.add_argument("--tag", default="", help="Suffix of the result file names")
     ap.add_argument("--worker", default=None, help="Internal: run single method in this process")
     ap.add_argument("--out", default=None, help="Internal: JSON output path for worker")
     args = ap.parse_args()
@@ -488,7 +545,7 @@ def main() -> None:
     if args.worker is not None:
         m = args.worker
         if m == "hyperhull":
-            rec = worker_hyperhull(args.dataset, args.n, args.threads)
+            rec = worker_hyperhull(args.dataset, args.n, args.threads, json.loads(args.hh))
         elif m.startswith("faiss_"):
             rec = worker_faiss(args.dataset, m, args.n, args.threads)
         elif m == "annoy":
@@ -506,9 +563,10 @@ def main() -> None:
     for i, m in enumerate(methods):
         if i > 0:
             time.sleep(3.0)
-        out_path = CACHE_DIR / f"fair_{args.dataset}_{tag}_{m}.json"
+        suffix = f"_{args.tag}" if args.tag else ""
+        out_path = CACHE_DIR / f"fair_{args.dataset}_{tag}_{m}{suffix}.json"
         print(f"Running isolated worker: dataset={args.dataset} ({tag}) method={m} ...", flush=True)
-        cmd = [sys.executable, __file__, args.dataset, "--n", str(args.n), "--worker", m, "--out", str(out_path), "--threads", str(args.threads)]
+        cmd = [sys.executable, __file__, args.dataset, "--n", str(args.n), "--worker", m, "--out", str(out_path), "--threads", str(args.threads), "--hh", args.hh]
         subprocess.run(cmd, check=True)
         rec = json.loads(out_path.read_text(encoding="utf-8"))
         records.append(rec)
@@ -516,10 +574,10 @@ def main() -> None:
         t99 = rec["targets"].get("0.99")
         s95 = f"{t95['us']:.1f}us/{t95['qps']:.0f}qps" if t95 else "N/R"
         s99 = f"{t99['us']:.1f}us/{t99['qps']:.0f}qps" if t99 else "N/R"
-        print(f"  done {rec['label']}: build={rec['build_s']:.2f}s peak={rec['build_peak_mb']:.0f}MB "
+        print(f"  done {rec['label']}: build={rec['build_s']:.2f}s input={rec['input_mb']:.0f}MB +build={rec['build_extra_mb']:.0f}MB peak={rec['build_peak_mb']:.0f}MB "
               f"query_ram={rec['query_rss_mb']:.0f}MB | R95={s95} | R99={s99}", flush=True)
 
-    summary_path = CACHE_DIR / f"fair_{args.dataset}_{tag}_all.json"
+    summary_path = CACHE_DIR / f"fair_{args.dataset}_{tag}_all{suffix}.json"
     summary_path.write_text(json.dumps(records, indent=2), encoding="utf-8")
     print_summary(args.dataset, args.n, records, args.threads)
 

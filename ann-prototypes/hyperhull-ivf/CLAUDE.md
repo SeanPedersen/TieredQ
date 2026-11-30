@@ -259,3 +259,32 @@ Laptop thermals move the same build by up to 40% within a session (DBpedia-100k 
     no measurable gain (57–59 µs/row, noise ±6%) → reverted.
   - Left: sibling-batched multi-query 2-bit kernel (share code loads/unpacking across rows of a fine cell, est. ≤20–30%
     of graph); coarse assignment on coarse_dims (2–4× fewer FLOPs, changes partition, needs frontier + seed check).
+
+## Graph optional? `graph_k=0` vs graph vs FAISS (2026-11-30, local i7-8550U 8 thr, Q=500, two windows)
+`bench_fair.py` grid: every build gets 1.5/2/3× wider scans + 1.5/2× reranks; graph builds also get `hops=0` (so their
+frontier contains the plain-search one of the same partition), `graph_k=0` builds only `hops=0`.
+RAM accounting (fixed same day): all loaders copy the input into anonymous memory (no mmap; `np.ascontiguousarray` of a
+float32 memmap returned the map itself), `/proc/self/clear_refs` 5 resets VmHWM after loading. `input_mb` = RSS before
+the build (vectors + queries + GT + ~45 MB interpreter/libs), `build_peak_mb` = VmHWM during the build only,
+`build_extra_mb` = peak − input, `load_peak_mb` separately. Earlier peak figures in this file mix in loader copies.
+| Full scale | Build s (graph stage) | Input / +build / peak MB | Query MB | 1-thr µs R≥.90 / .95 / .99 |
+|---|---:|---:|---:|---:|
+| DBpedia-305k graph | 10.9–26.4 (5.4–11.3) | 948 / 1,580 / 2,528 | 1,059 | 52–54 / 72–75 / 183–192 |
+| DBpedia-305k `graph_k=0` | **6.8** | 948 / 1,582 / 2,530 | 1,042 | 61–62 / 110–114 / 288–290 |
+| DBpedia FAISS PQ192x4fs | 54–70 | 1,854 / 1,875 / 3,729 | 1,948 | 103–107 / 155–212 / 416–434 |
+| GloVe-1.18M graph | 29–32 (23–27) | 330 / 1,561 / 1,890 | 581 | 192–204 / 405–424 / N/R |
+| GloVe-1.18M `graph_k=0` | **5.2–5.5** | 330 / 1,548 / 1,878 | 522 | 276–277 / 573–584 / N/R |
+| GloVe FAISS PQ50x4fs | 7.6–7.8 | 503 / 548 / 1,051 | 601 | 186–189 / 333–507 / N/R |
+Build s drifts thermally (same config 10.9 vs 19.3 vs 26.4 s); the no-graph build is the graph build minus its graph
+stage (non-graph stages 4.5–5.5 s GloVe, 5.5–6.8 s DBpedia). 8-thr QPS also drifted (FAISS GloVe .90: 22k vs 5.6k).
+100k triage (no-graph µs vs graph): DBpedia +20–60%, SIFT 2–3× slower, GloVe-100k equal. Cheap graph
+(16,32,24,100) is dominated everywhere.
+- The graph raises no recall ceiling; it cuts the scan needed for a given recall (GloVe-1.18M R≥0.90: 128/500 lists/cells
+  + 1 hop vs 192/800 plain). Its value grows with N (GloVe 0% at 100k → ~40% at 1.18M) and is largest on SIFT.
+- No graph: build 5.5–6× faster on GloVe-1.18M, 1.6× on DBpedia; latency +36–44% GloVe, +15–19% (R .90) /
+  +46–58% (.95/.99) DBpedia. Graph adds only n·16·4 B query RAM and no build peak.
+- **Build RAM is the open problem, not the graph:** HyperHull's build adds ~1.55 GB above its input on both datasets
+  (GloVe 5.4× the 289 MB input vs FAISS 548 MB; DBpedia 1.58 GB vs FAISS 1.88 GB on a 2× larger f32 input).
+- DBpedia: no-graph beats FAISS on build, input+build RAM, query RAM, latency. GloVe: FAISS wins peak RAM and latency.
+- Decision: graph stays default; `graph_k=0` is the documented fast-build mode (high-dim data). Attach-later is the
+  route to both.
