@@ -1,11 +1,18 @@
 // Combined hull router search (see router.hpp for the scoring model).
 #include "router.hpp"
 
+#include <tieredq/tieredq.h>
+#include <tieredq/tieredq_blocks.h>
+#include <tieredq/tieredq_refinement.h>
+
+#include "tieredq_ivf_assign.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <limits>
@@ -41,6 +48,18 @@ struct Scratch {
     std::vector<uint64_t> mask;  // bitmap for sort_by_bitmap (all zero between uses)
     std::vector<Scored> best;
     std::vector<uint64_t> seen;  // row bitmap for graph expansion (all zero between uses)
+    // TieredQ final scoring (when set): the query block's weights (one batched GEMM), a reusable fast-scan scanner
+    // and a scratch block the candidates' codes are written into
+    std::vector<tq::TieredQQuery> tq_weights;
+    std::unique_ptr<tq::TieredQFastBlocks::Scanner> tq_scanner;
+    uint64_t tq_scanner_generation = 0;
+    std::vector<uint8_t> tq_block;
+    std::vector<float> tq_scores;
+    std::vector<uint8_t> tq_prefix_rows, tq_suffix_rows;  // refinement: the rescored candidates' codes
+    std::vector<tq::TieredQRefinementQuery> tq_refine_queries;
+    std::vector<float> sq8_centered;  // SQ8 final scoring: query - lo
+    std::vector<std::pair<int64_t, int64_t>> tq_ranges;  // stage-1 TieredQ: selected record ranges  // refinement: the query block's suffix queries
+    std::vector<uint32_t> tq_docs;
     std::vector<uint32_t> touched, expand_rows, expand_recs, expand_sel;
     std::vector<float> expand_score;
     std::vector<float> q_f32;  // decoded f16 query block for build_graph
@@ -358,6 +377,30 @@ void append_exact(const float* q, const uint32_t* rows, size_t count, const Inde
         if (i + kRerankAhead < count) prefetch(vector_of(i + kRerankAhead), vector_bytes);
         out.emplace_back(l2sq(q, vector_of(i), ix.dim), rows[i]);
     }
+}
+
+// Squared L2 from the query to an SQ8 row: centered[i] = q[i] - lo[i], value - q = step * code - centered.
+float l2sq_sq8(const float* centered, const float* step, const uint8_t* code, size_t dim) {
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 16 <= dim; i += 16) {
+        const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(code + i));
+        const __m256 c0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(bytes));
+        const __m256 c1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(bytes, 8)));
+        const __m256 d0 = _mm256_fmsub_ps(_mm256_loadu_ps(step + i), c0, _mm256_loadu_ps(centered + i));
+        const __m256 d1 = _mm256_fmsub_ps(_mm256_loadu_ps(step + i + 8), c1, _mm256_loadu_ps(centered + i + 8));
+        acc0 = _mm256_fmadd_ps(d0, d0, acc0);
+        acc1 = _mm256_fmadd_ps(d1, d1, acc1);
+    }
+    const __m256 acc = _mm256_add_ps(acc0, acc1);
+    __m128 sum = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+    float total = _mm_cvtss_f32(_mm_add_ss(sum, _mm_shuffle_ps(sum, sum, 1)));
+    for (; i < dim; ++i) {
+        const float d = step[i] * static_cast<float>(code[i]) - centered[i];
+        total += d * d;
+    }
+    return total;
 }
 
 // Runs work(begin, end) over contiguous row ranges on n_threads threads.
@@ -692,6 +735,167 @@ void Router::route_block(const float* queries, size_t count, Scratch& s, QuerySt
     }
 }
 
+void Router::set_tieredq(const tq::TieredQ* codec, const tq::TieredQFastBlocks* blocks, const uint8_t* codes,
+                         size_t bytes_per_vector) {
+    tq_ = codec;
+    tq_blocks_ = codec != nullptr ? blocks : nullptr;
+    ++tq_generation_;
+    tq_codes_ = codec != nullptr ? codes : nullptr;
+    tq_bytes_ = codec != nullptr ? bytes_per_vector : 0;
+}
+
+void Router::set_refinement(const tq::TieredQRefinement* refinement, const uint8_t* suffix_rows, size_t suffix_bytes) {
+    tq_refinement_ = refinement;
+    tq_suffix_ = refinement != nullptr ? suffix_rows : nullptr;
+    tq_suffix_bytes_ = refinement != nullptr ? suffix_bytes : 0;
+}
+
+void Router::refine_final(const float* q, size_t slot, const SearchParams& p, Scratch& s) const {
+    const size_t count = std::min(p.tq_refine, s.best.size());
+    if (count == 0) return;
+    std::partial_sort(s.best.begin(), s.best.begin() + count, s.best.end());
+    s.best.resize(count);
+    // prefix rows: the candidates' slot rows written into the scratch block and unpacked as encode() rows
+    constexpr size_t kSlotRound = 16;
+    const size_t capacity = (count + kSlotRound - 1) / kSlotRound * kSlotRound;
+    const size_t bytes = tq_blocks_->block_bytes(capacity);
+    if (s.tq_block.size() < bytes + tq::TieredQFastBlocks::alignment) s.tq_block.assign(bytes + tq::TieredQFastBlocks::alignment, 0);
+    auto* block = reinterpret_cast<uint8_t*>(
+        (reinterpret_cast<uintptr_t>(s.tq_block.data()) + tq::TieredQFastBlocks::alignment - 1) &
+        ~(uintptr_t{tq::TieredQFastBlocks::alignment} - 1));
+    const size_t prefix_bytes = tq_->bytes_per_vector();
+    s.tq_suffix_rows.resize(count * tq_suffix_bytes_);
+    for (size_t i = 0; i < count; ++i) {
+        const size_t row = s.best[i].second & kRowMask;
+        tq_blocks_->write_slot_row(block, capacity, i, tq_codes_ + row * tq_bytes_);
+        std::memcpy(s.tq_suffix_rows.data() + i * tq_suffix_bytes_, tq_suffix_ + row * tq_suffix_bytes_, tq_suffix_bytes_);
+    }
+    s.tq_docs.resize(count);
+    std::iota(s.tq_docs.begin(), s.tq_docs.end(), 0u);
+    s.tq_prefix_rows.resize(count * prefix_bytes);
+    tq_blocks_->rows(block, capacity, s.tq_docs.data(), count, s.tq_prefix_rows.data());
+    s.tq_scores.resize(count);
+    tq_refinement_->score(s.tq_prefix_rows.data(), s.tq_suffix_rows.data(), count, s.tq_refine_queries[slot], s.tq_scores.data());
+    tq_->map_scores(q, s.tq_scores.data(), count);
+    for (size_t i = 0; i < count; ++i) s.best[i].first = -s.tq_scores[i];
+}
+
+void Router::set_tieredq_stage1(const uint8_t* block, const uint8_t* suffix_rows) {
+    tq_stage1_block_ = block;
+    tq_stage1_suffix_ = block != nullptr ? suffix_rows : nullptr;
+}
+
+void Router::finish_tieredq_stage1(const float* q, size_t slot, const SearchParams& p, Scratch& s, float* out_dist,
+                                   int64_t* out_ids, QueryStats& stats) const {
+    const size_t n = ix_.n_vectors;
+    if (s.tq_scanner == nullptr || s.tq_scanner_generation != tq_generation_) {
+        s.tq_scanner = std::make_unique<tq::TieredQFastBlocks::Scanner>(tq_blocks_->scanner(s.tq_weights[slot]));
+        s.tq_scanner_generation = tq_generation_;
+    } else {
+        tq_blocks_->reset(*s.tq_scanner, s.tq_weights[slot]);
+    }
+    // The selected cells (address order) as record ranges, merged into spans aligned to the kernel's chunks: each
+    // span is scanned once in place and only its selected records are kept, so a chunk shared by neighbouring
+    // cells is scored once.
+    s.best.clear();
+    const int64_t align = static_cast<int64_t>(tq_blocks_->range_alignment()), rows = static_cast<int64_t>(n);
+    s.tq_ranges.clear();
+    for (const uint32_t pos : s.fine_sel) {
+        const int64_t rb = record_offsets_[pos], re = record_offsets_[pos + 1];
+        if (rb == re) continue;
+        if (!s.tq_ranges.empty() && s.tq_ranges.back().second == rb) s.tq_ranges.back().second = re;
+        else s.tq_ranges.emplace_back(rb, re);
+    }
+    size_t scanned = 0, processed = 0, spans = 0;
+    for (size_t i = 0; i < s.tq_ranges.size();) {
+        const int64_t span_begin = s.tq_ranges[i].first / align * align;
+        int64_t span_end = std::min(rows, (s.tq_ranges[i].second + align - 1) / align * align);
+        size_t j = i + 1;
+        for (; j < s.tq_ranges.size() && s.tq_ranges[j].first / align * align <= span_end; ++j)
+            span_end = std::min(rows, std::max(span_end, (s.tq_ranges[j].second + align - 1) / align * align));
+        const size_t count = static_cast<size_t>(span_end - span_begin);
+        s.tq_scores.resize(count);
+        s.tq_scanner->score_range(tq_stage1_block_, n, static_cast<size_t>(span_begin), count, s.tq_scores.data());
+        for (; i < j; ++i)
+            for (int64_t rec = s.tq_ranges[i].first; rec < s.tq_ranges[i].second; ++rec)
+                s.best.emplace_back(-s.tq_scores[static_cast<size_t>(rec - span_begin)], static_cast<uint32_t>(rec));
+        processed += count;
+        ++spans;
+    }
+    scanned = s.best.size();
+    const size_t ranges = spans;
+    stats.sketched = static_cast<uint32_t>(scanned);
+    stats.stage_ns[kSketch] = 0;
+    // best records by prefix score; with a refinement, the best tq_refine are rescored by prefix + suffix
+    const bool refine = tq_refinement_ != nullptr && p.tq_refine > 0 && slot < s.tq_refine_queries.size();
+    const size_t keep = std::min(s.best.size(), refine ? std::max(p.tq_refine, p.k) : p.k);
+    std::partial_sort(s.best.begin(), s.best.begin() + keep, s.best.end());
+    s.best.resize(keep);
+    if (refine) {
+        const size_t prefix_bytes = tq_->bytes_per_vector();
+        s.tq_docs.resize(keep);
+        s.tq_prefix_rows.resize(keep * prefix_bytes);
+        s.tq_suffix_rows.resize(keep * tq_suffix_bytes_);
+        for (size_t i = 0; i < keep; ++i) {
+            s.tq_docs[i] = s.best[i].second;
+            std::memcpy(s.tq_suffix_rows.data() + i * tq_suffix_bytes_, tq_stage1_suffix_ + size_t{s.best[i].second} * tq_suffix_bytes_,
+                        tq_suffix_bytes_);
+        }
+        tq_blocks_->rows(tq_stage1_block_, n, s.tq_docs.data(), keep, s.tq_prefix_rows.data());
+        s.tq_scores.resize(keep);
+        tq_refinement_->score(s.tq_prefix_rows.data(), s.tq_suffix_rows.data(), keep, s.tq_refine_queries[slot], s.tq_scores.data());
+        for (size_t i = 0; i < keep; ++i) s.best[i].first = -s.tq_scores[i];
+    }
+    const size_t n_out = std::min(p.k, s.best.size());
+    std::partial_sort(s.best.begin(), s.best.begin() + n_out, s.best.end());
+    s.tq_scores.resize(n_out);
+    for (size_t i = 0; i < n_out; ++i) s.tq_scores[i] = -s.best[i].first;
+    tq_->map_scores(q, s.tq_scores.data(), n_out);  // L2: -|q - x|²
+    for (size_t i = 0; i < p.k; ++i) {
+        const uint32_t row = i < n_out ? record_row_[s.best[i].second] : 0;
+        out_dist[i] = i < n_out ? -s.tq_scores[i] : std::numeric_limits<float>::infinity();
+        out_ids[i] = i >= n_out ? -1 : p.rows ? static_cast<int64_t>(row) : ix_.ids[row];
+    }
+    stats.reranked = static_cast<uint32_t>(ranges);  // stage-1 ops: scanned ranges, and documents processed
+    stats.expanded = static_cast<uint32_t>(processed);
+}
+
+void Router::set_sq8(const uint8_t* codes, const float* lo, const float* step) {
+    sq8_codes_ = codes;
+    sq8_lo_ = codes != nullptr ? lo : nullptr;
+    sq8_step_ = codes != nullptr ? step : nullptr;
+}
+
+void Router::append_final(const float* q, const uint32_t* rows, size_t count, Scratch& s) const {
+    if (tq_ == nullptr && sq8_codes_ != nullptr) {
+        const size_t dim = ix_.dim;
+        s.sq8_centered.resize(dim);
+        for (size_t i = 0; i < dim; ++i) s.sq8_centered[i] = q[i] - sq8_lo_[i];
+        auto code_of = [&](size_t i) { return sq8_codes_ + static_cast<size_t>(rows[i]) * dim; };
+        for (size_t i = 0; i < std::min(kRerankAhead, count); ++i) prefetch(code_of(i), dim);
+        for (size_t i = 0; i < count; ++i) {
+            if (i + kRerankAhead < count) prefetch(code_of(i + kRerankAhead), dim);
+            s.best.emplace_back(l2sq_sq8(s.sq8_centered.data(), sq8_step_, code_of(i), dim), rows[i]);
+        }
+        return;
+    }
+    if (tq_ == nullptr || s.tq_weights.empty()) return append_exact(q, rows, count, ix_, s.best);
+    constexpr size_t kSlotRound = 16;
+    const size_t capacity = (count + kSlotRound - 1) / kSlotRound * kSlotRound;
+    const size_t bytes = tq_blocks_->block_bytes(capacity);
+    if (s.tq_block.size() < bytes + tq::TieredQFastBlocks::alignment) s.tq_block.assign(bytes + tq::TieredQFastBlocks::alignment, 0);
+    auto* block = reinterpret_cast<uint8_t*>(
+        (reinterpret_cast<uintptr_t>(s.tq_block.data()) + tq::TieredQFastBlocks::alignment - 1) &
+        ~(uintptr_t{tq::TieredQFastBlocks::alignment} - 1));
+    // every live slot is overwritten; padding slots keep earlier candidates' bytes and their scores are dropped
+    for (size_t i = 0; i < count; ++i)
+        tq_blocks_->write_slot_row(block, capacity, i, tq_codes_ + static_cast<size_t>(rows[i]) * tq_bytes_);
+    s.tq_scores.resize(count);
+    s.tq_scanner->score(block, capacity, count, s.tq_scores.data());
+    tq_->map_scores(q, s.tq_scores.data(), count);  // L2: -|q - x|²
+    for (size_t i = 0; i < count; ++i) s.best.emplace_back(-s.tq_scores[i], rows[i]);
+}
+
 void Router::finish_query(const float* q, size_t slot, const SearchParams& p, Scratch& s, float* out_dist,
                           int64_t* out_ids, QueryStats& stats) const {
     const IndexView& x = ix_;
@@ -887,6 +1091,12 @@ void Router::finish_query(const float* q, size_t slot, const SearchParams& p, Sc
         select_about(s.fine_score.data(), s.fine_ids.data(), s.fine_score.size(), p.fine_cells, s.fine_sel, s.select);
         sort_by_bitmap(s.fine_sel, fine_bias_.size(), s.mask);
         lap(kFine);
+    }
+
+    if (tq_stage1_block_ != nullptr && slot < s.tq_weights.size()) {
+        finish_tieredq_stage1(q, slot, p, s, out_dist, out_ids, stats);
+        lap(kRerank);
+        return;
     }
 
     // 4. member sketch
@@ -1114,9 +1324,17 @@ void Router::finish_query(const float* q, size_t slot, const SearchParams& p, Sc
         lap(kRefine);
     }
 
-    // 5. exact rerank
+    // 5. exact (or TieredQ-code) rerank
     s.best.clear();
-    append_exact(q, s.cand_sel.data(), s.cand_sel.size(), x, s.best);
+    if (tq_ != nullptr && slot < s.tq_weights.size()) {
+        if (s.tq_scanner == nullptr || s.tq_scanner_generation != tq_generation_) {
+            s.tq_scanner = std::make_unique<tq::TieredQFastBlocks::Scanner>(tq_blocks_->scanner(s.tq_weights[slot]));
+            s.tq_scanner_generation = tq_generation_;
+        } else {
+            tq_blocks_->reset(*s.tq_scanner, s.tq_weights[slot]);
+        }
+    }
+    append_final(q, s.cand_sel.data(), s.cand_sel.size(), s);
     const size_t n_rerank = s.best.size();
     lap(kRerank);
 
@@ -1126,6 +1344,7 @@ void Router::finish_query(const float* q, size_t slot, const SearchParams& p, Sc
         expand(q, p, s, -2.0f * sw.offset, score_scale, 2.0f * x.gamma * resid_q, stats);
         lap(kExpand);
     }
+    if (tq_refinement_ != nullptr && p.tq_refine > 0 && slot < s.tq_refine_queries.size()) refine_final(q, slot, p, s);
     const size_t n_out = std::min(p.k, s.best.size());
     std::partial_sort(s.best.begin(), s.best.begin() + n_out, s.best.end());
     for (size_t i = 0; i < p.k; ++i) {
@@ -1325,7 +1544,7 @@ void Router::expand(const float* q, const SearchParams& p, Scratch& s, float ful
         }
         select_smallest(s.expand_score.data(), nullptr, n_new, p.expand_exact, s.expand_sel, s.select);
         for (auto& sel : s.expand_sel) sel = s.expand_rows[sel];
-        append_exact(q, s.expand_sel.data(), s.expand_sel.size(), x, s.best);
+        append_final(q, s.expand_sel.data(), s.expand_sel.size(), s);
     }
     for (const uint32_t row : s.touched) s.seen[row / 64] = 0;
     stats.expanded = static_cast<uint32_t>(expanded);
@@ -1479,6 +1698,9 @@ void Router::build_graph_from_candidates(size_t k, const uint32_t* candidates, s
             valid_rows.clear();
             for (size_t j = 0; j < n_candidates; ++j)
                 if (cand[j] != UINT32_MAX && cand[j] != r) valid_rows.push_back(cand[j]);
+            // leaf candidates list a neighbour once per shared leaf
+            std::sort(valid_rows.begin(), valid_rows.end());
+            valid_rows.erase(std::unique(valid_rows.begin(), valid_rows.end()), valid_rows.end());
             const float* q = ix_.vectors != nullptr ? ix_.vectors + r * ix_.dim : q_f32.data();
             if (ix_.vectors_f16 != nullptr) f16_to_f32(ix_.vectors_f16 + r * ix_.dim, ix_.dim, q_f32.data());
             scored.clear();
@@ -1539,19 +1761,31 @@ void Router::set_graph(const uint32_t* neighbours, size_t k) {
 void Router::search_range(const float* queries, size_t n_queries, const SearchParams& p, float* out_dist,
                           int64_t* out_ids, QueryStats* stats) const {
     Scratch& s = scratch();
+    s.tq_weights.clear();
     for (size_t first = 0; first < n_queries; first += kQueryBlock) {
         const size_t count = std::min(kQueryBlock, n_queries - first);
         const float* block = queries + first * ix_.dim;
         route_block(block, count, s, stats + first);
+        if (tq_ != nullptr) {
+            const auto t0 = Clock::now();
+            s.tq_weights = tq_->query_weights_gemm(block, count);
+            if (tq_refinement_ != nullptr && p.tq_refine > 0) s.tq_refine_queries = tq_refinement_->query_gemm(block, count, s.tq_weights);  // one fused GEMM per query block
+            const uint64_t per_query = elapsed_ns(t0, Clock::now()) / count;
+            for (size_t j = 0; j < count; ++j) stats[first + j].stage_ns[kProject] += per_query;
+        }
         for (size_t j = 0; j < count; ++j) {
             const size_t i = first + j;
             finish_query(block + j * ix_.dim, j, p, s, out_dist + i * p.k, out_ids + i * p.k, stats[i]);
         }
     }
+    s.tq_weights.clear();
+    s.tq_refine_queries.clear();
 }
 
 void Router::search_batch(const float* queries, size_t n_queries, const SearchParams& p, size_t n_threads,
                           float* out_dist, int64_t* out_ids, QueryStats* stats) const {
+    // the TieredQ query GEMM runs on each search thread: no OpenBLAS pool (it livelocks pinned searches)
+    const tq::tieredq_detail::BlasThreads single_blas(1);
     n_threads = std::max<size_t>(1, std::min(n_threads, n_queries));
     if (n_threads == 1) return search_range(queries, n_queries, p, out_dist, out_ids, stats);
     std::vector<std::jthread> workers;

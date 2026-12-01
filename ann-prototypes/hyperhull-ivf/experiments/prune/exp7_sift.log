@@ -1,0 +1,12 @@
+
+=== SIFT D=128 L=256 (39 rows/list)  s0=285 ===
+  oracle                             R90    5L   2.6%v  R95    6L   3.0%v  R99    8L   4.0%v
+  centroid +0.25r² (cost D=128/list) R90   10L   4.7%v  R95   15L   6.9%v  R99   32L  13.9%v
+  exact gauss soft-min, R99 %v by σ/s0  σ=0.125: 4.0  σ=0.25: 6.1  σ=0.5: 19.6  σ=1: 48.7  σ=2: 93.7  σ=4: 96.6
+  exact lapl soft-min, R99 %v by σ/s0  σ=0.125: 14.3  σ=0.25: 26.2  σ=0.5: 41.5  σ=1: 79.5  σ=2: 92.5  σ=4: 95.8
+  gauss-prf m=64 σ=0.5s0 (m/D=0.50)  R90   76L  34.5%v  R95   92L  40.4%v  R99  123L  50.9%v
+  gauss-prf m=256 σ=0.5s0 (m/D=2.00) R90   57L  27.0%v  R95   73L  33.4%v  R99   99L  42.7%v
+  gauss-prf m=1024 σ=0.5s0 (m/D=8.00) R90   48L  23.2%v  R95   62L  29.0%v  R99   87L  38.5%v
+  lapl-rff m=64 σ=1s0 (m/D=0.50)     R90   81L  43.3%v  R95  116L  57.7%v  R99  175L  79.5%v
+  lapl-rff m=256 σ=0.5s0 (m/D=2.00)  R90   50L  26.6%v  R95   71L  35.4%v  R99  131L  57.4%v
+  lapl-rff m=1024 σ=0.5s0 (m/D=8.00) R90   39L  21.6%v  R95   56L  29.2%v  R99  105L  48.5%v

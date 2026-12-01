@@ -1,0 +1,48 @@
+exp4 still running
+   m=4  cone    β=0.0   R90    5L   8.4%v  R95    7L  11.6%v  R99   12L  19.6%v | R99  14.2%v (R95  7.6%v)
+   m=4  seeded  β=0.0   R90    5L   8.4%v  R95    7L  11.6%v  R99   13L  21.2%v | R99  14.8%v (R95  8.2%v)
+   m=8  kmeans  β=0.0   R90    5L   8.4%v  R95    7L  11.7%v  R99   13L  21.3%v | R99  12.7%v (R95  6.6%v)
+   m=8  facet   β=0.0   R90    6L  10.1%v  R95    8L  13.3%v  R99   13L  21.2%v | R99  14.8%v (R95  8.5%v)
+   m=8  cone    β=0.25  R90    5L   8.5%v  R95    7L  11.8%v  R99   12L  19.8%v | R99  11.5%v (R95  6.0%v)
+   m=8  seeded  β=0.25  R90    5L   8.5%v  R95    7L  11.8%v  R99   12L  19.8%v | R99  12.1%v (R95  5.9%v)
+   m=16 kmeans  β=-0.25 R90    5L   8.4%v  R95    8L  13.2%v  R99   13L  21.2%v | R99  10.0%v (R95  5.5%v)
+   m=16 facet   β=0.25  R90    5L   8.6%v  R95    7L  11.8%v  R99   13L  21.4%v | R99  13.3%v (R95  6.8%v)
+   m=16 cone    β=0.5   R90    5L   8.5%v  R95    7L  11.8%v  R99   12L  19.9%v | R99  10.0%v (R95  4.6%v)
+   m=16 seeded  β=0.0   R90    5L   8.5%v  R95    7L  11.7%v  R99   12L  19.7%v | R99  10.3%v (R95  5.1%v)
+  B) all facets, conditioned on q's T nearest centroids (dots = facet distances / query)
+   T=1    β=1.0   R90    5L   8.5%v  R95    7L  11.8%v  R99   12L  19.8%v  [+15 facet dots, 928 facets]
+   T=2    β=1.0   R90    5L   8.5%v  R95    7L  11.8%v  R99   12L  19.8%v  [+29 facet dots, 928 facets]
+   T=4    β=0.0   R90    5L   8.5%v  R95    8L  13.4%v  R99   13L  21.3%v  [+60 facet dots, 928 facets]
+   T=8    β=0.0   R90    5L   8.5%v  R95    8L  13.4%v  R99   12L  19.8%v  [+123 facet dots, 928 facets]
+   T=16   β=0.0   R90    5L   8.5%v  R95    8L  13.4%v  R99   12L  19.7%v  [+251 facet dots, 928 facets]
+   T=64   β=0.0   R90    5L   8.5%v  R95    8L  13.4%v  R99   12L  19.7%v  [+928 facet dots, 928 facets]
+
+=== GLOVE D=100 L=64 (156 rows/list) ===
+  oracle                             list: R90    6L  11.0%v  R95    7L  12.9%v  R99    8L  14.7%v
+  centroid +0.5r²                    list: R90   15L  25.6%v  R95   23L  38.7%v  R99   40L  65.9%v
+  A) equal budget m groups/list: list level | group level (scan groups only)
+   m=4  kmeans  β=0.5   R90   15L  25.8%v  R95   23L  39.0%v  R99   40L  66.2%v | R99  54.6%v (R95 29.6%v)
+   m=4  facet   β=0.5   R90   15L  25.9%v  R95   23L  39.0%v  R99   40L  66.2%v | R99  60.2%v (R95 33.4%v)
+   m=4  cone    β=0.5   R90   14L  24.0%v  R95   22L  37.3%v  R99   39L  64.4%v | R99  53.3%v (R95 30.1%v)
+
+=== DBPEDIA N=10000 D=1536  cost = (routing dots + rows scanned) / N ===
+  (flat_ivf 68s)
+  (two_level 560s)
+  (facet_rev 45s)
+  flat         R90   7.0% [L=256 β=0.25 dots=2.6%]  R95  11.1% [L=256 β=0.5 dots=2.6%]  R99  22.6% [L=512 β=0.5 dots=5.1%]
+  2lvl-kmeans  R90   5.1% [L=64 m=16 T=8 β=0.5 dots=1.9%]  R95   9.3% [L=64 m=16 T=16 β=0.5 dots=3.2%]  R99  27.4% [L=64 m=16 T=64 β=0.5 dots=10.9%]
+  2lvl-cone    R90   5.3% [L=128 m=8 T=16 β=0.5 dots=2.6%]  R95   8.8% [L=64 m=16 T=16 β=0.5 dots=3.2%]  R99  25.6% [L=64 m=16 T=64 β=0.5 dots=10.9%]
+  2lvl-facet   R90   5.9% [L=128 m=8 T=16 β=0.5 dots=2.5%]  R95  10.6% [L=128 m=8 T=32 β=0.5 dots=3.8%]  R99  29.9% [L=64 m=16 T=64 β=0.5 dots=9.8%]
+  facet-rev    R90   5.1% [L=128 T=4 β=0.5 (4.7 rows/facet) dots=2.7%]  R95   8.5% [L=128 T=8 β=0.5 (4.7 rows/facet) dots=4.1%]  R99  21.8% [L=128 T=32 β=0.5 (4.7 rows/facet) dots=10.7%]
+
+=== GLOVE N=10000 D=100  cost = (routing dots + rows scanned) / N ===
+  (flat_ivf 15s)
+  (two_level 339s)
+  (facet_rev 19s)
+  flat         R90  20.1% [L=512 β=0.5 dots=5.1%]  R95  29.7% [L=512 β=0.5 dots=5.1%]  R99  50.4% [L=1024 β=0.5 dots=10.2%]
+  2lvl-kmeans  R90  19.2% [L=64 m=16 T=32 β=0.5 dots=5.8%]  R95  28.1% [L=128 m=16 T=64 β=0.5 dots=11.5%]  R99  50.0% [L=64 m=16 T=64 β=0.5 dots=10.9%]
+  2lvl-cone    R90  19.3% [L=64 m=8 T=32 β=0.5 dots=3.2%]  R95  26.0% [L=128 m=16 T=64 β=0.5 dots=11.5%]  R99  48.6% [L=64 m=16 T=64 β=0.5 dots=10.9%]
+  2lvl-facet   R90  20.0% [L=128 m=8 T=64 β=0.5 dots=6.4%]  R95  30.6% [L=128 m=16 T=64 β=0.5 dots=11.4%]  R99  57.8% [L=64 m=16 T=64 β=0.5 dots=10.5%]
+  facet-rev    R90  21.7% [L=64 T=16 β=0.5 (5.4 rows/facet) dots=9.8%]  R95  32.9% [L=128 T=32 β=0.5 (3.0 rows/facet) dots=17.9%]  R99  57.4% [L=64 T=64 β=0.5 (5.4 rows/facet) dots=19.2%]
+
+[exited with code 0]

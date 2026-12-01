@@ -1,0 +1,195 @@
+
+================================================================================================
+DATASET: DBPEDIA  N=10000  D=1536  Q=1000 (500 train / 500 test)
+================================================================================================
+Global PCA variance captured: P8=15.3%  P16=22.0%  P32=32.5%  P64=47.3%  P128=64.7%  P256=80.7%
+
+--- DBPEDIA  L=100 (mean size=100.0, min=26, max=220, built 4.6s) ---
+  PER-QUERY EXACT ORACLE (perfect list set): mean=3.30/100 lists (med=3, p95=7, max=10)  PRUNED=96.7% lists  scanned=3.66% vecs
+  Method (fixed nprobe, test Q=500)     Ranking: nprobe/L (% vectors scanned)
+    oracle (true min per list)          R90:   4/100 ( 4.4%v)  |  R95:   5/100 ( 5.6%v)  |  R99:   7/100 ( 7.7%v)
+    centroid ||q-c||^2                  R90:   6/100 ( 6.6%v)  |  R95:  14/100 (15.1%v)  |  R99:  37/100 (38.2%v)
+    mean dist ||q-c||^2 + rms^2         R90:   7/100 ( 7.3%v)  |  R95:  14/100 (14.4%v)  |  R99:  39/100 (39.2%v)
+    centroid + 0.60*rms^2               R90:   6/100 ( 6.5%v)  |  R95:  12/100 (12.6%v)  |  R99:  35/100 (35.8%v)
+  Adaptive pruning (test Q=500): [lists visited, %vecs scanned, actual R@10]
+    oracle       | ok@95:  3.8L/ 4.2%v(R=1.000)  ok@99:  3.8L/ 4.2%v(R=1.000) | run@95:  3.0L/ 3.4%v(R=0.974)  run@99:  3.8L/ 4.2%v(R=1.000)
+    centroid     | ok@95: 14.2L/15.1%v(R=0.951)  ok@99: 41.5L/42.3%v(R=0.991) | run@95: 11.4L/12.2%v(R=0.954)  run@99: 28.9L/29.7%v(R=0.987)
+    mean(d2+r2)  | ok@95: 30.5L/30.5%v(R=0.965)  ok@99: 69.5L/69.9%v(R=0.992) | run@95: 16.6L/16.8%v(R=0.961)  run@99: 39.5L/39.5%v(R=0.991)
+  Subspace oracle ceiling (true min over members using ONLY global PCA-P + resid norm, gamma=0):
+    PCA-8   member oracle              R90:  21/100 (22.6%v)  |  R95:  30/100 (31.4%v)  |  R99:  53/100 (54.3%v)
+    PCA-16  member oracle              R90:  14/100 (15.3%v)  |  R95:  22/100 (23.5%v)  |  R99:  41/100 (42.5%v)
+    PCA-32  member oracle              R90:   9/100 ( 9.9%v)  |  R95:  15/100 (16.3%v)  |  R99:  33/100 (34.6%v)
+    PCA-64  member oracle              R90:   6/100 ( 6.7%v)  |  R95:   9/100 ( 9.9%v)  |  R99:  22/100 (23.6%v)
+    PCA-128 member oracle              R90:   4/100 ( 4.4%v)  |  R95:   6/100 ( 6.7%v)  |  R99:  11/100 (12.1%v)
+    PCA-256 member oracle              R90:   4/100 ( 4.4%v)  |  R95:   5/100 ( 5.5%v)  |  R99:   8/100 ( 8.8%v)
+  Boundary-shell oracle (ranking lists using ONLY p% of members + centroid):
+    10% low-margin   shell           R90:  13/100 (14.6%v)  |  R95:  22/100 (24.1%v)  |  R99:  56/100 (58.4%v)
+    10% high-radius  shell           R90:  19/100 (21.1%v)  |  R95:  30/100 (32.7%v)  |  R99:  60/100 (62.8%v)
+    10% random       shell           R90:  10/100 (11.1%v)  |  R95:  19/100 (20.7%v)  |  R99:  43/100 (45.3%v)
+    25% low-margin   shell           R90:   7/100 ( 7.9%v)  |  R95:  13/100 (14.5%v)  |  R99:  37/100 (39.4%v)
+    25% high-radius  shell           R90:  10/100 (11.2%v)  |  R95:  18/100 (19.8%v)  |  R99:  41/100 (43.5%v)
+    25% random       shell           R90:   6/100 ( 6.7%v)  |  R95:  13/100 (14.3%v)  |  R99:  39/100 (41.3%v)
+  ANATOMY of hard GT neighbors (list centroid rank >= 10, n=336/5000 = 6.7%):
+    radius percentile within own list: med=60.9%, mean=57.7% (50%=random, 100%=outermost)
+    margin percentile within own list: med=31.4%, mean=37.0% (0%=tightest boundary)
+    c2(x*) rank for q: med=4.0, <=5: 50.6%, <=10: 65.5%, <own_rank: 79.2%
+    cos(q-c, x*-c): med=0.313, p25=0.276, p75=0.363
+
+--- DBPEDIA  L=256 (mean size=39.1, min=3, max=113, built 4.3s) ---
+  PER-QUERY EXACT ORACLE (perfect list set): mean=4.01/256 lists (med=4, p95=8, max=10)  PRUNED=98.4% lists  scanned=1.95% vecs
+  Method (fixed nprobe, test Q=500)     Ranking: nprobe/L (% vectors scanned)
+    oracle (true min per list)          R90:   4/256 ( 1.9%v)  |  R95:   5/256 ( 2.4%v)  |  R99:   8/256 ( 3.8%v)
+    centroid ||q-c||^2                  R90:  11/256 ( 5.0%v)  |  R95:  23/256 (10.1%v)  |  R99:  68/256 (28.8%v)
+    mean dist ||q-c||^2 + rms^2         R90:  11/256 ( 4.6%v)  |  R95:  24/256 ( 9.8%v)  |  R99:  68/256 (27.0%v)
+    centroid + 0.50*rms^2               R90:  10/256 ( 4.4%v)  |  R95:  20/256 ( 8.6%v)  |  R99:  62/256 (25.5%v)
+  Adaptive pruning (test Q=500): [lists visited, %vecs scanned, actual R@10]
+    oracle       | ok@95:  4.6L/ 2.2%v(R=1.000)  ok@99:  4.6L/ 2.2%v(R=1.000) | run@95:  3.7L/ 1.8%v(R=0.967)  run@99:  4.6L/ 2.2%v(R=1.000)
+    centroid     | ok@95: 21.6L/ 9.4%v(R=0.948)  ok@99: 73.2L/30.5%v(R=0.991) | run@95: 22.3L/ 9.7%v(R=0.957)  run@99: 59.5L/25.0%v(R=0.989)
+    mean(d2+r2)  | ok@95: 41.6L/16.4%v(R=0.953)  ok@99:122.1L/47.8%v(R=0.992) | run@95: 29.2L/11.6%v(R=0.958)  run@99: 79.0L/31.0%v(R=0.990)
+  Subspace oracle ceiling (true min over members using ONLY global PCA-P + resid norm, gamma=0):
+    PCA-8   member oracle              R90:  46/256 (20.7%v)  |  R95:  70/256 (30.4%v)  |  R99: 128/256 (53.3%v)
+    PCA-16  member oracle              R90:  29/256 (13.4%v)  |  R95:  47/256 (21.0%v)  |  R99:  93/256 (39.6%v)
+    PCA-32  member oracle              R90:  16/256 ( 7.6%v)  |  R95:  27/256 (12.4%v)  |  R99:  64/256 (28.0%v)
+    PCA-64  member oracle              R90:   9/256 ( 4.3%v)  |  R95:  15/256 ( 7.0%v)  |  R99:  36/256 (16.2%v)
+    PCA-128 member oracle              R90:   5/256 ( 2.4%v)  |  R95:   8/256 ( 3.8%v)  |  R99:  16/256 ( 7.4%v)
+    PCA-256 member oracle              R90:   5/256 ( 2.4%v)  |  R95:   6/256 ( 2.8%v)  |  R99:  10/256 ( 4.7%v)
+  Boundary-shell oracle (ranking lists using ONLY p% of members + centroid):
+    10% low-margin   shell           R90:  29/256 (13.5%v)  |  R95:  53/256 (24.2%v)  |  R99: 128/256 (55.7%v)
+    10% high-radius  shell           R90:  40/256 (18.4%v)  |  R95:  69/256 (30.9%v)  |  R99: 152/256 (64.7%v)
+    10% random       shell           R90:  21/256 ( 9.8%v)  |  R95:  40/256 (18.2%v)  |  R99: 114/256 (49.3%v)
+    25% low-margin   shell           R90:  16/256 ( 7.5%v)  |  R95:  34/256 (15.7%v)  |  R99:  85/256 (37.5%v)
+    25% high-radius  shell           R90:  21/256 ( 9.9%v)  |  R95:  38/256 (17.5%v)  |  R99: 108/256 (47.1%v)
+    25% random       shell           R90:  12/256 ( 5.7%v)  |  R95:  27/256 (12.5%v)  |  R99:  79/256 (34.9%v)
+  ANATOMY of hard GT neighbors (list centroid rank >= 10, n=524/5000 = 10.5%):
+    radius percentile within own list: med=61.0%, mean=57.2% (50%=random, 100%=outermost)
+    margin percentile within own list: med=35.9%, mean=40.5% (0%=tightest boundary)
+    c2(x*) rank for q: med=10.0, <=5: 34.9%, <=10: 48.9%, <own_rank: 67.7%
+    cos(q-c, x*-c): med=0.298, p25=0.254, p75=0.343
+
+================================================================================================
+DATASET: SIFT  N=10000  D=128  Q=1000 (500 train / 500 test)
+================================================================================================
+Global PCA variance captured: P8=58.7%  P16=70.4%  P32=82.8%  P64=93.6%  P128=100.0%
+
+--- SIFT  L=100 (mean size=100.0, min=40, max=195, built 1.8s) ---
+  PER-QUERY EXACT ORACLE (perfect list set): mean=4.19/100 lists (med=4, p95=7, max=10)  PRUNED=95.8% lists  scanned=4.79% vecs
+  Method (fixed nprobe, test Q=500)     Ranking: nprobe/L (% vectors scanned)
+    oracle (true min per list)          R90:   4/100 ( 4.6%v)  |  R95:   5/100 ( 5.7%v)  |  R99:   7/100 ( 7.9%v)
+    centroid ||q-c||^2                  R90:   7/100 ( 7.4%v)  |  R95:  10/100 (10.6%v)  |  R99:  16/100 (16.7%v)
+    mean dist ||q-c||^2 + rms^2         R90:   7/100 ( 8.2%v)  |  R95:   9/100 (10.3%v)  |  R99:  17/100 (18.9%v)
+    centroid + 0.40*rms^2               R90:   6/100 ( 6.7%v)  |  R95:   9/100 ( 9.9%v)  |  R99:  15/100 (16.2%v)
+  Adaptive pruning (test Q=500): [lists visited, %vecs scanned, actual R@10]
+    oracle       | ok@95:  4.5L/ 5.1%v(R=1.000)  ok@99:  4.5L/ 5.1%v(R=1.000) | run@95:  4.0L/ 4.6%v(R=0.978)  run@99:  4.5L/ 5.1%v(R=1.000)
+    centroid     | ok@95:  8.9L/ 9.3%v(R=0.940)  ok@99: 16.3L/16.8%v(R=0.991) | run@95:  8.2L/ 8.6%v(R=0.945)  run@99: 14.1L/14.6%v(R=0.990)
+    mean(d2+r2)  | ok@95: 14.8L/16.0%v(R=0.920)  ok@99: 25.3L/26.4%v(R=0.971) | run@95: 10.8L/12.0%v(R=0.945)  run@99: 19.5L/20.7%v(R=0.983)
+  Subspace oracle ceiling (true min over members using ONLY global PCA-P + resid norm, gamma=0):
+    PCA-8   member oracle              R90:  13/100 (14.9%v)  |  R95:  18/100 (19.9%v)  |  R99:  27/100 (28.6%v)
+    PCA-16  member oracle              R90:   7/100 ( 8.1%v)  |  R95:   9/100 (10.3%v)  |  R99:  17/100 (18.6%v)
+    PCA-32  member oracle              R90:   5/100 ( 5.8%v)  |  R95:   7/100 ( 8.0%v)  |  R99:  11/100 (12.3%v)
+    PCA-64  member oracle              R90:   5/100 ( 5.7%v)  |  R95:   6/100 ( 6.8%v)  |  R99:   8/100 ( 9.0%v)
+    PCA-128 member oracle              R90:   4/100 ( 4.6%v)  |  R95:   5/100 ( 5.7%v)  |  R99:   7/100 ( 7.9%v)
+  Boundary-shell oracle (ranking lists using ONLY p% of members + centroid):
+    10% low-margin   shell           R90:  11/100 (12.3%v)  |  R95:  15/100 (16.5%v)  |  R99:  25/100 (26.7%v)
+    10% high-radius  shell           R90:  14/100 (16.2%v)  |  R95:  19/100 (21.4%v)  |  R99:  28/100 (30.2%v)
+    10% random       shell           R90:   9/100 (10.1%v)  |  R95:  13/100 (14.4%v)  |  R99:  23/100 (24.6%v)
+    25% low-margin   shell           R90:   8/100 ( 9.0%v)  |  R95:  11/100 (12.3%v)  |  R99:  19/100 (20.6%v)
+    25% high-radius  shell           R90:  11/100 (12.8%v)  |  R95:  15/100 (17.0%v)  |  R99:  26/100 (28.0%v)
+    25% random       shell           R90:   8/100 ( 9.1%v)  |  R95:  12/100 (13.4%v)  |  R99:  23/100 (24.6%v)
+  ANATOMY of hard GT neighbors (list centroid rank >= 10, n=201/5000 = 4.0%):
+    radius percentile within own list: med=42.8%, mean=43.4% (50%=random, 100%=outermost)
+    margin percentile within own list: med=29.3%, mean=32.9% (0%=tightest boundary)
+    c2(x*) rank for q: med=4.0, <=5: 50.2%, <=10: 74.6%, <own_rank: 85.1%
+    cos(q-c, x*-c): med=0.503, p25=0.461, p75=0.548
+
+--- SIFT  L=256 (mean size=39.1, min=3, max=112, built 2.1s) ---
+  PER-QUERY EXACT ORACLE (perfect list set): mean=5.17/256 lists (med=5, p95=8, max=10)  PRUNED=98.0% lists  scanned=2.61% vecs
+  Method (fixed nprobe, test Q=500)     Ranking: nprobe/L (% vectors scanned)
+    oracle (true min per list)          R90:   5/256 ( 2.6%v)  |  R95:   6/256 ( 3.0%v)  |  R99:   8/256 ( 4.0%v)
+    centroid ||q-c||^2                  R90:  11/256 ( 5.0%v)  |  R95:  16/256 ( 7.1%v)  |  R99:  35/256 (14.9%v)
+    mean dist ||q-c||^2 + rms^2         R90:  11/256 ( 5.5%v)  |  R95:  16/256 ( 7.8%v)  |  R99:  30/256 (13.8%v)
+    centroid + 0.40*rms^2               R90:  10/256 ( 4.7%v)  |  R95:  15/256 ( 6.9%v)  |  R99:  30/256 (13.3%v)
+  Adaptive pruning (test Q=500): [lists visited, %vecs scanned, actual R@10]
+    oracle       | ok@95:  5.6L/ 2.8%v(R=1.000)  ok@99:  5.6L/ 2.8%v(R=1.000) | run@95:  4.9L/ 2.5%v(R=0.975)  run@99:  5.6L/ 2.8%v(R=1.000)
+    centroid     | ok@95: 15.4L/ 6.7%v(R=0.943)  ok@99: 26.1L/11.2%v(R=0.988) | run@95: 14.2L/ 6.2%v(R=0.949)  run@99: 26.3L/11.3%v(R=0.990)
+    mean(d2+r2)  | ok@95: 23.7L/10.7%v(R=0.920)  ok@99: 44.6L/19.1%v(R=0.978) | run@95: 21.0L/ 9.6%v(R=0.952)  run@99: 41.0L/17.7%v(R=0.988)
+  Subspace oracle ceiling (true min over members using ONLY global PCA-P + resid norm, gamma=0):
+    PCA-8   member oracle              R90:  24/256 (11.7%v)  |  R95:  36/256 (16.8%v)  |  R99:  65/256 (28.2%v)
+    PCA-16  member oracle              R90:  11/256 ( 5.6%v)  |  R95:  16/256 ( 7.8%v)  |  R99:  31/256 (14.3%v)
+    PCA-32  member oracle              R90:   7/256 ( 3.6%v)  |  R95:  10/256 ( 5.0%v)  |  R99:  18/256 ( 8.6%v)
+    PCA-64  member oracle              R90:   6/256 ( 3.0%v)  |  R95:   7/256 ( 3.5%v)  |  R99:  10/256 ( 4.9%v)
+    PCA-128 member oracle              R90:   5/256 ( 2.6%v)  |  R95:   6/256 ( 3.0%v)  |  R99:   8/256 ( 4.0%v)
+  Boundary-shell oracle (ranking lists using ONLY p% of members + centroid):
+    10% low-margin   shell           R90:  22/256 (10.4%v)  |  R95:  32/256 (14.8%v)  |  R99:  59/256 (26.0%v)
+    10% high-radius  shell           R90:  27/256 (13.2%v)  |  R95:  39/256 (18.4%v)  |  R99:  72/256 (31.5%v)
+    10% random       shell           R90:  18/256 ( 8.6%v)  |  R95:  27/256 (12.6%v)  |  R99:  53/256 (23.5%v)
+    25% low-margin   shell           R90:  15/256 ( 7.3%v)  |  R95:  23/256 (10.8%v)  |  R99:  43/256 (19.3%v)
+    25% high-radius  shell           R90:  20/256 ( 9.9%v)  |  R95:  32/256 (15.2%v)  |  R99:  59/256 (26.3%v)
+    25% random       shell           R90:  14/256 ( 6.8%v)  |  R95:  22/256 (10.4%v)  |  R99:  45/256 (20.2%v)
+  ANATOMY of hard GT neighbors (list centroid rank >= 10, n=502/5000 = 10.0%):
+    radius percentile within own list: med=40.4%, mean=44.0% (50%=random, 100%=outermost)
+    margin percentile within own list: med=33.0%, mean=36.7% (0%=tightest boundary)
+    c2(x*) rank for q: med=6.0, <=5: 41.6%, <=10: 62.5%, <own_rank: 78.9%
+    cos(q-c, x*-c): med=0.465, p25=0.412, p75=0.519
+
+================================================================================================
+DATASET: GLOVE  N=10000  D=100  Q=1000 (500 train / 500 test)
+================================================================================================
+Global PCA variance captured: P8=16.4%  P16=26.7%  P32=44.0%  P64=73.6%
+
+--- GLOVE  L=100 (mean size=100.0, min=21, max=276, built 1.8s) ---
+  PER-QUERY EXACT ORACLE (perfect list set): mean=5.33/100 lists (med=5, p95=9, max=10)  PRUNED=94.7% lists  scanned=6.69% vecs
+  Method (fixed nprobe, test Q=500)     Ranking: nprobe/L (% vectors scanned)
+    oracle (true min per list)          R90:   6/100 ( 7.5%v)  |  R95:   7/100 ( 8.7%v)  |  R99:   9/100 (11.1%v)
+    centroid ||q-c||^2                  R90:  28/100 (29.4%v)  |  R95:  42/100 (43.9%v)  |  R99:  66/100 (68.5%v)
+    mean dist ||q-c||^2 + rms^2         R90:  22/100 (26.3%v)  |  R95:  33/100 (38.5%v)  |  R99:  56/100 (62.2%v)
+    centroid + 0.50*rms^2               R90:  21/100 (23.8%v)  |  R95:  32/100 (35.6%v)  |  R99:  57/100 (61.3%v)
+  Adaptive pruning (test Q=500): [lists visited, %vecs scanned, actual R@10]
+    oracle       | ok@95:  6.3L/ 7.9%v(R=1.000)  ok@99:  6.3L/ 7.9%v(R=1.000) | run@95:  4.9L/ 6.2%v(R=0.956)  run@99:  6.3L/ 7.9%v(R=1.000)
+    centroid     | ok@95: 36.2L/38.2%v(R=0.964)  ok@99: 61.2L/63.6%v(R=0.994) | run@95: 36.9L/38.8%v(R=0.970)  run@99: 55.6L/57.9%v(R=0.991)
+    mean(d2+r2)  | ok@95: 42.7L/46.9%v(R=0.951)  ok@99: 76.3L/78.7%v(R=0.994) | run@95: 34.9L/38.9%v(R=0.966)  run@99: 59.0L/62.8%v(R=0.994)
+  Subspace oracle ceiling (true min over members using ONLY global PCA-P + resid norm, gamma=0):
+    PCA-8   member oracle              R90:  40/100 (47.1%v)  |  R95:  56/100 (63.1%v)  |  R99:  77/100 (82.2%v)
+    PCA-16  member oracle              R90:  30/100 (36.0%v)  |  R95:  45/100 (51.9%v)  |  R99:  71/100 (77.0%v)
+    PCA-32  member oracle              R90:  24/100 (28.9%v)  |  R95:  36/100 (42.3%v)  |  R99:  62/100 (68.7%v)
+    PCA-64  member oracle              R90:  14/100 (17.2%v)  |  R95:  22/100 (26.4%v)  |  R99:  41/100 (47.4%v)
+  Boundary-shell oracle (ranking lists using ONLY p% of members + centroid):
+    10% low-margin   shell           R90:  39/100 (45.5%v)  |  R95:  53/100 (60.2%v)  |  R99:  77/100 (82.7%v)
+    10% high-radius  shell           R90:  46/100 (53.4%v)  |  R95:  61/100 (68.2%v)  |  R99:  84/100 (88.6%v)
+    10% random       shell           R90:  34/100 (40.5%v)  |  R95:  51/100 (58.5%v)  |  R99:  74/100 (80.1%v)
+    25% low-margin   shell           R90:  28/100 (33.2%v)  |  R95:  43/100 (49.6%v)  |  R99:  69/100 (75.5%v)
+    25% high-radius  shell           R90:  37/100 (44.0%v)  |  R95:  52/100 (59.5%v)  |  R99:  77/100 (82.7%v)
+    25% random       shell           R90:  28/100 (33.6%v)  |  R95:  43/100 (50.0%v)  |  R99:  69/100 (75.7%v)
+  ANATOMY of hard GT neighbors (list centroid rank >= 10, n=1006/5000 = 20.1%):
+    radius percentile within own list: med=37.5%, mean=41.8% (50%=random, 100%=outermost)
+    margin percentile within own list: med=40.5%, mean=43.7% (0%=tightest boundary)
+    c2(x*) rank for q: med=13.0, <=5: 26.6%, <=10: 41.4%, <own_rank: 66.2%
+    cos(q-c, x*-c): med=0.332, p25=0.300, p75=0.367
+
+--- GLOVE  L=256 (mean size=39.1, min=2, max=120, built 1.9s) ---
+  PER-QUERY EXACT ORACLE (perfect list set): mean=6.24/256 lists (med=6, p95=10, max=10)  PRUNED=97.6% lists  scanned=3.59% vecs
+  Method (fixed nprobe, test Q=500)     Ranking: nprobe/L (% vectors scanned)
+    oracle (true min per list)          R90:   7/256 ( 4.1%v)  |  R95:   8/256 ( 4.6%v)  |  R99:   9/256 ( 5.2%v)
+    centroid ||q-c||^2                  R90:  51/256 (22.7%v)  |  R95:  81/256 (35.2%v)  |  R99: 144/256 (60.6%v)
+    mean dist ||q-c||^2 + rms^2         R90:  39/256 (19.8%v)  |  R95:  63/256 (30.8%v)  |  R99: 131/256 (58.7%v)
+    centroid + 0.70*rms^2               R90:  37/256 (18.2%v)  |  R95:  61/256 (29.1%v)  |  R99: 123/256 (54.8%v)
+  Adaptive pruning (test Q=500): [lists visited, %vecs scanned, actual R@10]
+    oracle       | ok@95:  7.5L/ 4.3%v(R=1.000)  ok@99:  7.5L/ 4.3%v(R=1.000) | run@95:  5.8L/ 3.3%v(R=0.956)  run@99:  7.5L/ 4.3%v(R=1.000)
+    centroid     | ok@95: 79.0L/34.1%v(R=0.969)  ok@99:127.8L/53.6%v(R=0.992) | run@95: 65.5L/28.6%v(R=0.959)  run@99:112.2L/47.5%v(R=0.990)
+    mean(d2+r2)  | ok@95: 85.1L/38.2%v(R=0.957)  ok@99:165.8L/68.7%v(R=0.996) | run@95: 65.6L/30.2%v(R=0.954)  run@99:148.2L/62.5%v(R=0.995)
+  Subspace oracle ceiling (true min over members using ONLY global PCA-P + resid norm, gamma=0):
+    PCA-8   member oracle              R90:  89/256 (46.5%v)  |  R95: 127/256 (61.8%v)  |  R99: 193/256 (83.7%v)
+    PCA-16  member oracle              R90:  65/256 (35.0%v)  |  R95:  93/256 (47.6%v)  |  R99: 165/256 (75.0%v)
+    PCA-32  member oracle              R90:  43/256 (23.8%v)  |  R95:  72/256 (37.7%v)  |  R99: 135/256 (64.1%v)
+    PCA-64  member oracle              R90:  20/256 (11.3%v)  |  R95:  33/256 (18.1%v)  |  R99:  66/256 (34.5%v)
+  Boundary-shell oracle (ranking lists using ONLY p% of members + centroid):
+    10% low-margin   shell           R90:  88/256 (44.9%v)  |  R95: 127/256 (61.3%v)  |  R99: 204/256 (87.9%v)
+    10% high-radius  shell           R90:  98/256 (49.1%v)  |  R95: 138/256 (65.6%v)  |  R99: 210/256 (89.7%v)
+    10% random       shell           R90:  76/256 (39.5%v)  |  R95: 117/256 (57.3%v)  |  R99: 187/256 (82.7%v)
+    25% low-margin   shell           R90:  57/256 (30.4%v)  |  R95:  96/256 (48.6%v)  |  R99: 171/256 (77.8%v)
+    25% high-radius  shell           R90:  77/256 (40.1%v)  |  R95: 111/256 (55.0%v)  |  R99: 189/256 (83.8%v)
+    25% random       shell           R90:  54/256 (28.8%v)  |  R95:  95/256 (48.0%v)  |  R99: 174/256 (78.7%v)
+  ANATOMY of hard GT neighbors (list centroid rank >= 10, n=1369/5000 = 27.4%):
+    radius percentile within own list: med=36.8%, mean=41.1% (50%=random, 100%=outermost)
+    margin percentile within own list: med=43.1%, mean=45.0% (0%=tightest boundary)
+    c2(x*) rank for q: med=23.0, <=5: 21.9%, <=10: 32.6%, <own_rank: 58.5%
+    cos(q-c, x*-c): med=0.316, p25=0.280, p75=0.353

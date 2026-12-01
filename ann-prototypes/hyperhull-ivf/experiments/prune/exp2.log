@@ -1,0 +1,69 @@
+
+=== DBPEDIA N=10000 D=1536 L=256 (test Q=500) ===
+  oracle                             R90    4L   1.9%v  R95    5L   2.4%v  R99    8L   3.8%v  
+  centroid                           R90   11L   5.0%v  R95   23L  10.1%v  R99   68L  28.8%v  
+  centroid + 0.5·r²                  R90   10L   4.4%v  R95   20L   8.6%v  R99   62L  25.5%v  
+  spill to 2nd list (2x storage)     R90    5L   5.0%v  R95   10L   9.9%v  R99   37L  34.2%v
+  facets(2nd centroid) +0.5·r²       R90    6L   2.8%v  R95   11L   5.1%v  R99   33L  14.9%v  [11.8 groups/list]
+  sub-balls m=4 +0.5·r²              R90    8L   3.6%v  R95   17L   7.5%v  R99   48L  20.8%v  [4.0 groups/list]
+  sub-balls m=8 +0.5·r²              R90    7L   3.3%v  R95   14L   6.5%v  R99   39L  17.6%v  [7.9 groups/list]
+  (pseudo-query stats 2.4s)
+  witness H=1 ∪ centroid(+0.5r²)     R90    9L   4.0%v  R95   20L   8.5%v  R99   61L  25.1%v  
+  random H=1 ∪ centroid(+0.5r²)      R90    9L   4.0%v  R95   20L   8.6%v  R99   62L  25.5%v  
+  witness H=2 ∪ centroid(+0.5r²)     R90    9L   4.0%v  R95   19L   8.1%v  R99   59L  24.3%v  
+  random H=2 ∪ centroid(+0.5r²)      R90    9L   4.0%v  R95   19L   8.1%v  R99   60L  24.7%v  
+  witness H=4 ∪ centroid(+0.5r²)     R90    8L   3.5%v  R95   17L   7.3%v  R99   56L  23.2%v  
+  random H=4 ∪ centroid(+0.5r²)      R90    9L   4.0%v  R95   19L   8.1%v  R99   61L  25.1%v  
+  witness H=8 ∪ centroid(+0.5r²)     R90    7L   3.1%v  R95   14L   6.1%v  R99   49L  20.4%v  
+  random H=8 ∪ centroid(+0.5r²)      R90    8L   3.5%v  R95   16L   6.9%v  R99   56L  23.1%v  
+  gain table G[a(q), l] (L² floats)  R90    9L   4.3%v  R95   17L   8.1%v  R99   47L  21.5%v  
+  gain table soft T=2 μ=0.5          R90    8L   3.9%v  R95   17L   8.0%v  R99   46L  21.0%v  
+  gain table soft T=3 μ=0.5          R90    9L   4.3%v  R95   17L   8.0%v  R99   44L  20.2%v  
+  vote table d²-1.0·med·P[a(q),l]    R90   13L   6.1%v  R95   23L  10.4%v  R99   62L  26.6%v  [nnz/row 42.8]
+  (30s)
+
+=== SIFT N=10000 D=128 L=256 (test Q=500) ===
+  oracle                             R90    5L   2.6%v  R95    6L   3.0%v  R99    8L   4.0%v  
+  centroid                           R90   11L   5.0%v  R95   16L   7.1%v  R99   35L  14.9%v  
+  centroid + 0.25·r²                 R90   10L   4.7%v  R95   15L   6.9%v  R99   32L  13.9%v  
+  spill to 2nd list (2x storage)     R90    6L   5.7%v  R95    9L   8.4%v  R99   19L  17.1%v
+  facets(2nd centroid) +0.0·r²       R90    9L   4.3%v  R95   13L   6.1%v  R99   24L  10.9%v  [14.7 groups/list]
+  sub-balls m=4 +0.5·r²              R90   10L   4.8%v  R95   15L   7.0%v  R99   29L  12.9%v  [4.0 groups/list]
+  sub-balls m=8 +0.25·r²             R90   10L   4.7%v  R95   14L   6.5%v  R99   28L  12.4%v  [8.0 groups/list]
+  (pseudo-query stats 1.3s)
+  witness H=1 ∪ centroid(+0.5r²)     R90   12L   5.6%v  R95   18L   8.2%v  R99   32L  14.1%v  
+  random H=1 ∪ centroid(+0.5r²)      R90   11L   5.2%v  R95   16L   7.4%v  R99   31L  13.8%v  
+  witness H=2 ∪ centroid(+0.5r²)     R90   13L   6.0%v  R95   19L   8.6%v  R99   34L  14.9%v  
+  random H=2 ∪ centroid(+0.5r²)      R90   12L   5.6%v  R95   18L   8.2%v  R99   33L  14.6%v  
+  witness H=4 ∪ centroid(+0.5r²)     R90   13L   6.0%v  R95   19L   8.6%v  R99   34L  14.9%v  
+  random H=4 ∪ centroid(+0.5r²)      R90   13L   6.0%v  R95   19L   8.6%v  R99   37L  16.1%v  
+  witness H=8 ∪ centroid(+0.5r²)     R90   12L   5.6%v  R95   18L   8.2%v  R99   34L  14.9%v  
+  random H=8 ∪ centroid(+0.5r²)      R90   14L   6.4%v  R95   20L   9.0%v  R99   39L  16.9%v  
+  gain table G[a(q), l] (L² floats)  R90   10L   5.0%v  R95   14L   6.8%v  R99   28L  13.0%v  
+  gain table soft T=2 μ=0.0          R90    9L   4.5%v  R95   15L   7.2%v  R99   28L  13.0%v  
+  gain table soft T=3 μ=0.5          R90    9L   4.5%v  R95   14L   6.8%v  R99   27L  12.5%v  
+  vote table d²-0.1·med·P[a(q),l]    R90   11L   5.1%v  R95   16L   7.2%v  R99   33L  14.2%v  [nnz/row 39.7]
+  (20s)
+
+=== GLOVE N=10000 D=100 L=256 (test Q=500) ===
+  oracle                             R90    7L   4.1%v  R95    8L   4.6%v  R99    9L   5.2%v  
+  centroid                           R90   51L  22.7%v  R95   81L  35.2%v  R99  144L  60.6%v  
+  centroid + 0.5·r²                  R90   38L  18.2%v  R95   64L  29.8%v  R99  124L  54.6%v  
+  spill to 2nd list (2x storage)     R90   27L  25.8%v  R95   44L  41.5%v  R99   91L  82.4%v
+  facets(2nd centroid) +0.25·r²      R90   25L  14.0%v  R95   35L  19.3%v  R99   66L  34.9%v  [18.2 groups/list]
+  sub-balls m=4 +0.5·r²              R90   34L  16.7%v  R95   57L  27.3%v  R99  116L  52.7%v  [4.0 groups/list]
+  sub-balls m=8 +0.5·r²              R90   29L  14.7%v  R95   47L  23.3%v  R99  100L  47.1%v  [7.9 groups/list]
+  (pseudo-query stats 3.3s)
+  witness H=1 ∪ centroid(+0.5r²)     R90   36L  17.3%v  R95   61L  28.5%v  R99  120L  53.1%v  
+  random H=1 ∪ centroid(+0.5r²)      R90   37L  17.7%v  R95   63L  29.3%v  R99  122L  53.8%v  
+  witness H=2 ∪ centroid(+0.5r²)     R90   36L  17.4%v  R95   59L  27.7%v  R99  122L  53.9%v  
+  random H=2 ∪ centroid(+0.5r²)      R90   37L  17.7%v  R95   60L  28.1%v  R99  122L  53.8%v  
+  witness H=4 ∪ centroid(+0.5r²)     R90   32L  15.5%v  R95   58L  27.2%v  R99  117L  51.9%v  
+  random H=4 ∪ centroid(+0.5r²)      R90   36L  17.3%v  R95   59L  27.5%v  R99  121L  53.3%v  
+  witness H=8 ∪ centroid(+0.5r²)     R90   28L  13.7%v  R95   51L  24.2%v  R99  114L  50.9%v  
+  random H=8 ∪ centroid(+0.5r²)      R90   35L  16.7%v  R95   59L  27.4%v  R99  118L  52.1%v  
+  gain table G[a(q), l] (L² floats)  R90   34L  19.7%v  R95   58L  32.0%v  R99  119L  59.1%v  
+  gain table soft T=2 μ=0.0          R90   33L  19.1%v  R95   58L  31.8%v  R99  121L  59.8%v  
+  gain table soft T=3 μ=0.5          R90   33L  19.1%v  R95   57L  31.3%v  R99  119L  58.9%v  
+  vote table d²-0.5·med·P[a(q),l]    R90   42L  19.9%v  R95   75L  33.9%v  R99  134L  57.5%v  [nnz/row 78.1]
+  (24s)

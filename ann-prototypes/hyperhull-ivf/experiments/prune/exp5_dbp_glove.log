@@ -1,0 +1,20 @@
+
+=== DBPEDIA N=10000 D=1536  cost = (routing dots + rows scanned) / N ===
+  (flat_ivf 68s)
+  (two_level 560s)
+  (facet_rev 45s)
+  flat         R90   7.0% [L=256 β=0.25 dots=2.6%]  R95  11.1% [L=256 β=0.5 dots=2.6%]  R99  22.6% [L=512 β=0.5 dots=5.1%]
+  2lvl-kmeans  R90   5.1% [L=64 m=16 T=8 β=0.5 dots=1.9%]  R95   9.3% [L=64 m=16 T=16 β=0.5 dots=3.2%]  R99  27.4% [L=64 m=16 T=64 β=0.5 dots=10.9%]
+  2lvl-cone    R90   5.3% [L=128 m=8 T=16 β=0.5 dots=2.6%]  R95   8.8% [L=64 m=16 T=16 β=0.5 dots=3.2%]  R99  25.6% [L=64 m=16 T=64 β=0.5 dots=10.9%]
+  2lvl-facet   R90   5.9% [L=128 m=8 T=16 β=0.5 dots=2.5%]  R95  10.6% [L=128 m=8 T=32 β=0.5 dots=3.8%]  R99  29.9% [L=64 m=16 T=64 β=0.5 dots=9.8%]
+  facet-rev    R90   5.1% [L=128 T=4 β=0.5 (4.7 rows/facet) dots=2.7%]  R95   8.5% [L=128 T=8 β=0.5 (4.7 rows/facet) dots=4.1%]  R99  21.8% [L=128 T=32 β=0.5 (4.7 rows/facet) dots=10.7%]
+
+=== GLOVE N=10000 D=100  cost = (routing dots + rows scanned) / N ===
+  (flat_ivf 15s)
+  (two_level 339s)
+  (facet_rev 19s)
+  flat         R90  20.1% [L=512 β=0.5 dots=5.1%]  R95  29.7% [L=512 β=0.5 dots=5.1%]  R99  50.4% [L=1024 β=0.5 dots=10.2%]
+  2lvl-kmeans  R90  19.2% [L=64 m=16 T=32 β=0.5 dots=5.8%]  R95  28.1% [L=128 m=16 T=64 β=0.5 dots=11.5%]  R99  50.0% [L=64 m=16 T=64 β=0.5 dots=10.9%]
+  2lvl-cone    R90  19.3% [L=64 m=8 T=32 β=0.5 dots=3.2%]  R95  26.0% [L=128 m=16 T=64 β=0.5 dots=11.5%]  R99  48.6% [L=64 m=16 T=64 β=0.5 dots=10.9%]
+  2lvl-facet   R90  20.0% [L=128 m=8 T=64 β=0.5 dots=6.4%]  R95  30.6% [L=128 m=16 T=64 β=0.5 dots=11.4%]  R99  57.8% [L=64 m=16 T=64 β=0.5 dots=10.5%]
+  facet-rev    R90  21.7% [L=64 T=16 β=0.5 (5.4 rows/facet) dots=9.8%]  R95  32.9% [L=128 T=32 β=0.5 (3.0 rows/facet) dots=17.9%]  R99  57.4% [L=64 T=64 β=0.5 (5.4 rows/facet) dots=19.2%]

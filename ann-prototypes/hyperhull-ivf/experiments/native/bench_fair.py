@@ -8,11 +8,17 @@ Each (dataset, method) runs in its own fresh subprocess so that:
 
 Methods:
   hyperhull       HyperHull-TieredQ (FastBuild + bit-plane nested TieredQ + FP16 rerank + 16-NN graph)
+  faiss_flat      FAISS IVF{nlist},Flat (exact list scan, no codes)
   faiss_pq4fs     FAISS IVF1024,PQ{M}x4fs,Refine(Flat)
   faiss_rabitq1   FAISS RR{D},IVF1024,RaBitQfs,Refine(Flat)   (1-bit FastScan RaBitQ + random rotation)
   faiss_rabitq1nr FAISS IVF1024,RaBitQfs,Refine(Flat)         (1-bit FastScan RaBitQ, no rotation)
   faiss_rabitq4   FAISS RR{D},IVF1024,RaBitQfs4,Refine(Flat)  (4-bit FastScan RaBitQ + random rotation)
   annoy           Spotify Annoy (n_trees=100)
+  tieredq_flat    TieredQ IVF-Flat FP32 (repo root library; runs under TIEREDQ_PYTHON, default <repo>/.venv)
+  tieredq_sq8     TieredQ IVF-Flat SQ8 rows
+  ivftq_<b>       faiss-tieredq IndexIVFTieredQ (#55 plugin), b bits/dim TieredQ fast-scan codes, fp16 coarse quantizer,
+                  no rerank (e.g. ivftq_2, ivftq_3.5); module from FAISS_TIEREDQ_PATH (default playground target dir)
+  tqivf_<b>       TieredQ's own TieredQIVFIndex at b bits/dim, same nlist (runs under TIEREDQ_PYTHON)
 
 Usage:
   uv run python experiments/native/bench_fair.py dbpedia|sift|glove [--methods m1,m2,...] [--threads 8]
@@ -44,6 +50,12 @@ TARGETS = (0.90, 0.95, 0.99)
 BENCH_CORE = 0
 GRAPH_K = 16
 ANNOY_TREES = 100
+# tieredq is installed in the TieredQ root venv, not in this one; its workers run there (hyperhull_ivf via PYTHONPATH).
+TIEREDQ_PYTHON = os.environ.get("TIEREDQ_PYTHON", str(Path(__file__).resolve().parents[4] / ".venv" / "bin" / "python"))
+os.environ["PYTHONPATH"] = os.pathsep.join(
+    p for p in (str(Path(__file__).resolve().parents[2] / "src"), os.environ.get("PYTHONPATH", "")) if p
+)
+FAISS_TIEREDQ_PATH = os.environ.get("FAISS_TIEREDQ_PATH", "/home/sean/projects/playground/experiments/faiss_tieredq_pkg")
 DEFAULT_METHODS = ("hyperhull", "faiss_pq4fs", "faiss_rabitq1", "faiss_rabitq1nr", "faiss_rabitq4", "annoy")
 
 
@@ -338,6 +350,7 @@ def worker_faiss(dataset: str, method: str, n: int, threads: int) -> dict:
     base, q, gt, cfg = load_for_method(dataset, method, n)
     nlist, dim, pq_m = cfg["nlist"], cfg["raw_dim"], cfg["pq_m"]
     specs = {
+        "faiss_flat": (f"IVF{nlist},Flat", "FAISS IVF-Flat"),
         "faiss_pq4fs": (f"IVF{nlist},PQ{pq_m}x4fs,Refine(Flat)", f"FAISS IVF-PQ{pq_m}x4fs+Refine"),
         "faiss_rabitq1": (f"RR{dim},IVF{nlist},RaBitQfs,Refine(Flat)", "FAISS RR+IVF-RaBitQ1fs+Refine"),
         "faiss_rabitq1nr": (f"IVF{nlist},RaBitQfs,Refine(Flat)", "FAISS IVF-RaBitQ1fs+Refine"),
@@ -358,10 +371,16 @@ def worker_faiss(dataset: str, method: str, n: int, threads: int) -> dict:
     del base
     release_heap()
 
-    refine = faiss.downcast_index(index)
+    has_refine = "Refine" in spec
+    refine = faiss.downcast_index(index) if has_refine else None
     space = faiss.ParameterSpace()
     space.set_index_parameter(index, "nprobe", 8)
-    refine.k_factor = 4
+
+    def set_kf(kf: int) -> None:
+        if has_refine:
+            refine.k_factor = kf
+
+    set_kf(4)
     faiss.omp_set_num_threads(threads)
     index.search(q[:32], K)
     query_rss_mb, _ = proc_mem_mb()
@@ -373,12 +392,12 @@ def worker_faiss(dataset: str, method: str, n: int, threads: int) -> dict:
     index.search(q[:32], K)
 
     nprobes = (2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128) if cfg["small"] else (4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256)
-    kfs = (2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64)
+    kfs = (2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64) if has_refine else (1,)
     pts = []
     for nprobe in nprobes:
         space.set_index_parameter(index, "nprobe", nprobe)
         for kf in kfs:
-            refine.k_factor = kf
+            set_kf(kf)
             dt, (_, ids) = timed(lambda: index.search(q, K), repeats=1)
             r = float(recall(ids, gt))
             us = dt / len(q) * 1e6
@@ -394,7 +413,7 @@ def worker_faiss(dataset: str, method: str, n: int, threads: int) -> dict:
         best = None
         for cand in ok:
             space.set_index_parameter(index, "nprobe", cand["p"]["nprobe"])
-            refine.k_factor = cand["p"]["kf"]
+            set_kf(cand["p"]["kf"])
             dt, (_, ids) = timed(lambda: index.search(q, K), repeats=3)
             us = dt / len(q) * 1e6
             if best is None or us < best["us"]:
@@ -405,7 +424,7 @@ def worker_faiss(dataset: str, method: str, n: int, threads: int) -> dict:
     faiss.omp_set_num_threads(threads)
     for key, b in results.items():
         space.set_index_parameter(index, "nprobe", b["p"]["nprobe"])
-        refine.k_factor = b["p"]["kf"]
+        set_kf(b["p"]["kf"])
         dt_mt, _ = timed(lambda: index.search(q, K), repeats=3)
         b["qps"] = len(q) / dt_mt
 
@@ -421,6 +440,142 @@ def worker_faiss(dataset: str, method: str, n: int, threads: int) -> dict:
         query_rss_mb=max(query_rss_mb, post_rss_mb),
         max_recall=max(x["r"] for x in pts),
         targets=results,
+    )
+
+
+def worker_tieredq(dataset: str, method: str, n: int, threads: int) -> dict:
+    """TieredQ IVF-Flat (exact list scan, e-means lists, list-major GEMM batch engine), FP32 or SQ8 rows.
+
+    Lists: the library default (about sqrt(rows), a power of two). Recall depends on nprobe only.
+    Runs under TIEREDQ_PYTHON (the TieredQ root venv), see main().
+    """
+    import tieredq
+
+    base, q, gt, cfg = load_for_method(dataset, method, n)
+    storage = "sq8" if method == "tieredq_sq8" else "fp32"
+    label = f"TieredQ IVF-Flat {storage.upper()}"
+    omp_threads = ctypes.CDLL("libgomp.so.1").omp_set_num_threads  # tieredq exposes no thread setter
+    omp_threads(threads)
+
+    def build():
+        idx = tieredq.TieredQIVFFlatIndex(base.shape[1], storage=storage)
+        idx.build(base)
+        return idx
+
+    index, build_s, mem = measured_build(build, base)
+    del base
+    release_heap()
+    index.search(q[:32], K, nprobe=8)
+    query_rss_mb, _ = proc_mem_mb()
+
+    def search(nprobe: int):
+        return index.search(q, K, nprobe=nprobe)[1].astype(np.int64)
+
+    prev = os.sched_getaffinity(0)
+    omp_threads(1)
+    os.sched_setaffinity(0, {BENCH_CORE})
+    time.sleep(1.5)
+    pts = []
+    for nprobe in (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256):
+        if nprobe > index.lists:
+            break
+        dt, ids = timed(lambda: search(nprobe), repeats=1)
+        r = float(recall(ids, gt))
+        pts.append(dict(p=dict(nprobe=nprobe), r=r, us=dt / len(q) * 1e6))
+        if r >= 0.993:
+            break
+    results = {}
+    for target in TARGETS:
+        ok = [x for x in pts if x["r"] >= target]
+        if not ok:
+            continue
+        nprobe = min(ok, key=lambda x: x["us"])["p"]["nprobe"]
+        dt, ids = timed(lambda: search(nprobe), repeats=3)
+        results[f"{target:.2f}"] = dict(p=dict(nprobe=nprobe), r=float(recall(ids, gt)), us=dt / len(q) * 1e6)
+    os.sched_setaffinity(0, prev)
+    omp_threads(threads)
+
+    for b in results.values():
+        dt_mt, _ = timed(lambda: search(b["p"]["nprobe"]), repeats=3)
+        b["qps"] = len(q) / dt_mt
+
+    post_rss_mb, _ = proc_mem_mb()
+    return dict(
+        method=method, label=label, spec=f"lists={index.lists} storage={storage}", dataset=dataset, n=n,
+        build_s=build_s, **mem, query_rss_mb=max(query_rss_mb, post_rss_mb),
+        max_recall=max(x["r"] for x in pts), targets=results,
+    )
+
+
+def worker_ivftq(dataset: str, method: str, n: int, threads: int) -> dict:
+    """faiss-tieredq IndexIVFTieredQ: TieredQ fast-scan codes at `bits` per dimension in Faiss IVF lists, L2,
+    binary16 coarse quantizer, same nlist as the FAISS workers. Recall comes from the codes alone (no rerank tier)."""
+    library = method.startswith("tqivf_")
+    bits = float(method.split("_", 1)[1])
+    base, q, gt, cfg = load_for_method(dataset, method, n)
+    nlist, dim = cfg["nlist"], base.shape[1]
+    code_bits = int(round(bits * dim))
+    label = f"{'TieredQIVFIndex' if library else 'IVF-TieredQ plugin'} {bits:g} b/dim"
+    omp_threads = ctypes.CDLL("libgomp.so.1").omp_set_num_threads
+    omp_threads(threads)
+
+    def build():
+        if library:
+            import tieredq
+
+            idx = tieredq.TieredQIVFIndex(dim, code_bits, lists=nlist, metric="l2", seed=1)
+            idx.build(base)
+            return idx
+        sys.path.insert(0, FAISS_TIEREDQ_PATH)
+        from faiss_tieredq import IndexIVFTieredQ
+
+        idx = IndexIVFTieredQ(dim, nlist, code_bits, metric="l2", quantizer="fp16")
+        idx.train(base)
+        idx.add(base)
+        return idx
+
+    index, build_s, mem = measured_build(build, base)
+    del base
+    release_heap()
+    index.search(q[:32], K, nprobe=8)
+    query_rss_mb, _ = proc_mem_mb()
+
+    def search(nprobe: int):
+        return np.asarray(index.search(q, K, nprobe=nprobe)[1]).astype(np.int64)
+
+    prev = os.sched_getaffinity(0)
+    omp_threads(1)
+    os.sched_setaffinity(0, {BENCH_CORE})
+    time.sleep(1.5)
+    search(8)
+    pts = []
+    for nprobe in (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512):
+        if nprobe > nlist:
+            break
+        dt, ids = timed(lambda: search(nprobe), repeats=1)
+        r = float(recall(ids, gt))
+        pts.append(dict(p=dict(nprobe=nprobe), r=r, us=dt / len(q) * 1e6))
+        if r >= 0.993 or (len(pts) > 3 and r - pts[-4]["r"] < 0.0005):
+            break
+    results = {}
+    for target in TARGETS:
+        ok = [x for x in pts if x["r"] >= target]
+        if not ok:
+            continue
+        nprobe = min(ok, key=lambda x: x["us"])["p"]["nprobe"]
+        dt, ids = timed(lambda: search(nprobe), repeats=3)
+        results[f"{target:.2f}"] = dict(p=dict(nprobe=nprobe), r=float(recall(ids, gt)), us=dt / len(q) * 1e6)
+    os.sched_setaffinity(0, prev)
+    omp_threads(threads)
+    for b in results.values():
+        dt_mt, _ = timed(lambda: search(b["p"]["nprobe"]), repeats=3)
+        b["qps"] = len(q) / dt_mt
+
+    post_rss_mb, _ = proc_mem_mb()
+    return dict(
+        method=method, label=label, spec=f"nlist={nlist} code_bits={code_bits}",
+        dataset=dataset, n=n, build_s=build_s, **mem, query_rss_mb=max(query_rss_mb, post_rss_mb),
+        index_mb=(None if library else index.storage_bytes / 2**20), max_recall=max(x["r"] for x in pts), targets=results,
     )
 
 
@@ -548,6 +703,10 @@ def main() -> None:
             rec = worker_hyperhull(args.dataset, args.n, args.threads, json.loads(args.hh))
         elif m.startswith("faiss_"):
             rec = worker_faiss(args.dataset, m, args.n, args.threads)
+        elif m.startswith("tieredq_"):
+            rec = worker_tieredq(args.dataset, m, args.n, args.threads)
+        elif m.startswith(("ivftq_", "tqivf_")):
+            rec = worker_ivftq(args.dataset, m, args.n, args.threads)
         elif m == "annoy":
             rec = worker_annoy(args.dataset, args.n, args.threads)
         else:
@@ -566,8 +725,10 @@ def main() -> None:
         suffix = f"_{args.tag}" if args.tag else ""
         out_path = CACHE_DIR / f"fair_{args.dataset}_{tag}_{m}{suffix}.json"
         print(f"Running isolated worker: dataset={args.dataset} ({tag}) method={m} ...", flush=True)
-        cmd = [sys.executable, __file__, args.dataset, "--n", str(args.n), "--worker", m, "--out", str(out_path), "--threads", str(args.threads), "--hh", args.hh]
-        subprocess.run(cmd, check=True)
+        cmd = [TIEREDQ_PYTHON if m.startswith(("tieredq_", "tqivf_")) else sys.executable, __file__, args.dataset, "--n", str(args.n), "--worker", m, "--out", str(out_path), "--threads", str(args.threads), "--hh", args.hh]
+        # TieredQ parallelises with its own OpenMP loops; nested OpenBLAS threads oversubscribe (SIFT-100k 1-thr 391 -> 292 us)
+        env = {**os.environ, "OPENBLAS_NUM_THREADS": "1"} if m.startswith(("tieredq_", "ivftq_", "tqivf_")) else None
+        subprocess.run(cmd, check=True, env=env)
         rec = json.loads(out_path.read_text(encoding="utf-8"))
         records.append(rec)
         t95 = rec["targets"].get("0.95")

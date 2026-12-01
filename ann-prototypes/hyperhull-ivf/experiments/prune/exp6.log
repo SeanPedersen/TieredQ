@@ -1,0 +1,60 @@
+
+=== DBPEDIA L=64 (156 rows/list) ===
+  oracle                         R90    3L   5.3%v  R95    4L   7.0%v  R99    6L  10.5%v
+  centroid +0.5r²                R90    5L   8.6%v  R95    9L  15.1%v  R99   22L  35.3%v
+  query-log ridge=1              R90    5L   9.0%v  R95    9L  15.9%v  R99   24L  39.7%v   (train R99 38.3%v | global a,b only: R99 42.1%v)
+  query-log ridge=10             R90    5L   9.0%v  R95    9L  15.9%v  R99   24L  39.7%v   (train R99 38.3%v | global a,b only: R99 42.1%v)
+  query-log ridge=100            R90    5L   9.0%v  R95    9L  15.8%v  R99   23L  38.1%v   (train R99 38.3%v | global a,b only: R99 42.1%v)
+  pseudo ridge=1                 R90    5L   9.0%v  R95    9L  15.9%v  R99   23L  38.3%v   (train R99 38.4%v | global a,b only: R99 42.1%v)
+  pseudo ridge=10                R90    5L   9.0%v  R95    9L  16.0%v  R99   24L  39.9%v   (train R99 38.5%v | global a,b only: R99 42.1%v)
+  pseudo ridge=100               R90    5L   9.0%v  R95    9L  16.0%v  R99   24L  39.9%v   (train R99 38.5%v | global a,b only: R99 42.1%v)
+
+=== DBPEDIA L=256 (39 rows/list) ===
+  oracle                         R90    4L   1.9%v  R95    5L   2.4%v  R99    8L   3.8%v
+  centroid +0.5r²                R90   10L   4.4%v  R95   20L   8.6%v  R99   62L  25.5%v
+  query-log ridge=1              R90    9L   4.4%v  R95   20L   9.5%v  R99   56L  25.6%v   (train R99 30.4%v | global a,b only: R99 28.8%v)
+  query-log ridge=10             R90    9L   4.4%v  R95   20L   9.5%v  R99   56L  25.6%v   (train R99 30.9%v | global a,b only: R99 28.8%v)
+  query-log ridge=100            R90    9L   4.4%v  R95   20L   9.5%v  R99   55L  25.1%v   (train R99 29.9%v | global a,b only: R99 28.8%v)
+  pseudo ridge=1                 R90    9L   4.4%v  R95   20L   9.5%v  R99   60L  27.3%v   (train R99 30.5%v | global a,b only: R99 28.8%v)
+  pseudo ridge=10                R90    9L   4.4%v  R95   20L   9.6%v  R99   57L  26.1%v   (train R99 30.6%v | global a,b only: R99 28.8%v)
+  pseudo ridge=100               R90    9L   4.4%v  R95   20L   9.5%v  R99   56L  25.6%v   (train R99 30.6%v | global a,b only: R99 28.8%v)
+
+=== SIFT L=64 (156 rows/list) ===
+  oracle                         R90    4L   7.0%v  R95    5L   8.7%v  R99    6L  10.4%v
+  centroid +0.25r²               R90    5L   8.5%v  R95    7L  11.8%v  R99   12L  19.9%v
+  query-log ridge=1              R90    5L   8.7%v  R95    7L  12.1%v  R99   12L  20.2%v   (train R99 20.5%v | global a,b only: R99 19.6%v)
+  query-log ridge=10             R90    5L   8.7%v  R95    7L  12.1%v  R99   12L  20.2%v   (train R99 18.8%v | global a,b only: R99 19.6%v)
+  query-log ridge=100            R90    5L   8.7%v  R95    7L  12.1%v  R99   12L  20.2%v   (train R99 18.8%v | global a,b only: R99 19.6%v)
+  pseudo ridge=1                 R90    5L   8.7%v  R95    7L  12.1%v  R99   12L  20.2%v   (train R99 20.5%v | global a,b only: R99 19.6%v)
+  pseudo ridge=10                R90    5L   8.7%v  R95    7L  12.1%v  R99   12L  20.2%v   (train R99 18.9%v | global a,b only: R99 19.6%v)
+  pseudo ridge=100               R90    5L   8.7%v  R95    7L  12.1%v  R99   12L  20.2%v   (train R99 18.9%v | global a,b only: R99 19.6%v)
+
+=== SIFT L=256 (39 rows/list) ===
+  oracle                         R90    5L   2.6%v  R95    6L   3.0%v  R99    8L   4.0%v
+  centroid +0.25r²               R90   10L   4.7%v  R95   15L   6.9%v  R99   32L  13.9%v
+  query-log ridge=1              R90   10L   5.0%v  R95   15L   7.3%v  R99   28L  13.0%v   (train R99 13.7%v | global a,b only: R99 14.9%v)
+  query-log ridge=10             R90   10L   5.0%v  R95   15L   7.3%v  R99   29L  13.4%v   (train R99 13.7%v | global a,b only: R99 14.9%v)
+  query-log ridge=100            R90   10L   5.0%v  R95   15L   7.3%v  R99   29L  13.4%v   (train R99 13.7%v | global a,b only: R99 14.9%v)
+  pseudo ridge=1                 R90   10L   5.0%v  R95   15L   7.3%v  R99   29L  13.4%v   (train R99 14.1%v | global a,b only: R99 14.9%v)
+  pseudo ridge=10                R90   10L   5.0%v  R95   15L   7.3%v  R99   29L  13.4%v   (train R99 14.1%v | global a,b only: R99 14.9%v)
+  pseudo ridge=100               R90   10L   5.0%v  R95   15L   7.2%v  R99   29L  13.4%v   (train R99 14.1%v | global a,b only: R99 14.9%v)
+
+=== GLOVE L=64 (156 rows/list) ===
+  oracle                         R90    6L  11.0%v  R95    7L  12.9%v  R99    8L  14.7%v
+  centroid +0.5r²                R90   15L  25.6%v  R95   23L  38.7%v  R99   40L  65.9%v
+  query-log ridge=1              R90   15L  28.3%v  R95   22L  40.5%v  R99   39L  67.8%v   (train R99 66.4%v | global a,b only: R99 71.6%v)
+  query-log ridge=10             R90   15L  28.4%v  R95   22L  40.7%v  R99   39L  67.9%v   (train R99 66.5%v | global a,b only: R99 71.6%v)
+  query-log ridge=100            R90   14L  26.5%v  R95   22L  40.5%v  R99   39L  67.8%v   (train R99 66.4%v | global a,b only: R99 71.6%v)
+  pseudo ridge=1                 R90   15L  28.3%v  R95   23L  42.2%v  R99   40L  69.3%v   (train R99 67.9%v | global a,b only: R99 71.6%v)
+  pseudo ridge=10                R90   15L  28.4%v  R95   22L  40.7%v  R99   40L  69.5%v   (train R99 66.5%v | global a,b only: R99 71.6%v)
+  pseudo ridge=100               R90   15L  28.4%v  R95   22L  40.6%v  R99   40L  69.5%v   (train R99 66.5%v | global a,b only: R99 71.6%v)
+
+=== GLOVE L=256 (39 rows/list) ===
+  oracle                         R90    7L   4.1%v  R95    8L   4.6%v  R99    9L   5.2%v
+  centroid +0.5r²                R90   38L  18.2%v  R95   64L  29.8%v  R99  124L  54.6%v
+  query-log ridge=1              R90   36L  21.0%v  R95   58L  32.2%v  R99  125L  61.5%v   (train R99 57.8%v | global a,b only: R99 60.6%v)
+  query-log ridge=10             R90   35L  20.6%v  R95   59L  32.9%v  R99  125L  61.8%v   (train R99 58.9%v | global a,b only: R99 60.6%v)
+  query-log ridge=100            R90   35L  20.4%v  R95   59L  32.7%v  R99  126L  62.1%v   (train R99 58.3%v | global a,b only: R99 60.6%v)
+  pseudo ridge=1                 R90   35L  20.5%v  R95   59L  32.7%v  R99  126L  62.0%v   (train R99 57.5%v | global a,b only: R99 60.6%v)
+  pseudo ridge=10                R90   35L  20.6%v  R95   60L  33.4%v  R99  128L  63.0%v   (train R99 58.6%v | global a,b only: R99 60.6%v)
+  pseudo ridge=100               R90   35L  20.6%v  R95   60L  33.4%v  R99  128L  63.0%v   (train R99 59.4%v | global a,b only: R99 60.6%v)

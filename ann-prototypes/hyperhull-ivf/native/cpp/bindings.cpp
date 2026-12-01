@@ -8,6 +8,7 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <limits>
 #include <chrono>
 #include <memory>
 #include <stdexcept>
@@ -16,10 +17,17 @@
 
 #include "builder.hpp"
 #include "cell_graph.hpp"
+#include "leaf_graph.hpp"
 #include "nn_descent.hpp"
 #include "kernels.hpp"
 #include "partition.hpp"
 #include "router.hpp"
+
+#include <tieredq/tieredq.h>
+#include <tieredq/tieredq_blocks.h>
+#include <tieredq/tieredq_refinement.h>
+#include <numeric>
+#include <random>
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -79,6 +87,124 @@ class PyRouter {
     }
 
     hh::Router& native_router() { return router_; }
+
+    // Prototype (#55 option A): TieredQ codes as the final scoring tier. rows are the stored vectors in stored-row
+    // order (fp32, dim wide); the codec trains on a seeded sample of sample_rows. Returns bytes per vector.
+    size_t attach_tieredq(F2 rows, uint32_t code_bits, size_t sample_rows, uint64_t seed, const std::string& metric,
+                          int max_scan_bits, uint32_t refine_bits, bool stage1) {
+        expect(rows.shape(1) == dim_ && rows.shape(0) == n_vectors_, "rows must be n_vectors x dim, stored order");
+        const size_t n = rows.shape(0);
+        tq::TieredQConfig config = tq::TieredQConfig::target_code_bits(static_cast<uint32_t>(dim_), code_bits);
+        config.metric = metric == "l2" ? tq::TieredQMetric::l2 : metric == "cosine" ? tq::TieredQMetric::cosine
+                                                                                      : tq::TieredQMetric::inner_product;
+        // TieredQIVFIndex's scan recipe: no fine tiers, nibble kernels (4-bit scan cap) up to 2 bits per dimension;
+        // max_scan_bits > 0 forces a cap (e.g. 4 above 2 bits per dimension)
+        config.fine_tiers = false;
+        config.max_scan_bits = max_scan_bits > 0 ? static_cast<uint32_t>(max_scan_bits)
+                                                 : tq::TieredQIVFIndex::automatic_scan_bits(config);
+        std::vector<uint32_t> order(n);
+        std::iota(order.begin(), order.end(), 0u);
+        std::shuffle(order.begin(), order.end(), std::mt19937_64(seed));
+        const size_t m = std::min(sample_rows, n);
+        std::sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(m));
+        nb::gil_scoped_release release;
+        detach_tieredq();
+        // one contiguous sample trains the prefix and (when asked) the refinement, which must share it
+        std::vector<float> sample(m * dim_);
+        for (size_t i = 0; i < m; ++i) std::memcpy(sample.data() + i * dim_, rows.data() + size_t{order[i]} * dim_, dim_ * sizeof(float));
+        tq_codec_ = std::make_unique<tq::TieredQ>(tq::TieredQ::train(config, sample.data(), m, seed));
+        if (refine_bits > 0)
+            tq_refinement_ = std::make_unique<tq::TieredQRefinement>(
+                tq::TieredQRefinement::train(*tq_codec_, code_bits + refine_bits, sample.data(), m, seed));
+        sample = {};
+        tq_blocks_ = std::make_unique<tq::TieredQFastBlocks>(*tq_codec_);
+        if (stage1) return attach_stage1(rows.data(), n);
+        // stored as slot rows: the final stage gathers candidates into a scan block by byte copies
+        const size_t slot_bytes = tq_blocks_->slot_row_bytes(), encoded_bytes = tq_codec_->bytes_per_vector();
+        tq_codes_.assign(n * slot_bytes, 0);
+        constexpr size_t kEncodeChunk = 8192;
+        std::vector<uint8_t> encoded(std::min(n, kEncodeChunk) * encoded_bytes);
+        for (size_t first = 0; first < n; first += kEncodeChunk) {
+            const size_t count = std::min(kEncodeChunk, n - first);
+            tq_codec_->encode(rows.data() + first * dim_, count, encoded.data());
+            tq_blocks_->encode_slot_rows(encoded.data(), count, tq_codes_.data() + first * slot_bytes);
+            if (tq_refinement_) {
+                if (first == 0) tq_suffix_.assign(n * tq_refinement_->bytes_per_vector(), 0);
+                tq_refinement_->encode(rows.data() + first * dim_, count, encoded.data(),
+                                       tq_suffix_.data() + first * tq_refinement_->bytes_per_vector());
+            }
+        }
+        router_.set_tieredq(tq_codec_.get(), tq_blocks_.get(), tq_codes_.data(), slot_bytes);
+        if (tq_refinement_) router_.set_refinement(tq_refinement_.get(), tq_suffix_.data(), tq_refinement_->bytes_per_vector());
+        return slot_bytes + (tq_refinement_ ? tq_refinement_->bytes_per_vector() : 0);
+    }
+    // Stage-1 TieredQ: every row's prefix packed in sketch record order (one scan block), the suffix in record order.
+    size_t attach_stage1(const float* rows, size_t n) {
+        const auto& record_row = router_.record_rows();
+        const size_t bpv = tq_codec_->bytes_per_vector();
+        std::vector<uint8_t> encoded(n * bpv);
+        tq_codec_->encode(rows, n, encoded.data());
+        size_t suffix_bytes = 0;
+        if (tq_refinement_) {
+            suffix_bytes = tq_refinement_->bytes_per_vector();
+            std::vector<uint8_t> suffix(n * suffix_bytes);
+            tq_refinement_->encode(rows, n, encoded.data(), suffix.data());
+            tq_suffix_.resize(n * suffix_bytes);
+            for (size_t rec = 0; rec < n; ++rec)
+                std::memcpy(tq_suffix_.data() + rec * suffix_bytes, suffix.data() + size_t{record_row[rec]} * suffix_bytes, suffix_bytes);
+        }
+        std::vector<uint8_t> by_record(n * bpv);
+        for (size_t rec = 0; rec < n; ++rec)
+            std::memcpy(by_record.data() + rec * bpv, encoded.data() + size_t{record_row[rec]} * bpv, bpv);
+        encoded = {};
+        tq_codes_.assign(tq_blocks_->block_bytes(n) + tq::TieredQFastBlocks::alignment, 0);
+        auto* block = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(tq_codes_.data()) + tq::TieredQFastBlocks::alignment - 1) &
+                                                 ~(uintptr_t{tq::TieredQFastBlocks::alignment} - 1));
+        tq_blocks_->pack(by_record.data(), n, block);
+        router_.set_tieredq(tq_codec_.get(), tq_blocks_.get(), nullptr, 0);
+        if (tq_refinement_) router_.set_refinement(tq_refinement_.get(), nullptr, suffix_bytes);
+        router_.set_tieredq_stage1(block, tq_refinement_ ? tq_suffix_.data() : nullptr);
+        return bpv + suffix_bytes;
+    }
+    // SQ8 final scoring: per-dimension min/max of the stored rows (stored order, fp32), uniform 8-bit codes.
+    size_t attach_sq8(F2 rows) {
+        expect(rows.shape(1) == dim_ && rows.shape(0) == n_vectors_, "rows must be n_vectors x dim, stored order");
+        detach_tieredq();
+        const size_t n = rows.shape(0);
+        const float* x = rows.data();
+        nb::gil_scoped_release release;
+        constexpr float kLevels = 255.0f;
+        sq8_lo_.assign(dim_, std::numeric_limits<float>::infinity());
+        std::vector<float> hi(dim_, -std::numeric_limits<float>::infinity());
+        for (size_t r = 0; r < n; ++r)
+            for (size_t i = 0; i < dim_; ++i) {
+                sq8_lo_[i] = std::min(sq8_lo_[i], x[r * dim_ + i]);
+                hi[i] = std::max(hi[i], x[r * dim_ + i]);
+            }
+        sq8_step_.resize(dim_);
+        for (size_t i = 0; i < dim_; ++i) sq8_step_[i] = hi[i] > sq8_lo_[i] ? (hi[i] - sq8_lo_[i]) / kLevels : 1.0f;
+        sq8_codes_.resize(n * dim_);
+        for (size_t r = 0; r < n; ++r)
+            for (size_t i = 0; i < dim_; ++i)
+                sq8_codes_[r * dim_ + i] = static_cast<uint8_t>(
+                    std::clamp(std::lround((x[r * dim_ + i] - sq8_lo_[i]) / sq8_step_[i]), 0L, 255L));
+        router_.set_sq8(sq8_codes_.data(), sq8_lo_.data(), sq8_step_.data());
+        return dim_;
+    }
+    void detach_sq8() {
+        router_.set_sq8(nullptr, nullptr, nullptr);
+        sq8_codes_ = {}; sq8_lo_ = {}; sq8_step_ = {};
+    }
+    void detach_tieredq() {
+        router_.set_tieredq_stage1(nullptr, nullptr);
+        router_.set_refinement(nullptr, nullptr, 0);
+        router_.set_tieredq(nullptr, nullptr, nullptr, 0);
+        tq_refinement_.reset();
+        tq_suffix_ = {};
+        tq_blocks_.reset();
+        tq_codec_.reset();
+        tq_codes_ = {};
+    }
     void release_z() {
         if (owned_) {
             owned_->z_ordered.clear();
@@ -91,14 +217,15 @@ class PyRouter {
     std::tuple<nb::ndarray<nb::numpy, float, nb::ndim<2>>, nb::ndarray<nb::numpy, int64_t, nb::ndim<2>>,
                nb::ndarray<nb::numpy, uint32_t, nb::ndim<2>>>
     search(F2 queries, size_t k, size_t shortlist, size_t fine_cells, size_t rerank, size_t refine, size_t gap, size_t hops,
-           size_t expand_from, size_t expand_k, size_t expand_exact, size_t n_threads) const {
+           size_t expand_from, size_t expand_k, size_t expand_exact, size_t n_threads, size_t tq_refine) const {
         expect(queries.shape(1) == dim_, "query dim mismatch");
         const size_t nq = queries.shape(0);
         auto* dist = new float[nq * k];
         auto* ids = new int64_t[nq * k];
         constexpr size_t stat_cols = sizeof(hh::QueryStats) / sizeof(uint32_t);
         auto* stats = new uint32_t[nq * stat_cols];
-        const hh::SearchParams params{k, shortlist, fine_cells, rerank, refine, gap, hops, expand_from, expand_k, expand_exact};
+        hh::SearchParams params{k, shortlist, fine_cells, rerank, refine, gap, hops, expand_from, expand_k, expand_exact};
+        params.tq_refine = tq_refine;
         {
             nb::gil_scoped_release release;
             router_.search_batch(queries.data(), nq, params, n_threads, dist, ids, reinterpret_cast<hh::QueryStats*>(stats));
@@ -257,6 +384,13 @@ class PyRouter {
     std::shared_ptr<hh::FastBuild> owned_;
     size_t dim_ = 0, n_vectors_ = 0;
     hh::Router router_;
+    std::unique_ptr<tq::TieredQ> tq_codec_;
+    std::unique_ptr<tq::TieredQFastBlocks> tq_blocks_;
+    std::vector<uint8_t> tq_codes_;
+    std::unique_ptr<tq::TieredQRefinement> tq_refinement_;
+    std::vector<uint8_t> tq_suffix_;
+    std::vector<uint8_t> sq8_codes_;
+    std::vector<float> sq8_lo_, sq8_step_;
 };
 
 // OpenMP thread budget of TieredQ's training for one call (restored afterwards)
@@ -323,7 +457,7 @@ NB_MODULE(_hyperhull, m) {
              "residual_sketch"_a = false, "fine_rank_bias"_a = nb::none(), "bitplane"_a = false)
         .def("search", &PyRouter::search, "queries"_a, "k"_a = 10, "shortlist"_a, "fine_cells"_a, "rerank"_a,
              "refine"_a = 0, "gap"_a = 0, "hops"_a = 0, "expand_from"_a = 0, "expand_k"_a = 0, "expand_exact"_a = 0,
-             "n_threads"_a = 1,
+             "n_threads"_a = 1, "tq_refine"_a = 0,
              "Returns (distances, ids, stats) per query; stats columns: sketched, reranked, expanded, ns per stage "
              "(project, coarse, fine, sketch, refine, rerank, expand). One thread = one query stream. "
              "hops > 0 expands the results along the k-NN graph (see build_graph).")
@@ -331,6 +465,13 @@ NB_MODULE(_hyperhull, m) {
              "refine"_a = 400, "reverse_edges"_a = true, "refine_fanout"_a = 0, "n_threads"_a = 32,
              "z"_a = nb::none(), "resid"_a = nb::none(),
              "k-NN graph by self-search with the given params (+ reverse edges, + optional NN-descent round).")
+        .def("attach_tieredq", &PyRouter::attach_tieredq, "rows"_a, "code_bits"_a, "sample_rows"_a = 32768,
+             "seed"_a = 1, "metric"_a = "l2", "max_scan_bits"_a = 0, "refine_bits"_a = 0, "stage1"_a = false,
+             "Prototype: final rerank + graph expansion score TieredQ codes (rows: stored order, fp32) instead of "
+             "the stored vectors. Returns bytes per vector.")
+        .def("detach_tieredq", &PyRouter::detach_tieredq)
+        .def("attach_sq8", &PyRouter::attach_sq8, "rows"_a, "SQ8 final scoring (stored-order fp32 rows); returns bytes per vector")
+        .def("detach_sq8", &PyRouter::detach_sq8)
         .def("set_graph", &PyRouter::set_graph, "graph"_a,
              "Adopt an external k-NN graph: n_vectors × k neighbour rows (stored-row space, uint32).")
         .def("graph", &PyRouter::graph, "Copy of the k-NN graph (rows × k neighbour rows in index order).")
@@ -344,9 +485,11 @@ NB_MODULE(_hyperhull, m) {
            size_t graph_fine_cells, size_t graph_rerank, size_t graph_refine, bool graph_reverse, std::optional<bool> graph_reproject, std::optional<bool> stream_z,
            const std::string& graph_method, size_t graph_coarse_probe, size_t graph_pool_cells,
            size_t graph_candidates, size_t graph_descent_k, size_t graph_descent_candidates,
-           size_t graph_descent_iters, float graph_descent_delta, uint64_t seed, size_t n_threads) {
-            expect(graph_method == "search" || graph_method == "cells" || graph_method == "descent",
-                   "graph_method must be search, cells or descent");
+           size_t graph_descent_iters, float graph_descent_delta, size_t graph_leaf_cells, size_t graph_spill,
+           size_t graph_leaf_k, size_t graph_leaf_probe, bool graph_leaf_reassign, uint64_t seed, size_t n_threads) {
+            expect(graph_method == "search" || graph_method == "cells" || graph_method == "descent" ||
+                       graph_method == "leaves",
+                   "graph_method must be search, cells, descent or leaves");
             const auto dt = rows.dtype();
             const bool is_f32 = dt.code == static_cast<uint8_t>(nb::dlpack::dtype_code::Float) && dt.bits == 32;
             const bool is_f16 = dt.code == static_cast<uint8_t>(nb::dlpack::dtype_code::Float) && dt.bits == 16;
@@ -401,14 +544,19 @@ NB_MODULE(_hyperhull, m) {
                             graph_k, {graph_k, graph_shortlist, graph_fine_cells, graph_rerank, graph_refine},
                             built->z_ordered.data(), built->sketch_resid.data(), g_thr, graph_reverse);
                     } else {
-                        const bool descent = graph_method == "descent";
-                        const size_t n_cand = std::max(descent ? graph_descent_k : graph_candidates, graph_k);
+                        const bool descent = graph_method == "descent", leaves = graph_method == "leaves";
+                        const hh::LeafGraphParams leaf_params{graph_leaf_cells, graph_spill, graph_leaf_probe,
+                                                              graph_leaf_k, gamma,
+                                                              graph_leaf_reassign};
+                        const size_t n_cand = leaves ? hh::leaf_graph_width(leaf_params)
+                                                     : std::max(descent ? graph_descent_k : graph_candidates, graph_k);
                         const hh::CellGraphInput input{built->n_rows, built->pca_dims, built->coarse_dims,
                                                        built->n_coarse, built->fine_per_coarse,
                                                        built->z_ordered.data(), built->centered_norm2.data(),
                                                        built->sketch_resid.data(), built->coarse_z.data(),
                                                        built->coarse_offsets.data(), built->fine_offsets.data()};
-                        auto candidates = hh::cell_graph_candidates(input, {graph_coarse_probe, graph_pool_cells, n_cand, gamma});
+                        auto candidates = leaves ? hh::leaf_graph_candidates(input, leaf_params)
+                                                 : hh::cell_graph_candidates(input, {graph_coarse_probe, graph_pool_cells, n_cand, gamma});
                         graph_cand_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg).count();
                         if (descent) {
                             const bool exact_space = built->pca_dims == built->dim;
@@ -451,12 +599,14 @@ NB_MODULE(_hyperhull, m) {
         "graph_refine"_a = 350, "graph_reverse"_a = true, "graph_reproject"_a = nb::none(), "stream_z"_a = nb::none(),
         "graph_method"_a = "search", "graph_coarse_probe"_a = 8, "graph_pool_cells"_a = 48, "graph_candidates"_a = 32,
         "graph_descent_k"_a = 24, "graph_descent_candidates"_a = 24, "graph_descent_iters"_a = 10,
-        "graph_descent_delta"_a = 0.001f,
+        "graph_descent_delta"_a = 0.001f, "graph_leaf_cells"_a = 8, "graph_spill"_a = 3, "graph_leaf_k"_a = 16,
+        "graph_leaf_probe"_a = 4, "graph_leaf_reassign"_a = true,
         "seed"_a = 42, "n_threads"_a = 0,
         "All-C++ streaming PCA-first builder + k-NN graph; returns (HullRouter, stats). graph_method: 'search' = router "
         "self-search per vector (graph_shortlist / graph_fine_cells / graph_rerank / graph_refine), 'cells' = cell-batched "
         "candidates (graph_coarse_probe / graph_pool_cells / graph_candidates, see cell_graph.hpp), 'descent' = cell "
-        "candidates as the seed of NN-descent (graph_descent_*, see nn_descent.hpp); all end in exact rerank + reverse edges.");
+        "candidates as the seed of NN-descent (graph_descent_*, see nn_descent.hpp), 'leaves' = exact brute force in "
+        "overlapping leaves (graph_leaf_cells / graph_spill / graph_leaf_k / graph_leaf_probe, see leaf_graph.hpp); all end in exact rerank + reverse edges.");
 
     nb::class_<PyPartition>(m, "Partition",
                             "Two-level partition trained with TieredQ e-means: coarse lists as TieredQIVFFlatIndex trains them, "

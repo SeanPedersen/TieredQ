@@ -1,0 +1,72 @@
+
+=== DBPEDIA D=1536 L=64 (156 rows/list) ===
+  oracle                             list: R90    3L   5.3%v  R95    4L   7.0%v  R99    6L  10.5%v
+  centroid +0.5r²                    list: R90    5L   8.6%v  R95    9L  15.1%v  R99   22L  35.3%v
+  A) equal budget m groups/list: list level | group level (scan groups only)
+   m=4  kmeans  β=0.5   R90    5L   8.6%v  R95    9L  15.2%v  R99   21L  33.7%v | R99  25.4%v (R95  9.9%v)
+   m=4  facet   β=0.5   R90    5L   8.5%v  R95    9L  15.1%v  R99   22L  35.3%v | R99  29.7%v (R95 11.5%v)
+   m=4  cone    β=0.5   R90    5L   8.6%v  R95    9L  15.2%v  R99   22L  35.1%v | R99  25.2%v (R95  9.9%v)
+   m=4  seeded  β=0.5   R90    5L   8.5%v  R95    9L  15.1%v  R99   21L  33.8%v | R99  25.8%v (R95  9.6%v)
+   m=8  kmeans  β=0.5   R90    5L   8.6%v  R95    8L  13.6%v  R99   20L  32.3%v | R99  20.4%v (R95  7.2%v)
+   m=8  facet   β=0.5   R90    5L   8.6%v  R95    9L  15.1%v  R99   21L  33.8%v | R99  25.3%v (R95  9.3%v)
+   m=8  cone    β=0.5   R90    5L   8.6%v  R95    8L  13.5%v  R99   20L  32.2%v | R99  20.7%v (R95  7.5%v)
+   m=8  seeded  β=0.5   R90    4L   6.9%v  R95    8L  13.6%v  R99   20L  32.3%v | R99  21.0%v (R95  7.0%v)
+   m=16 kmeans  β=0.5   R90    4L   6.9%v  R95    8L  13.7%v  R99   19L  31.1%v | R99  16.5%v (R95  5.0%v)
+   m=16 facet   β=0.5   R90    4L   7.0%v  R95    8L  13.7%v  R99   20L  32.6%v | R99  20.1%v (R95  7.6%v)
+   m=16 cone    β=0.5   R90    4L   6.9%v  R95    8L  13.6%v  R99   18L  29.5%v | R99  14.7%v (R95  5.0%v)
+   m=16 seeded  β=0.5   R90    4L   6.9%v  R95    8L  13.7%v  R99   19L  31.1%v | R99  15.7%v (R95  5.3%v)
+  B) all facets, conditioned on q's T nearest centroids (dots = facet distances / query)
+   T=1    β=0.5   R90    5L   8.6%v  R95    9L  15.2%v  R99   22L  35.3%v  [+19 facet dots, 1137 facets]
+   T=2    β=0.5   R90    5L   8.6%v  R95    9L  15.2%v  R99   23L  36.8%v  [+39 facet dots, 1137 facets]
+   T=4    β=0.5   R90    5L   8.6%v  R95    8L  13.6%v  R99   21L  33.8%v  [+80 facet dots, 1137 facets]
+   T=8    β=0.5   R90    4L   7.0%v  R95    8L  13.7%v  R99   20L  32.4%v  [+165 facet dots, 1137 facets]
+   T=16   β=0.5   R90    4L   6.9%v  R95    7L  12.0%v  R99   20L  32.5%v  [+341 facet dots, 1137 facets]
+   T=64   β=0.5   R90    4L   7.0%v  R95    7L  12.0%v  R99   19L  31.0%v  [+1137 facet dots, 1137 facets]
+
+=== SIFT D=128 L=64 (156 rows/list) ===
+  oracle                             list: R90    4L   7.0%v  R95    5L   8.7%v  R99    6L  10.4%v
+  centroid +0.25r²                   list: R90    5L   8.5%v  R95    7L  11.8%v  R99   12L  19.9%v
+  A) equal budget m groups/list: list level | group level (scan groups only)
+   m=4  kmeans  β=0.5   R90    5L   8.6%v  R95    7L  12.0%v  R99   12L  20.0%v | R99  13.6%v (R95  7.9%v)
+   m=4  facet   β=0.0   R90    6L  10.0%v  R95    8L  13.2%v  R99   13L  21.2%v | R99  17.1%v (R95  9.8%v)
+   m=4  cone    β=0.0   R90    5L   8.4%v  R95    7L  11.6%v  R99   12L  19.6%v | R99  14.2%v (R95  7.6%v)
+   m=4  seeded  β=0.0   R90    5L   8.4%v  R95    7L  11.6%v  R99   13L  21.2%v | R99  14.8%v (R95  8.2%v)
+   m=8  kmeans  β=0.0   R90    5L   8.4%v  R95    7L  11.7%v  R99   13L  21.3%v | R99  12.7%v (R95  6.6%v)
+   m=8  facet   β=0.0   R90    6L  10.1%v  R95    8L  13.3%v  R99   13L  21.2%v | R99  14.8%v (R95  8.5%v)
+   m=8  cone    β=0.25  R90    5L   8.5%v  R95    7L  11.8%v  R99   12L  19.8%v | R99  11.5%v (R95  6.0%v)
+   m=8  seeded  β=0.25  R90    5L   8.5%v  R95    7L  11.8%v  R99   12L  19.8%v | R99  12.1%v (R95  5.9%v)
+   m=16 kmeans  β=-0.25 R90    5L   8.4%v  R95    8L  13.2%v  R99   13L  21.2%v | R99  10.0%v (R95  5.5%v)
+   m=16 facet   β=0.25  R90    5L   8.6%v  R95    7L  11.8%v  R99   13L  21.4%v | R99  13.3%v (R95  6.8%v)
+   m=16 cone    β=0.5   R90    5L   8.5%v  R95    7L  11.8%v  R99   12L  19.9%v | R99  10.0%v (R95  4.6%v)
+   m=16 seeded  β=0.0   R90    5L   8.5%v  R95    7L  11.7%v  R99   12L  19.7%v | R99  10.3%v (R95  5.1%v)
+  B) all facets, conditioned on q's T nearest centroids (dots = facet distances / query)
+   T=1    β=1.0   R90    5L   8.5%v  R95    7L  11.8%v  R99   12L  19.8%v  [+15 facet dots, 928 facets]
+   T=2    β=1.0   R90    5L   8.5%v  R95    7L  11.8%v  R99   12L  19.8%v  [+29 facet dots, 928 facets]
+   T=4    β=0.0   R90    5L   8.5%v  R95    8L  13.4%v  R99   13L  21.3%v  [+60 facet dots, 928 facets]
+   T=8    β=0.0   R90    5L   8.5%v  R95    8L  13.4%v  R99   12L  19.8%v  [+123 facet dots, 928 facets]
+   T=16   β=0.0   R90    5L   8.5%v  R95    8L  13.4%v  R99   12L  19.7%v  [+251 facet dots, 928 facets]
+   T=64   β=0.0   R90    5L   8.5%v  R95    8L  13.4%v  R99   12L  19.7%v  [+928 facet dots, 928 facets]
+
+=== GLOVE D=100 L=64 (156 rows/list) ===
+  oracle                             list: R90    6L  11.0%v  R95    7L  12.9%v  R99    8L  14.7%v
+  centroid +0.5r²                    list: R90   15L  25.6%v  R95   23L  38.7%v  R99   40L  65.9%v
+  A) equal budget m groups/list: list level | group level (scan groups only)
+   m=4  kmeans  β=0.5   R90   15L  25.8%v  R95   23L  39.0%v  R99   40L  66.2%v | R99  54.6%v (R95 29.6%v)
+   m=4  facet   β=0.5   R90   15L  25.9%v  R95   23L  39.0%v  R99   40L  66.2%v | R99  60.2%v (R95 33.4%v)
+   m=4  cone    β=0.5   R90   14L  24.0%v  R95   22L  37.3%v  R99   39L  64.4%v | R99  53.3%v (R95 30.1%v)
+   m=4  seeded  β=0.5   R90   15L  25.6%v  R95   23L  38.8%v  R99   41L  67.7%v | R99  55.7%v (R95 30.4%v)
+   m=8  kmeans  β=0.5   R90   15L  25.6%v  R95   23L  38.8%v  R99   40L  66.2%v | R99  48.4%v (R95 26.2%v)
+   m=8  facet   β=0.25  R90   15L  25.4%v  R95   24L  40.3%v  R99   41L  67.8%v | R99  58.3%v (R95 33.5%v)
+   m=8  cone    β=0.5   R90   14L  24.0%v  R95   23L  38.8%v  R99   39L  64.5%v | R99  46.6%v (R95 25.7%v)
+   m=8  seeded  β=0.5   R90   14L  23.9%v  R95   23L  38.7%v  R99   40L  66.1%v | R99  48.1%v (R95 24.5%v)
+   m=16 kmeans  β=0.5   R90   15L  25.5%v  R95   22L  37.1%v  R99   39L  64.6%v | R99  39.1%v (R95 20.3%v)
+   m=16 facet   β=0.5   R90   15L  25.7%v  R95   23L  39.1%v  R99   40L  66.6%v | R99  47.3%v (R95 23.2%v)
+   m=16 cone    β=0.5   R90   14L  23.8%v  R95   22L  37.0%v  R99   38L  63.0%v | R99  37.7%v (R95 19.5%v)
+   m=16 seeded  β=0.5   R90   15L  25.6%v  R95   23L  38.9%v  R99   39L  64.8%v | R99  41.8%v (R95 20.2%v)
+  B) all facets, conditioned on q's T nearest centroids (dots = facet distances / query)
+   T=1    β=1.0   R90   15L  25.6%v  R95   22L  37.1%v  R99   40L  65.8%v  [+30 facet dots, 1855 facets]
+   T=2    β=1.0   R90   15L  25.6%v  R95   22L  37.0%v  R99   40L  65.8%v  [+64 facet dots, 1855 facets]
+   T=4    β=0.5   R90   16L  27.8%v  R95   24L  41.0%v  R99   41L  67.9%v  [+134 facet dots, 1855 facets]
+   T=8    β=0.5   R90   15L  26.0%v  R95   24L  41.1%v  R99   41L  68.2%v  [+281 facet dots, 1855 facets]
+   T=16   β=0.5   R90   15L  26.0%v  R95   23L  39.3%v  R99   40L  66.7%v  [+573 facet dots, 1855 facets]
+   T=64   β=0.5   R90   14L  24.1%v  R95   23L  39.2%v  R99   40L  66.7%v  [+1855 facet dots, 1855 facets]

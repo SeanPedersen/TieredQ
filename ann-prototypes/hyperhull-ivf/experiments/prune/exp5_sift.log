@@ -1,0 +1,10 @@
+
+=== SIFT N=10000 D=128  cost = (routing dots + rows scanned) / N ===
+  (flat_ivf 12s)
+  (two_level 113s)
+  (facet_rev 20s)
+  flat         R90   7.4% [L=256 β=0.5 dots=2.6%]  R95   9.6% [L=256 β=0.5 dots=2.6%]  R99  15.7% [L=512 β=0.5 dots=5.1%]
+  2lvl-kmeans  R90   5.4% [L=64 m=16 T=8 β=0.25 dots=1.9%]  R95   7.6% [L=128 m=16 T=16 β=0.25 dots=3.8%]  R99  13.1% [L=64 m=16 T=16 β=0.25 dots=3.2%]
+  2lvl-cone    R90   5.1% [L=64 m=16 T=8 β=0.5 dots=1.9%]  R95   7.0% [L=128 m=16 T=16 β=0.25 dots=3.8%]  R99  13.4% [L=64 m=16 T=16 β=0.5 dots=3.2%]
+  2lvl-facet   R90   6.5% [L=64 m=16 T=8 β=0.5 dots=1.8%]  R95   8.6% [L=128 m=16 T=16 β=0.5 dots=3.7%]  R99  14.2% [L=128 m=16 T=32 β=0.25 dots=6.1%]
+  facet-rev    R90   6.4% [L=64 T=4 β=0.5 (10.8 rows/facet) dots=1.7%]  R95   8.1% [L=128 T=8 β=0.25 (4.7 rows/facet) dots=3.7%]  R99  13.5% [L=128 T=16 β=0.25 (4.7 rows/facet) dots=5.7%]

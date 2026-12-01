@@ -314,3 +314,201 @@ reordered `vectors_f16` (303 MB) = 1.52 GB, matching the measured +1.55 GB. The 
   row derive from them), and the merge writes each row's edges into its own candidate slot, then compacts to n × k.
   Bit-identical (graph + search hashes on f16/f32, z/re-projected/streaming paths). Graph-build overhead: GloVe-1.18M
   983 → **790 MB**, DBpedia-305k 1,417 → 1,362 MB (z 313 + vectors 939 dominate); graph s unchanged (25.9 s).
+
+## List pruning from first principles (2026-11-30, `experiments/prune/`, 10k real subsets, local)
+10k rows of DBpedia-1536 / SIFT-128 / GloVe-100 + 1000 real queries (500 tune / 500 report), flat IVF, R@10.
+- **Oracle (exp1):** L=256, R≥0.99 needs 8 lists (3.8–5.2% of vectors) vs centroid+β·r² 62 / 32 / 124 lists
+  (25.5 / 13.9 / 54.6%): 3–10× headroom on paper.
+- **Facets (exp2–4)** = members grouped by 2nd-nearest centroid. Ranking lists by facet means: −20…−40% at L=256, but
+  facets hold ~3 rows there (≈ a member scan); at L=64 (156 rows/list) the gain is gone. Free facet scores from centroid
+  distances (exp3) fail: facet offsets ⟂ centroid differences (7–38% variance explained).
+- **Per-list scalars (exp6):** est = d² + a_l − 2 b_l·d, fit on pseudo-queries or even real train queries = no better
+  than centroid + β·r². List relevance is query-direction specific; no per-list scalar carries it.
+- **Fair cost (exp5, routing dots + rows scanned, % of N, best config per target):**
+  | | DBpedia R90/95/99 | SIFT | GloVe |
+  |---|---|---|---|
+  | flat IVF (best L) | 7.0 / 11.1 / 22.6 | 7.4 / 9.6 / 15.7 | 20.1 / 29.7 / 50.4 |
+  | 2-level k-means | 5.1 / 9.3 / 27.4* | 5.4 / 7.6 / 13.1 | 19.2 / 28.1 / 50.0 |
+  | 2-level cone (spherical k-means of x−c) | 5.3 / 8.8 / 25.6* | 5.1 / 7.0 / 13.4 | 19.3 / 26.0 / 48.6 |
+  | facets owned by or facing q's top-T | 5.1 / 8.5 / 21.8 | 6.4 / 8.1 / 13.5 | 21.7 / 32.9 / 57.4 |
+  (*grid edge: L≤128, m≤16, T=all.) Every hull summary that costs dots is a finer two-level IVF and gains ≤ 25% over it
+  at R90/95, ~0–15% at R99 — nowhere near the oracle. Cone sub-cells ≈ k-means (slightly better on GloVe).
+- Conclusion: list/cell-level hull metadata is capped; the R≥0.99 tail is per-member (as the 2026-11-20 rank_gap study
+  found). The levers are per-row cost (sketches) and graph expansion, not smarter list pruning.
+- **Kernel mean embeddings (exp7, L=256):** list score −log mean_{x∈l} k_σ(q,x) (Gaussian / L2-Laplacian, size
+  exponent tuned). Exact (member-scanning) ceiling at R99 %v, σ in units of the median 10-NN distance s0:
+  DBpedia gauss σ=0.125/0.25/0.5/≥1: 3.9 / 12.1 / 23.1 / 26–27 (centroid 25.5); SIFT 3.9 / 6.1 / 11.9 / 13.4–13.8 (13.9);
+  GloVe 6.4 / 25.3 / 51.2 / 57 (54.6). Laplacian is worse than Gaussian at every σ. The useful regime is σ < s0, where
+  the kernel resolves single members. Random features (positive RF for Gaussian, Cauchy RFF for Laplacian) cannot reach
+  it: tuning picks σ ≥ s0, and even m = 8–10·D features stay worse than the centroid (SIFT 17.5 vs 13.9, DBpedia
+  m=1024 40.6 vs 25.5, GloVe 62.5 vs 54.6). Negative: a summary with signal must resolve members, so it doesn't compress.
+- **k-NN graph as list-pruning metadata (exp8, exact 16-NN + reverse edges, optimistic):** scan top F0 lists, then whole
+  lists holding ≥ v graph neighbours of the top P rows ("graph-lists") vs scoring those neighbours row by row for 1–2
+  hops ("graph-rows", what the router does). Cost (L + rows scored) / N at R90/95/99, L=256:
+  DBpedia plain 7.8 / 12.8 / 41.6*, graph-lists 6.5 / 10.0 / 20.0, graph-rows **4.4 / 5.6 / 16.5**;
+  SIFT 8.1 / 13.2 / 16.5 · 8.5 / 10.1 / 15.5 · **5.0 / 5.7 / 8.0**; GloVe 25.3 / 32.3 / 102.6* · 22.4 / 32.6 / 58.9 ·
+  **14.0 / 26.6 / 47.2**. L=64 is the same picture (DBpedia graph-rows 3.4 / 5.6 / 14.8 vs plain 10.8 / 20.5 / 39.0).
+  (*coarse F grid; exp5's best flat L is 22.6 / 50.4 at R99.) Graph-lists ≈ best flat IVF: a graph vote finds the right
+  list, but scanning all of it costs 39–156 rows per neighbour found. Graph-rows is 1.5–3× cheaper and beats the
+  list-level oracle (SIFT L=64 R99 7.8 vs 10.4%). Best configs sit at the grid edge (P=20, 2 hops).
+
+## HyperHull vs TieredQ IVF-Flat (2026-11-30, `bench_fair.py --methods hyperhull,tieredq_flat,tieredq_sq8`, 100k, local 8 thr)
+`tieredq_flat` / `tieredq_sq8` workers run under the repo-root venv (`TIEREDQ_PYTHON`) with `OPENBLAS_NUM_THREADS=1`
+(nested BLAS threads oversubscribe: SIFT pinned 391 → 292 µs), library-default 256 lists, nprobe sweep.
+1-thr µs @R≥.90 / .95 / .99 (graph = two runs in different windows; noise ±30% this session):
+| | HyperHull graph | HyperHull `graph_k=0` | IVF-Flat FP32 | IVF-Flat SQ8 |
+|---|---|---|---|---|
+| DBpedia | 75–78 / 104–106 / 230–265 | 89 / 132 / 301 | 3,431–4,413 / 3,431 / 10,943 | 2,160 / 5,830 / 33,161 |
+| SIFT | 27–43 / 39–48 / 92–116 | 52 / 58 / 145 | 362 / 512 / 1,469 | 646 / 921 / 3,192 |
+| GloVe | 122–126 / 137–236 / 337–641 | 150 / 267 / 625 | 1,055 / 1,010 / 1,728 | 959 / 1,703 / N/R (0.982) |
+| build s (DBp / SIFT / GloVe) | 12.9–15.4 / 5.0–5.2 / 5.0–6.2 | 10.3 / 1.55 / 2.68 | 5.3 / 0.14 / 2.5 | 1.7 / 2.0 / 0.11 |
+| query MB | 403–406 / 112–114 / 121–123 | 399 / 105 / 116 | 663 / 112 / 100 | 230 / 87 / 78 |
+IVF-Flat wins build time and (SQ8) RAM; HyperHull, with or without graph, is 3–40× faster at equal recall.
+TieredQ IVF-Flat issues seen: single-query search with 8 OpenMP threads ~11.7 ms vs 0.55 ms pinned (per-call
+overhead); SQ8 decode makes it slower than FP32 at equal recall.
+
+## Scaling curve 100k / 300k / 1M (2026-11-30, `.cache/run_scaling.sh`, tags `scale*`, local 8 thr)
+1-thr µs @R≥.90 / .95 / .99, build s, build peak MB. 1M blocks repeated in reverse order (ABBA): within ±3%.
+100k/300k blocks are noisier (FAISS SIFT 300k slower than 1M) — trust 1M and same-block ratios.
+| | HH graph | HH `graph_k=0` | FAISS IVF-PQ4fs+Refine | FAISS RR+RaBitQ1 |
+|---|---|---|---|---|
+| SIFT 100k | 41 / 45 / 124 · 6.6 s · 156 | 45 / 69 / 166 · 1.5 s · 144 | 25 / 30 / 54 · 1.6 s · 181 | 123 / 202 / 296 · 1.8 s · 272 |
+| SIFT 300k | 78 / 93 / 173 · 17.2 s · 339 | 37 / 61 / 144 · 2.9 s · 296 | 76 / 132 / 238 · 15.9 s · 386 | 99 / 153 / 295 · 18.2 s · 674 |
+| SIFT 1M | 46 / 67 / 230 · 18.6–19.3 s · 943 | 57 / 96 / 306 · 3.9–5.3 s · 747 | 73 / 101 / 175 · 7.9–8.6 s · 1,121 | 184 / 289 / 570 · 11.8 s · 1,965 |
+| GloVe 100k | 75 / 127 / 328 · 1.5 s · 155 | 85 / 134 / 325 · 0.4 s · 148 | 61 / 93 / N/R · 0.4 s · 159 | 350 / 620 / N/R |
+| GloVe 300k | 105 / 220 / 587 · 7.1 s · 338 | 148 / 300 / 603 · 2.9 s · 295 | 109 / 179 / N/R · 4.7 s · 331 | 504 / N/R |
+| GloVe 1M | 175 / 380 / N/R · 23.8 s · 941 | 250 / 521 / N/R · 5.2–5.4 s · 744 | 170 / 303 / N/R · 6.5–6.9 s · 901 | 1,021 / N/R |
+- 1M: HH graph beats FAISS PQ on SIFT R90/95 (1.5×), loses SIFT R99 (1.3×: fine_cells 750) and GloVe R95 (1.26×); GloVe
+  R90 parity. Max recall GloVe-1M: HH 0.988, FAISS 0.980. No clear ratio trend 100k→1M on GloVe (R95 1.37 / 1.23 / 1.26×).
+- Graph = 73–78% of the 1M build (14–19 s). No-graph HH builds faster than FAISS PQ at 1M (3.9–5.4 vs 6.5–8.6 s) with lower
+  build peak (744–747 vs 901–1,121 MB) and query RAM (441–453 vs 522–636 MB), but is 1.3–1.8× slower than graph HH.
+- GloVe-1M R95: HH scans ~1200 fine cells (~36k 2-bit sketches) vs FAISS nprobe 128 (~150k 4-bit fast-scan codes, 3× the
+  bytes) and is still slower: per-code throughput, not code count, is HH's bottleneck at 1M.
+
+## P0 profile + P2 leaf-graph prototype (2026-11-30, 1M, local)
+- **Stage profile** (`experiments/native/profile_stages.py`, router QueryStats, pinned 1 thr, bench_fair configs): pass-1
+  sketch = 60–70% of query time (GloVe-1M R95 243 of 361 µs, 49.6k rows; SIFT-1M R99 143 of 218 µs, 28k rows), fine
+  ranking 15–22%, graph expand only 8–21 µs. ~5 ns per sketched row at 100k (in L3) and at 1M alike.
+- `experiments/native/sketch_stage_bench.cpp` reproduces it (227 vs 243 µs): kernel 3.8 ns/row on scattered 1M rows,
+  2.2 ns when the 60k rows fit and read ~sequentially; cand list 0.34 + select 0.45 ns/row. THP is already `always`
+  (huge pages: no change); prefetch 16 → 64 rows ahead −11%. Pass 1 runs ~10 GB/s from DRAM (40 B/row, single-core
+  scattered limit). Levers: fewer bytes/row in pass 1 (e.g. 1-bit + fp16 aux ≈ 20 B), fewer rows, faster kernel only after.
+- **Leaf graph** (`experiments/native/leaf_graph.py`): k-means leaves, each row in its `spill` nearest leaves, exact
+  faiss.knn per leaf, best-16 forward + reverse edges, installed via `set_graph` into the same router; evaluated at the
+  bench_fair `scale` configs (R@10 / µs). SIFT-1M self-search (11–14 s): graph R@16 0.855, 0.906/62 · 0.952/80 · 0.991/248.
+  Leaf 1024×3 0.853, 0.906/51 · 0.955/73 · 0.994/241; 4096×3 0.738, 0.905/50 · 0.951/73 · 0.991/238; 8192×3 0.677,
+  0.903/51 · 0.953/72 · 0.992/239. GloVe-1M self (18.6 s): 0.753, 0.904/205 · 0.950/401; leaf 1024×3 0.710,
+  0.903/189 · 0.951/400; 4096×3 0.632, 0.903/191 · 0.951/397; 4096×2 0.515, 0.901/189 · 0.949/391.
+  → Leaf graphs give equal query recall and 2–18% lower µs (neighbours share leaves, probably better locality) even at
+  graph R@16 0.5–0.7; graph recall@16 is a poor proxy for query value. Spill 1 loses (SIFT R90 0.871).
+  Python timings are overhead-bound (faiss.knn per small leaf 12–30 s, numpy merge 20–27 s, faiss k-means 4096/8192
+  27–99 s); compute for 4096–8192 leaves × spill 3 is ~1.1–2.2k pairs/row ≈ 0.3–0.6 TFLOP at 1M → est. 3–6 s in C++
+  incl. merge vs 11–19 s self-search. Leaves must come from the builder's own coarse/fine cells (an extra 4096-way
+  assignment costs as much as the leaf GEMMs).
+
+## P2 leaf graph in C++ (`graph_method="leaves"`, 2026-11-30, 1M, local 8 thr): negative, opt-in only
+`native/cpp/leaf_graph.{hpp,cpp}`: leaves = runs of `graph_leaf_cells` chain-ordered fine cells per coarse list; each row
+joins its `graph_spill` nearest leaves by mean (among leaves of the `graph_leaf_probe` nearest coarse lists;
+`graph_leaf_reassign=false` keeps its own leaf + spill−1), spill-ins capped at 2× fair share; per (leaf, 256-row block)
+sgemm on z with the cell_graph score, bounded-heap top `graph_leaf_k`; then `build_graph_from_candidates` (exact rerank,
+now deduplicated, + reverse edges). `HH_LEAF_TIMING=1` prints phases. `experiments/native/graph_query_eval.py` = R@10/µs
+at fixed bench configs per build override.
+- Scoring is compute-bound: GloVe-1M 4096 leaves ×3 = 2.6k pairs/row ≈ 0.67 TFLOP → 6.8 s (~100 GFLOPS); leaves/spill
+  setup < 0.5 s. 8192 leaves (`leaf_cells` 4): 1.4k pairs/row, graph stage 6.2 s vs self-search 19.3 s.
+- Graph recall@16 0.50–0.57 vs Python k-means-leaf prototype 0.63 and self-search 0.75; leaf size, spill 4–5, wider
+  probe, reassign: all within ±0.004 R@10 at fixed configs.
+- **ABBA `bench_fair` 1M** (`.cache/run_leaves.sh`, tags `lg_*`; leaves = probe 16, cells 4, spill 3), 1-thr µs R≥.90/.95/.99:
+  | | build s | +build MB | SIFT µs | GloVe µs |
+  |---|---:|---:|---|---|
+  | self-search | 17.1–18.7 (SIFT) / 24.1–24.2 (GloVe) | 656–676 | 45 / 67–69 / 224–230 | 174–177 / 377–381 |
+  | leaves | 11.2 / 11.2 | 1,136–1,153 | 53 / 83–85 / 230–233 | 190–191 / 415–417 |
+  Build −35…−54%, but +480 MB build RAM (non-search graph path keeps z_ordered + n×48 candidates) and +17–24% (SIFT
+  R90/95) / +9–10% (GloVe) latency. Fails the win criterion (RAM and latency). Default stays self-search.
+- The Python prototype's query parity came from global k-means leaves on full vectors; builder-cell leaves are less
+  compact and a single reassign step does not fix it. A real fix needs per-list k-means leaves + streaming z (RAM),
+  and the scoring cost then rises again → not worth it vs. making self-search cheaper (pass-1 bytes, P1).
+
+## HyperHull vs TieredQ IVF / #55 faiss-tieredq plugin (2026-11-30, local 8 thr, `bench_fair.py` tag `tq`)
+Methods `ivftq_<b>` (plugin `IndexIVFTieredQ`, fp16 coarse quantizer; module installed with `uv pip install --target
+~/projects/playground/experiments/faiss_tieredq_pkg` against a local **AVX2** Faiss v1.16.0 build
+`playground/experiments/faiss-src/install-avx2`, `-C cmake.define.FAISS_TIEREDQ_FAISS_TARGET=faiss_avx2`; the generic
+Faiss build ran the fp16 quantizer scalar: build 21.7 → 8.7 s) and `tqivf_<b>` (TieredQ's `TieredQIVFIndex`, repo-root
+venv), L2, same nlist as FAISS, codes only (no rerank tier), `OPENBLAS_NUM_THREADS=1`.
+Plugin = library speed (SIFT-100k 4 b/dim R≥.90: 1,091 vs 1,105 µs), as #55 reported.
+1-thr µs @R≥.90 / .95 / .99 (max recall), query RSS, build s:
+| | TieredQIVFIndex | HyperHull (graph) |
+|---|---|---|
+| SIFT-100k 2 b/dim | N/R (0.820), 72 MB, 3.8 s | 25–41 / 28–45 / 53–124, 108–114 MB, 5 s |
+| SIFT-100k 4 b/dim | 1,105 / N/R (0.948), 76 MB, 9.7 s | |
+| SIFT-1M 4 b/dim | 10,459 / N/R (0.937), 139 MB, 56 s | 45 / 67–69 / 224–230, ~500 MB, 17–19 s |
+| DBpedia-100k 1.5 b/dim | 902 / N/R (0.931), 169 MB, 78 s | 52 / 71 / 155, 403 MB, 5.8 s |
+| DBpedia-100k 2 b/dim | 1,076 / N/R (0.939), 182 MB, 78 s | |
+| DBpedia-100k 4 b/dim | 8,590 / 18,168 / 85,610 (0.992), 207 MB, 101 s | |
+- TieredQ IVF is 17–230× slower at equal recall and caps at R@10 0.93–0.95 below 4 b/dim; above 2 b/dim it leaves the
+  nibble kernels (`max_scan_bits` cap) and gets ~8× slower per row. Fixed cost ~190 µs/query (SIFT-100k nprobe 1).
+- It wins query RAM 1.5–3.6× (codes only; HyperHull's RAM is the FP16 rerank store: 3 KB/row on DBpedia, 256 B on SIFT).
+- HyperHull without the FP16 store in RAM keeps ~200 B/row (40 B pass 1 + 96 B suffix + 64 B graph): below TieredQ
+  1.5 b/dim on DBpedia (288 B), above it on SIFT (24–64 B). → combine: HyperHull routing + codes in RAM, exact rerank
+  of the top V (30–60) from SSD (TieredQ nested tier / `TieredQFileRows`).
+
+## HyperHull + TieredQ codecs (#55 option A prototype, 2026-11-30, DBpedia-100k, local, 1 core, uncommitted)
+Router final stage is selectable: FP16 exact (default), `attach_sq8(rows)` (per-dim min/max uint8) or
+`attach_tieredq(rows, code_bits, refine_bits=, max_scan_bits=, stage1=)` (TieredQ prefix, optional
+`TieredQRefinement` suffix rescoring the best `search(..., tq_refine=)`). `stage1=True` packs the prefix in sketch
+record order and scans the selected fine cells in place (`TieredQFastBlocks::Scanner::score_range`), skipping the
+sketches and graph: the lowest-RAM layout (nested-IVF style). Scripts: playground/experiments/hh_bench/
+`final_modes.py` (fp16/sq8/tq), `tq_refine.py`, `tq_stage1.py` (`FPC=` fine_per_coarse override).
+
+| config (0.99 route) | B/row codes | R@10 route x1 / x2.5 | us at x2.5 |
+|---|---:|---|---:|
+| FP16 final | 3,072 | 0.990 / 0.997 | 250 |
+| SQ8 final | 1,536 | 0.985 / 0.992 | 246 |
+| PCA sketch stage 1 + TQ 2 + refine 4 | 1,160 | 0.985 / 0.992 | ~540 |
+| PCA sketch stage 1 + TQ 2 uncapped, no refine | 390 | 0.961 (x1.5) / 0.964 | ~500 |
+| TQ stage 1 (prefix 2, nibble) + refine 2 | 784 (+8 id, no sketch/graph) | 0.977 / 0.985 | ~1,900 |
+
+- Recall ceiling of a TQ final tier = stage-1 coverage, not TQ bits (refine +4 vs +6: both 0.985 at x1).
+- TQ stage 1 costs ~50 ns per kernel-processed doc at 1536-d / 2 b/dim (384 B read); small fine cells
+  (~12 rows) overscan 2.5x in 64-doc chunks; fine_per_coarse=8 cuts overscan to 1.4x but loses ~0.02 recall at x1.
+  PCA pass-1 (40 B/row) is ~10x cheaper per row: a TQ stage 1 needs a thin prefix (0.5-1 b/dim).
+- Fixed TQ costs per query at 1536-d: query GEMM 70-90 us (hardware floor); refinement prefix decode
+  (`TieredQFastBlocks::rows`) ~6.5 us/row, scalar-bound: needs a SIMD decoder.
+- Library additions (TieredQ, new paths; existing indexes unchanged, verified bit-exact where claimed):
+  `query_weights_gemm`, `TieredQRefinement::query_gemm`, AVX2 refinement kernel, AVX2 nibble table builder
+  (bit-identical to scalar), `TieredQFastBlocks` slot rows (`encode_slot_rows`/`write_slot_row`) and `score_range`.
+- Timing hygiene: Rust builds / VS Code startup doubled latencies; wait for load < 1.5 before timing.
+
+### Revised verdict (2026-12-01, same window, `local_all.sh dbpedia`, log hh_bench/local_dbpedia.log)
+The first verdict below missed stage-1 TQ at prefix 0.5 (nested's best). Same window, ~585 B/row per row:
+stage-1 TQ 0.5 + 2.5: 0.969/396, 0.974/467, 0.978/617, 0.982/728 us; nested 0.5 + 2.5 (GEMM patch): 0.972/497,
+0.975/553, 0.979/681, 0.982/1,003 -> HyperHull routing 5-25% faster at equal per-row bytes, but the prototype still
+holds FP16 rows + sketches + graph (peak RSS 2,166 vs nested 1,401 MB). SQ8 class: HyperHull + SQ8 final 0.985/118,
+0.989/182, 0.992/242 us vs nested + SQ8 exact (finals 20) 0.986/689, 0.989/835 vs FAISS IVF-PQ192x4fs+Refine
+0.955/116, 0.991/276 (query RSS 716 MB). Takeaways: the GEMM query paths (~3x for nested) are the main win;
+HyperHull pays off in the SQ8 class, only marginally in the low-RAM class. Low-dim and 1M phases not run yet.
+
+### First verdict: nested IVF matches TQ stage 1 prefix 1 (2026-11-30, experiment 1 of 4; superseded above)
+Same window (A B A', load < 1.5), DBpedia-100k, 1 core, 3 b/dim total in every config. `TieredQNestedIVFIndex`
+(256 lists, no router, suffix tier in RAM) built from a playground copy of the library whose nested search uses
+`query_weights_gemm` + `TieredQRefinement::query_gemm` (2-line patch of `src/tieredq_nested.cpp`, not applied
+here). Without it nested pays ~1.5 ms/query of refinement query projection. Scripts: playground/experiments/hh_bench/
+`nested_ivf.py`, `exp1.sh`, logs `exp1.log`, `exp1_edge.log`.
+
+| config | per-row B (codes+ids) | R@10 / us |
+|---|---:|---|
+| stage-1 TQ prefix 1 + refine 2, route x1 / x2.5 (tq_refine 20-40) | 577 + 8 + cells | 0.970/490, 0.972/574, 0.979/872, 0.981/960 |
+| nested prefix 0.5 + 2.5, c40 | 96 + 480 + 8 | 0.962/461, 0.972/541, 0.975/612 |
+| nested prefix 0.5 + 2.5, c80 | same | 0.970/568, 0.979/734, 0.981/763*, 0.982/895* |
+| nested prefix 1 + 2, c40 | 192 + 384 + 8 | 0.972/745 (np48), 0.980/1,131* |
+| nested prefix 2 + 1, c20 | 384 + 192 + 8 | 0.968/1,364 (np48) |
+
+\* extension pass (nprobe 40-128) started at load 2.5, so those points are if anything pessimistic for nested.
+- Both hold the same fixed ~100 MB refinement model + codec (~1 KB/row at 100k: nested `storage_bytes` 1,114-1,510
+  B/row incl. it); per-row bytes are equal, so the comparison is latency at equal RAM.
+- Stage-1 TQ is ~10% faster at R 0.970; nested prefix 0.5 is 16-20% faster at R >= 0.979 and keeps rising
+  (0.982 at nprobe 128). Build: nested 62 s (codec/refinement training + encode) vs stage-1 attach 59 s plus the
+  HyperHull router build. Thin prefix (0.5 b/dim) + wide suffix is the nested sweet spot; prefix 2 loses everywhere.
+- Decision: stop the HyperHull + TQ stage-1 direction (experiments 2-4 not run); improve the nested index instead
+  (GEMM query paths are the first, ~3x latency win at 100k).
+- Harness pitfall: the system OpenBLAS is the OpenMP build: it ignores `OPENBLAS_NUM_THREADS` and spins forever in
+  `exec_blas` after `omp_set_num_threads(1)`; call `openblas_set_num_threads(1)` (ctypes) before pinning.

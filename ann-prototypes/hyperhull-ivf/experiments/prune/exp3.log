@@ -1,0 +1,48 @@
+
+=== DBPEDIA D=1536 L=256: 3010 facets (11.8/list, mean 3.3 rows) ===
+  -- list level (scan whole lists) --
+  oracle                                   R90    4L   1.9%v  R95    5L   2.4%v  R99    8L   3.8%v
+  centroid + 0.5·r²                        R90   10L   4.4%v  R95   20L   8.6%v  R99   62L  25.5%v
+  facets exact means + 0.5·r²              R90    6L   2.8%v  R95   11L   5.1%v  R99   33L  14.9%v
+  FREE facets s=1 γ=0.5 β=0.25 (fit 7%)    R90   10L   4.7%v  R95   21L   9.6%v  R99   59L  25.9%v
+  FREE facets s=2 γ=0.5 β=0.25 (fit 12%)   R90   10L   4.7%v  R95   20L   9.2%v  R99   61L  27.0%v
+  FREE facets s=4 γ=0.5 β=0.25 (fit 15%)   R90    9L   4.2%v  R95   19L   8.7%v  R99   57L  25.2%v
+  -- facet level (facets are contiguous sub-lists; scan facets only) --
+  facet oracle                             R90    7L   0.7%v  R95    8L   0.7%v  R99    9L   0.8%v
+  parent centroid (≈ whole list)           R90  125L   4.3%v  R95  282L   9.3%v  R99  833L  26.0%v
+  facet exact means                        R90   17L   1.4%v  R95   28L   2.3%v  R99   85L   6.8%v
+  FREE facets s=1                          R90   66L   4.2%v  R95  163L   9.4%v  R99  692L  32.0%v
+  FREE facets s=2                          R90   56L   3.8%v  R95  128L   7.9%v  R99  497L  26.1%v
+  FREE facets s=4                          R90   49L   3.4%v  R95  107L   6.9%v  R99  394L  22.2%v
+
+=== SIFT D=128 L=256: 3752 facets (14.7/list, mean 2.7 rows) ===
+  -- list level (scan whole lists) --
+  oracle                                   R90    5L   2.6%v  R95    6L   3.0%v  R99    8L   4.0%v
+  centroid + 0.25·r²                       R90   10L   4.7%v  R95   15L   6.9%v  R99   32L  13.9%v
+  facets exact means + 0.0·r²              R90    9L   4.3%v  R95   13L   6.1%v  R99   24L  10.9%v
+  FREE facets s=1 γ=1.0 β=0.25 (fit 14%)   R90   11L   5.3%v  R95   16L   7.6%v  R99   32L  14.5%v
+  FREE facets s=2 γ=1.0 β=0.25 (fit 27%)   R90   11L   5.3%v  R95   16L   7.6%v  R99   32L  14.6%v
+  FREE facets s=4 γ=1.0 β=0.5 (fit 38%)    R90   10L   4.9%v  R95   15L   7.1%v  R99   30L  13.6%v
+  -- facet level (facets are contiguous sub-lists; scan facets only) --
+  facet oracle                             R90    8L   0.6%v  R95    9L   0.6%v  R99   10L   0.7%v
+  parent centroid (≈ whole list)           R90  167L   4.8%v  R95  262L   7.2%v  R99  548L  14.4%v
+  facet exact means                        R90   29L   1.6%v  R95   43L   2.2%v  R99   91L   4.2%v
+  FREE facets s=1                          R90   99L   4.8%v  R95  181L   7.8%v  R99  455L  16.3%v
+  FREE facets s=2                          R90   73L   3.5%v  R95  127L   5.6%v  R99  316L  11.8%v
+  FREE facets s=4                          R90   56L   2.5%v  R95   92L   3.7%v  R99  222L   7.9%v
+
+=== GLOVE D=100 L=256: 4650 facets (18.2/list, mean 2.2 rows) ===
+  -- list level (scan whole lists) --
+  oracle                                   R90    7L   4.1%v  R95    8L   4.6%v  R99    9L   5.2%v
+  centroid + 0.5·r²                        R90   38L  18.2%v  R95   64L  29.8%v  R99  124L  54.6%v
+  facets exact means + 0.25·r²             R90   25L  14.0%v  R95   35L  19.3%v  R99   66L  34.9%v
+  FREE facets s=1 γ=0.5 β=0.25 (fit 6%)    R90   37L  19.0%v  R95   62L  30.8%v  R99  119L  55.4%v
+  FREE facets s=2 γ=0.25 β=0.0 (fit 13%)   R90   43L  21.9%v  R95   69L  34.3%v  R99  131L  60.8%v
+  FREE facets s=4 γ=0.5 β=0.25 (fit 19%)   R90   38L  19.7%v  R95   62L  31.2%v  R99  116L  54.9%v
+  -- facet level (facets are contiguous sub-lists; scan facets only) --
+  facet oracle                             R90    9L   0.8%v  R95    9L   0.8%v  R99   10L   0.8%v
+  parent centroid (≈ whole list)           R90  841L  18.4%v  R95 1407L  29.8%v  R99 2655L  55.2%v
+  facet exact means                        R90   62L   4.9%v  R95   94L   7.2%v  R99  237L  16.7%v
+  FREE facets s=1                          R90  420L  18.6%v  R95  925L  33.9%v  R99 2157L  60.2%v
+  FREE facets s=2                          R90  441L  19.5%v  R95  812L  31.3%v  R99 1818L  54.8%v
+  FREE facets s=4                          R90  315L  14.9%v  R95  621L  25.8%v  R99 1546L  50.1%v
