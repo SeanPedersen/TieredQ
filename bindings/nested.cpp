@@ -190,7 +190,7 @@ void bind_nested(nb::module_& module) {
                               const std::string& metric, const std::string& tier_rows, OptionalMatrix sample,
                               bool fine_tiers, uint32_t max_tier_bits, uint32_t max_scan_bits,
                               std::optional<tq::TieredQCoarseTraining> coarse_training, nb::handle router,
-                              uint64_t seed) {
+                              uint64_t seed, uint32_t scale_search_stride) {
         const size_t width = vectors ? vectors->shape(1) : codes ? codes->shape(1) : dimensions.value_or(0);
         if (!width) throw std::invalid_argument("loader= needs dimensions=");
         const auto input = row_input(vectors, codes, scales, offsets, loader, count, width);
@@ -205,6 +205,7 @@ void bind_nested(nb::module_& module) {
         config.fine_tiers = fine_tiers;
         config.max_tier_bits = max_tier_bits;
         config.max_scan_bits = max_scan_bits;
+        config.scale_search_stride = scale_search_stride;
         config.coarse_training = coarse_training;
         const auto choice = parse_router(router);
         config.router = choice.use;
@@ -219,6 +220,7 @@ void bind_nested(nb::module_& module) {
          "total_bits"_a = nb::none(), "lists"_a = nb::none(), "metric"_a = "ip", "tier_rows"_a = "suffix",
          "sample"_a.noconvert() = nb::none(), "fine_tiers"_a = true, "max_tier_bits"_a = 12, "max_scan_bits"_a = 0,
          "coarse_training"_a = nb::none(), "router"_a = nb::none(), "seed"_a = training_seed,
+         "scale_search_stride"_a = 1,
          "Trains the prefix codec (prefix_bits per vector; default 1 per dimension), the refinement (total_bits,\n"
          "prefix included; default 8 per dimension) and the lists on a seeded sample of at most 32,768 rows of\n"
          "sample, else of the vectors, then indexes the vectors. Vectors are float32 rows, an SQ8 store (codes=\n"
@@ -230,7 +232,7 @@ void bind_nested(nb::module_& module) {
          "meant for an SSD. max_scan_bits 0 caps prefix scans at 4 bits up to 2 bits per dimension. A given sample\n"
          "also trains the lists on all its rows, so a partition learned on earlier data stays fixed. tier_rows\n"
          "'prefix_and_suffix' reads each candidate in one row. seed seeds the training samples and the lists. No tier\n"
-         "is attached yet.")
+         "is attached yet. scale_search_stride > 1 speeds up prefix encoding at some recall (see TieredQIndex).")
       .def("__len__", &PythonNestedIndex::size)
       .def_prop_ro("dimensions", &PythonNestedIndex::dimensions)
       .def_prop_ro("metric", &PythonNestedIndex::metric)

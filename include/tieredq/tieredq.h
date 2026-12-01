@@ -52,6 +52,11 @@ struct TieredQConfig {
   // for inner product and cosine, whose queries follow the data, 1.5 from 1 bit per dimension up (#9), falling to 1
   // at 0.5 bits per dimension and below (#22); 1 (MSE) for L2, whose lift whitens queries.
   double allocation_power = 0;
+  // Encode-only fast build (not persisted; loaded models encode with 1): the per-row scale search scores every
+  // scale_search_stride-th rank of each tier instead of all ranks, then codes all ranks at the chosen scale. 4 built
+  // 1.7x faster than 1 at 4 bits per dimension on landmark-nomic-760k for -0.36 pt recall@10 (-0.15 pt on DBpedia-100k)
+  // (#69).
+  uint32_t scale_search_stride = 1;
   static TieredQConfig target_bytes(uint32_t dimensions, uint32_t bytes);
   static TieredQConfig target_code_bits(uint32_t dimensions, uint32_t bits);
   static TieredQConfig target_bytes_per_vector(uint32_t dimensions, uint32_t bytes) {

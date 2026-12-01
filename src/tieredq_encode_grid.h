@@ -30,12 +30,13 @@ inline unsigned quantize_code(double value,const std::vector<double>& thresholds
   }
   return code;
 }
-template<class Model,class Work> void scale_grid_scalar(const Model& model,const Work& work,double* dots,double* norms) {
-  for (size_t point=0;point<scale_grid_points;++point) {
+template<class Model,class Work> void scale_grid_scalar(const Model& model,const Work& work,double* dots,double* norms,
+                                                     const double* grid,size_t points) {
+  for (size_t point=0;point<points;++point) {
     double dot=0,norm=0;
     for (const auto& tier:model.tiers) for (size_t j=0;j<tier.dimensions;++j) {
       const size_t r=tier.start+j;
-      const unsigned code=quantize_code(work.z[r]*scale_grid()[point],work.thresholds[tier.bits]);
+      const unsigned code=quantize_code(work.z[r]*grid[point],work.thresholds[tier.bits]);
       const double reconstructed=double(model.levels[tier.bits][code])*model.sigma[r];
       dot+=work.v[r]*reconstructed; norm+=reconstructed*reconstructed;
     }
@@ -43,19 +44,20 @@ template<class Model,class Work> void scale_grid_scalar(const Model& model,const
   }
 }
 #if defined(__aarch64__)
-template<class Model,class Work> void scale_grid_point_scalar(const Model& model,const Work& work,size_t point,double& dot,double& norm) {
+template<class Model,class Work> void scale_grid_point_scalar(const Model& model,const Work& work,double scale,double& dot,double& norm) {
   dot=0; norm=0;
   for (const auto& tier:model.tiers) for (size_t j=0;j<tier.dimensions;++j) {
     const size_t r=tier.start+j;
-    const unsigned code=quantize_code(work.z[r]*scale_grid()[point],work.thresholds[tier.bits]);
+    const unsigned code=quantize_code(work.z[r]*scale,work.thresholds[tier.bits]);
     const double reconstructed=double(model.levels[tier.bits][code])*model.sigma[r];
     dot+=work.v[r]*reconstructed; norm+=reconstructed*reconstructed;
   }
 }
 // Two grid points per vector; each lane keeps the scalar coordinate order, so only FMA rounding differs.
-template<class Model,class Work> void scale_grid_neon(const Model& model,const Work& work,double* dots,double* norms) {
-  for (size_t point=0;point+1<scale_grid_points;point+=2) {
-    const float64x2_t grid=vld1q_f64(scale_grid().data()+point);
+template<class Model,class Work> void scale_grid_neon(const Model& model,const Work& work,double* dots,double* norms,
+                                                   const double* grid_values,size_t points) {
+  for (size_t point=0;point+1<points;point+=2) {
+    const float64x2_t grid=vld1q_f64(grid_values+point);
     float64x2_t dot=vdupq_n_f64(0.0),norm=vdupq_n_f64(0.0);
     for (const auto& tier:model.tiers) {
       const auto& thresholds=work.thresholds[tier.bits];
@@ -79,7 +81,7 @@ template<class Model,class Work> void scale_grid_neon(const Model& model,const W
     }
     vst1q_f64(dots+point,dot); vst1q_f64(norms+point,norm);
   }
-  scale_grid_point_scalar(model,work,scale_grid_points-1,dots[scale_grid_points-1],norms[scale_grid_points-1]);
+  if (points%2) scale_grid_point_scalar(model,work,grid_values[points-1],dots[points-1],norms[points-1]);
 }
 #endif
 #ifdef TIEREDQ_ENCODING_X86
@@ -182,10 +184,11 @@ __attribute__((target("avx512f"))) inline void scale_grid_wide_avx512(
   }
 }
 template<class Model,class Work>
-__attribute__((target("avx512f"))) void scale_grid_avx512(const Model& model,const Work& work,double* dots,double* norms) {
+__attribute__((target("avx512f"))) void scale_grid_avx512(const Model& model,const Work& work,double* dots,double* norms,
+                                                            const double* grid_values,size_t points) {
   constexpr size_t lanes=8;
-  for (size_t point=0;point<scale_grid_points;point+=lanes) {
-    const __m512d grid=_mm512_loadu_pd(scale_grid().data()+point);
+  for (size_t point=0;point<points;point+=lanes) {
+    const __m512d grid=_mm512_loadu_pd(grid_values+point);
     __m512d dot=_mm512_setzero_pd(),norm=_mm512_setzero_pd();
     for (const auto& tier:model.tiers) {
       switch (tier.bits) {
@@ -209,10 +212,11 @@ __attribute__((target("avx512f"))) void scale_grid_avx512(const Model& model,con
   }
 }
 template<class Model,class Work>
-__attribute__((target("avx2"))) void scale_grid_avx2(const Model& model,const Work& work,double* dots,double* norms) {
+__attribute__((target("avx2"))) void scale_grid_avx2(const Model& model,const Work& work,double* dots,double* norms,
+                                                        const double* grid_values,size_t points) {
   constexpr size_t lanes=4;
-  for (size_t point=0;point<scale_grid_points;point+=lanes) {
-    const __m256d grid=_mm256_loadu_pd(scale_grid().data()+point);
+  for (size_t point=0;point<points;point+=lanes) {
+    const __m256d grid=_mm256_loadu_pd(grid_values+point);
     __m256d dot=_mm256_setzero_pd(),norm=_mm256_setzero_pd();
     for (const auto& tier:model.tiers) for (size_t j=0;j<tier.dimensions;++j) {
       const size_t r=tier.start+j;
@@ -234,17 +238,19 @@ __attribute__((target("avx2"))) void scale_grid_avx2(const Model& model,const Wo
   }
 }
 #endif
+// Scores the scales grid[0, points); grid, dots and norms must hold points rounded up to scale_grid_lanes (SIMD lanes).
 template<class Model,class Work> void scale_grid_terms(const Model& model,const Work& work,double* dots,double* norms,
-                                                    TieredQKernel kernel=TieredQKernel::automatic) {
+                                                    TieredQKernel kernel=TieredQKernel::automatic,
+                                                    const double* grid=scale_grid().data(),size_t points=scale_grid_points) {
   switch (encoding_kernel(kernel)) {
 #if defined(__aarch64__)
-    case TieredQKernel::neon: return scale_grid_neon(model,work,dots,norms);
+    case TieredQKernel::neon: return scale_grid_neon(model,work,dots,norms,grid,points);
 #endif
 #ifdef TIEREDQ_ENCODING_X86
-    case TieredQKernel::avx512: return scale_grid_avx512(model,work,dots,norms);
-    case TieredQKernel::avx2: return scale_grid_avx2(model,work,dots,norms);
+    case TieredQKernel::avx512: return scale_grid_avx512(model,work,dots,norms,grid,points);
+    case TieredQKernel::avx2: return scale_grid_avx2(model,work,dots,norms,grid,points);
 #endif
-    default: return scale_grid_scalar(model,work,dots,norms);
+    default: return scale_grid_scalar(model,work,dots,norms,grid,points);
   }
 }
 } // namespace tq::tieredq_detail

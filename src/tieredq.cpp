@@ -315,6 +315,7 @@ void TieredQConfig::validate() const {
   if (target_mode!=TieredQIndexMode::fast && target_mode!=TieredQIndexMode::full) bad("invalid target index mode");
   if (metric!=TieredQMetric::inner_product && metric!=TieredQMetric::cosine && metric!=TieredQMetric::l2) bad("invalid metric");
   if (!std::isfinite(allocation_power) || allocation_power<0) bad("allocation power must be finite and non-negative");
+  if (!scale_search_stride) bad("scale search stride must be positive");
 }
 TieredQ TieredQ::train(TieredQConfig config,const float* sample,size_t rows,uint64_t seed) {
   config.validate(); if (rows<std::max<size_t>(2,size_t(config.num_centroids)*2) || rows>INT32_MAX) bad("training needs at least 2*K rows and at most INT32_MAX rows");
@@ -665,7 +666,8 @@ tieredq_detail::EncoderData TieredQ::build_encoder() const {
 // the residual projection is x*basis - c*basis.
 void TieredQ::encode_block(const float* rows,size_t count,uint8_t* out,float* corrections,tieredq_detail::StageProfile* profile) const {
   const Layout layout{code_bytes()};
-  const tieredq_detail::EncodingModel model{model_dimensions(),centroids_,mean_,sigma_,levels_,tiers_};
+  const tieredq_detail::EncodingModel model{model_dimensions(),centroids_,mean_,sigma_,levels_,tiers_,
+                                            config_.scale_search_stride};
   std::vector<float> lifted;
   if (config_.metric!=TieredQMetric::inner_product) {
     lifted.resize(product(count,model_dimensions())); lift(rows,count,false,lifted.data()); rows=lifted.data();

@@ -44,6 +44,7 @@ TieredQConfig prefix_config(const TieredQNestedConfig& config,uint32_t prefix_bi
   prefix.num_centroids=std::min(maximum_centroids,uint32_t(sampled/2));
   prefix.max_scan_bits=config.max_scan_bits;
   prefix.max_scan_bits=TieredQIVFIndex::automatic_scan_bits(prefix);
+  prefix.scale_search_stride=config.scale_search_stride;
   prefix.validate();
   return prefix;
 }

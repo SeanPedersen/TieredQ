@@ -131,6 +131,7 @@ struct TieredQNestedConfig {
   uint32_t max_scan_bits = 0;           // prefix scan cap; 0: TieredQIVFIndex::automatic_scan_bits
   bool fine_tiers = true;               // suffix widths up to max_tier_bits (inner product and cosine)
   uint32_t max_tier_bits = 12;
+  uint32_t scale_search_stride = 1;     // prefix encoding fast build (TieredQConfig::scale_search_stride)
   TieredQTierRows tier_rows = TieredQTierRows::suffix;
   std::optional<TieredQCoarseTraining> coarse_training;  // unset: TieredQCoarseTraining::automatic(lists)
   // Unset: the router (with router_config) from TieredQRouterConfig::automatic_lists lists on; true or false forces it.

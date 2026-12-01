@@ -277,8 +277,9 @@ void l2_v3_file_test() {
 }
 // Indexes saved with padded lists (payload versions 4 and 5, tests/fixtures/tieredq_ivf_padded.md) load and return
 // the ids they returned. Rebuilt in place from the same rows, their lists stay fixed, so the packed rebuild (#53) has
-// the same partition and codes: it returns the same ids and scores, stores fewer documents, saves as version 6 and
-// round-trips.
+// the same partition; it re-encodes the rows, and the coarse-to-fine scale search (#69) codes some rows differently
+// from the exhaustive search that wrote the fixtures, so it must share nearly all hits with them. It stores fewer
+// documents, saves as version 6 and round-trips exactly.
 // The IVF payload version: after the model's length (u64) and bytes.
 uint32_t payload_version(const std::vector<uint8_t>& bytes) {
   uint64_t model=0; uint32_t version=0;
@@ -311,12 +312,16 @@ void padded_fixture_test() {
     auto packed=loaded;
     packed.build(data.data(),fixture_rows);
     require(packed.list_assignment()==loaded.list_assignment(),"rebuild moved rows between lists");
-    same(search(packed),padded,"packed lists change ids or scores");
+    const auto rebuilt=search(packed);
+    size_t shared=0;
+    for (size_t q=0;q<fixture_queries;++q) for (size_t i=0;i<fixture_k;++i)
+      shared+=std::count(padded.ids.begin()+q*fixture_k,padded.ids.begin()+(q+1)*fixture_k,rebuilt.ids[q*fixture_k+i]);
+    require(shared*10>=fixture_queries*fixture_k*9,"packed rebuild loses the fixture's hits");
     const auto bytes=packed.serialize();
     require(payload_version(bytes)==packed_version && payload_version(loaded.serialize())<packed_version,
             "packed lists do not save as version 6");
     const auto reloaded=TieredQIVFIndex::deserialize(bytes);
-    same(search(reloaded),padded,"packed IVF does not round-trip");
+    same(search(reloaded),rebuilt,"packed IVF does not round-trip");
     // Both loaded, so neither holds the encoder state a build leaves in its codecs (storage_bytes counts it).
     require(reloaded.storage_bytes()<loaded.storage_bytes(),"packed lists do not shrink the storage");
     require(bytes.size()<loaded.serialize().size(),"packed lists do not shrink the payload");

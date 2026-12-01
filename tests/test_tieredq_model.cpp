@@ -24,6 +24,7 @@ using namespace tq;
 namespace {
 void require(bool value,const char* message) { if (!value) throw std::runtime_error(message); }
 template<class F> void rejects(F run) { bool caught=false; try { run(); } catch (const std::exception&) { caught=true; } require(caught,"expected rejection"); }
+void strided_scale_search();
 struct Bytes {
   std::vector<uint8_t> data;
   void u32(uint32_t value) { for (unsigned i=0;i<4;++i) data.push_back(uint8_t(value>>(i*8))); }
@@ -212,6 +213,42 @@ void encoder_boundaries() {
   EncodingWorkspace work(model); work.v[0]=1; work.z[0]=1;
   require(scale_grid_search(model,1,work)==.5,"first grid point dot on equal energies");
   require(work.chosen_codes[0]==2,"first grid point codes on equal energies");
+  strided_scale_search();
+}
+// A strided scale search (TieredQConfig::scale_search_stride) picks one grid scale from sampled ranks, codes every rank
+// at it and returns the dot over all ranks, which the stored factor needs.
+void strided_scale_search() {
+  using namespace tieredq_detail;
+  rejects([] { auto config=TieredQConfig::target_code_bits(16,16); config.scale_search_stride=0; config.validate(); });
+  constexpr size_t tier_dimensions=10;
+  std::vector<std::vector<float>> levels(9);
+  std::vector<TieredQTier> tiers;
+  uint32_t rank=0,offset=0;
+  for (unsigned bits:{4u,2u,1u}) {
+    for (unsigned code=0;code<(1u<<bits);++code) levels[bits].push_back(float(code)*.5f-float(1u<<bits)*.25f+.25f);
+    tiers.push_back({rank,uint32_t(tier_dimensions),bits,0,offset}); rank+=tier_dimensions; offset+=tier_dimensions*bits;
+  }
+  const std::vector<float> center{0},mean(rank,0),sigma(rank,1);
+  std::mt19937 rng(69); std::normal_distribution<double> normal;
+  for (size_t stride:{size_t(1),size_t(4),size_t(32)}) {
+    const EncodingModel model{1,center,mean,sigma,levels,tiers,stride};
+    EncodingWorkspace work(model);
+    require(work.sample.ranks.size()==(stride==1 ? 0 : tiers.size()*((tier_dimensions+stride-1)/stride)),"sampled ranks per tier");
+    for (size_t r=0;r<rank;++r) { work.v[r]=normal(rng); work.z[r]=work.v[r]; }
+    const double dot=scale_grid_search(model,1,work);
+    double expected=0;
+    for (size_t r=0;r<rank;++r) expected+=work.v[r]*work.chosen[r];
+    require(std::abs(dot-expected)<=1e-12*std::max(1.0,std::abs(expected)),"strided search returns the full-rank dot");
+    bool one_scale=false;
+    for (size_t point=0;point<scale_grid_points && !one_scale;++point) {
+      one_scale=true;
+      for (const auto& tier:tiers) for (size_t j=0;j<tier.dimensions;++j) {
+        const size_t r=tier.start+j;
+        one_scale=one_scale && work.chosen_codes[r]==quantize_code(work.z[r]*scale_grid()[point],work.thresholds[tier.bits]);
+      }
+    }
+    require(one_scale,"every rank coded at one grid scale");
+  }
 }
 void encoder_reductions() {
   using namespace tieredq_detail;

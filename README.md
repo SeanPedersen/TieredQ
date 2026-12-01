@@ -53,7 +53,13 @@ after `code_bits` are keyword-only:
 | `max_scan_bits` | `0` | Per-coordinate scan cap, 1–8; 0 selects the automatic cap described below. |
 | `fine_tiers` | `True` | Enable fine tiers for fast ip/cosine indexes; ignored in full mode and for L2. |
 | `max_tier_bits` | `12` | Per-coordinate total width cap for fine tiers, 1–12; does not increase the total `code_bits` budget. |
+| `scale_search_stride` | `1` | Fast build: values above 1 make each row's scale search read every stride-th rank of each tier. Not saved with the index. |
 
+- Encoding picks one scale per row from a fixed 49-point grid with a coarse-to-fine search: every 7th point, then the
+  ±3 neighbours of the best one (#69). It builds 1.4–2.4x faster than scoring all 49 points, with recall@10 within
+  0.1 pt on DBpedia-OpenAI-100k and landmark-nomic-760k. `scale_search_stride=4` also scores the grid on every 4th rank
+  of each tier: about 1.7x faster again at 4 bits/dim (no gain at 1 bit/dim), for −0.15 to −0.4 pt recall@10.
+  `TieredQIVFIndex` and `TieredQNestedIVFIndex.build` take the same argument.
 - `metric="ip"` (inner product) is the default; `metric="cosine"` normalizes rows and
   queries, and `metric="l2"` serves Euclidean search with scores of `-|q - x|^2`.
   L2 lifts vectors into one extra dimension with a lift whitened for the query

@@ -33,7 +33,8 @@ class PythonIVFIndex {
   // lists unset: TieredQIVFIndex::automatic_lists() of the first build's rows.
   PythonIVFIndex(uint32_t dimensions, uint32_t code_bits, std::optional<uint32_t> lists, const std::string& metric,
                  bool fine_tiers, bool exact_fast_scores, uint32_t max_scan_bits,
-                 std::optional<tq::TieredQCoarseTraining> training, RouterChoice router, uint64_t seed)
+                 std::optional<tq::TieredQCoarseTraining> training, RouterChoice router, uint64_t seed,
+                 uint32_t scale_search_stride)
       : config_(tq::TieredQConfig::target_code_bits(dimensions, code_bits)), lists_(lists), router_(router),
         seed_(seed) {
     config_.metric = parse_metric(metric);
@@ -41,6 +42,7 @@ class PythonIVFIndex {
     if (exact_fast_scores) config_.target_mode = tq::TieredQIndexMode::full;
     config_.max_scan_bits = max_scan_bits;
     config_.max_scan_bits = tq::TieredQIVFIndex::automatic_scan_bits(config_);
+    config_.scale_search_stride = scale_search_stride;
     config_.validate();
     if (training) set_coarse_training(*training);
     if (router_.use.value_or(false) && lists_ == 0u) throw std::invalid_argument("a router needs lists > 0");
@@ -207,12 +209,13 @@ void bind_ivf(nb::module_& module) {
   nb::class_<PythonIVFIndex>(module, "TieredQIVFIndex", "Fast-mode inverted-file vector index.")
       .def("__init__", [](PythonIVFIndex* self, uint32_t dimensions, uint32_t code_bits, std::optional<uint32_t> lists,
                           const std::string& metric, bool fine_tiers, bool exact_fast_scores, uint32_t max_scan_bits,
-                          std::optional<tq::TieredQCoarseTraining> coarse_training, nb::handle router, uint64_t seed) {
+                          std::optional<tq::TieredQCoarseTraining> coarse_training, nb::handle router, uint64_t seed,
+                          uint32_t scale_search_stride) {
         new (self) PythonIVFIndex(dimensions, code_bits, lists, metric, fine_tiers, exact_fast_scores, max_scan_bits,
-                                  coarse_training, parse_router(router), seed);
+                                  coarse_training, parse_router(router), seed, scale_search_stride);
       }, "dimensions"_a, "code_bits"_a, nb::kw_only(), "lists"_a = nb::none(), "metric"_a = "ip", "fine_tiers"_a = false,
            "exact_fast_scores"_a = false, "max_scan_bits"_a = 0, "coarse_training"_a = nb::none(),
-           "router"_a = nb::none(), "seed"_a = training_seed,
+           "router"_a = nb::none(), "seed"_a = training_seed, "scale_search_stride"_a = 1,
            "lists None (default) picks the count from the first build's rows (2K at 1M rows, 64K at 8.84M; one\n"
            "list per codec centroid below about 143K rows); lists 0 makes one list per codec centroid at no extra\n"
            "storage; otherwise a coarse quantizer with that many lists is trained, by default as TieredQCoarseTraining.automatic(lists) (fast from 8,192 lists),\n"
@@ -225,7 +228,9 @@ void bind_ivf(nb::module_& module) {
            "scanned in exact FP32 (prunable on AVX-512); max_scan_bits caps the bits per coordinate the scan reads\n"
            "(0: 4 at up to 2 bits per dimension without fine tiers, for the nibble kernels; else as on TieredQIndex).\n"
            "train_lists, set_lists and set_coarse_training before the first build need an explicit lists. seed\n"
-           "seeds the list sample and training (the partition alone moves recall@10 by up to 0.0045 at 8.84M).")
+           "seeds the list sample and training (the partition alone moves recall@10 by up to 0.0045 at 8.84M).\n"
+           "scale_search_stride > 1 is a fast build: each row's scale search reads every stride-th rank of each tier\n"
+           "(4: 1.7x faster encode-heavy builds for about -0.15 to -0.4 pt recall@10; not saved with the index). See TieredQIndex.")
       .def("__len__", &PythonIVFIndex::size, nb::call_guard<nb::gil_scoped_release>())
       .def_prop_ro("dimensions", &PythonIVFIndex::dimensions)
       .def_prop_ro("code_bits", &PythonIVFIndex::code_bits, nb::call_guard<nb::gil_scoped_release>())
