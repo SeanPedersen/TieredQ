@@ -142,6 +142,12 @@ class TieredQ {
   TieredQQuery query_weights(const float* vector) const;
   // Batched query_weights over contiguous rows; results equal per-row calls exactly.
   std::vector<TieredQQuery> query_weights(const float* vectors, size_t rows) const;
+  // query_weights of a query block through two BLAS sgemms (projection and centroid scores, FMA): equal to
+  // query_weights up to float rounding, several times faster on wide models (e.g. 257 -> ~60 us per query at 1536
+  // dimensions). Builds a cached fp32 basis (model_dimensions() x coded ranks, counted in memory_bytes() once built) on
+  // first use; BLAS runs on at most the caller's OpenMP threads (one inside a parallel region). Models with a learned
+  // query decoder fall back to query_weights.
+  std::vector<TieredQQuery> query_weights_gemm(const float* vectors, size_t rows) const;
   void score(const uint8_t* payload, size_t count, const TieredQQuery& query,
              float* scores, TieredQKernel kernel = TieredQKernel::automatic) const;
   // Model space: the metric's transform of input vectors. Engines that prepare many queries can lift them once
@@ -230,6 +236,12 @@ class TieredQ {
   std::shared_ptr<tieredq_detail::LazyEncoder> encoder_;
   // Optional query projection. Not serialized. A copy shares the pointer until set_query_decoder replaces it.
   mutable std::shared_ptr<const QueryDecoder> query_decoder_;
+  mutable std::shared_ptr<const std::vector<float>> gemm_basis_;  // query_weights_gemm cache (input-major d x m)
+  const std::vector<float>& gemm_basis() const;
+  // query_weights_gemm building blocks, shared with TieredQRefinement::query_gemm.
+  std::vector<float> fuse_query_columns(std::vector<float> columns, size_t width) const;
+  const float* query_lift_inputs(const float* vectors, size_t rows, std::vector<float>& inputs) const;
+  static void gemm_rows(const float* a, size_t rows, size_t inner, const float* b, size_t width, float* out);
   void project_query_tile_learned(const QueryDecoder& decoder, const float* vectors, size_t rows, TieredQQuery* out) const;
   void prepare_serving();
   tieredq_detail::EncoderData build_encoder() const;

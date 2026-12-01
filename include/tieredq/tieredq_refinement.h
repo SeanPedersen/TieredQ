@@ -50,9 +50,14 @@ class TieredQRefinement {
   // streams from memory once per query; blocks of queries and basis panels run on OpenMP workers.
   std::vector<TieredQRefinementQuery> query(const float* vectors, size_t rows,
                                             std::vector<TieredQQuery> prefix_queries) const;
+  // Batched query() through one BLAS sgemm per call (the prefix's query lift fused into the suffix-only rank panels,
+  // built once): equal to query() up to float rounding, several times faster on wide models; prefix_queries may come
+  // from prefix().query_weights_gemm. BLAS runs on at most the caller's OpenMP threads.
+  std::vector<TieredQRefinementQuery> query_gemm(const float* vectors, size_t rows,
+                                                 std::vector<TieredQQuery> prefix_queries) const;
   // Row-major prefix and suffix rows (their bytes_per_vector() strides) of the same count vectors; scores estimate
   // model-space inner products, as TieredQ::score does.
-  // kernel: automatic, scalar or avx512 (AVX-512F/BW); others are rejected.
+  // kernel: automatic, scalar, avx2 (AVX2/FMA) or avx512 (AVX-512F/BW); others are rejected.
   void score(const uint8_t* prefix_rows, const uint8_t* suffix_rows, size_t count, const TieredQRefinementQuery& query,
              float* scores, TieredQKernel kernel = TieredQKernel::automatic) const;
   // The prefix is persisted separately; deserialize checks it is the model the suffix was trained on.
@@ -86,6 +91,9 @@ class TieredQRefinement {
   std::vector<float> level_table_;
   // Encoder-only state (every position's basis as FP32 panels, centroid projections), built on first use.
   std::shared_ptr<tieredq_detail::RefinementEncoder> encoder_;
+  // query_gemm's fused (prefix lift input width x suffix-only ranks) map, built on first use.
+  mutable std::shared_ptr<const std::vector<float>> gemm_extra_;
+  const std::vector<float>& gemm_extra() const;
   void initialize_layout(const TieredQ& finer, uint64_t seed, uint32_t bit_cap);
   void prepare();
   void check_prefix_query(const TieredQQuery& prefix_query) const;

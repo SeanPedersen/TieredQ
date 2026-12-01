@@ -184,7 +184,8 @@ class TieredQNestedIVFIndex {
     return search(query, k, nprobe, candidates_for(k));
   }
   // Results are rows x min(k, size()) in row-major order; slots past the probed rows hold id UINT32_MAX and
-  // score -inf. Queries are split across OpenMP workers.
+  // score -inf. Queries are split across OpenMP workers. The batch's query weights come from BLAS GEMMs
+  // (query_weights_gemm, query_gemm), so scores equal search()'s up to float rounding and near-tied ids may swap.
   void search_batch(const float* queries, size_t rows, size_t k, size_t nprobe, size_t candidates, float* scores,
                     uint32_t* ids, TieredQPruning pruning = {}) const;
   void search_batch(const float* queries, size_t rows, size_t k, size_t nprobe, float* scores, uint32_t* ids) const {

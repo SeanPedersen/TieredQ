@@ -406,7 +406,7 @@ void TieredQNestedIVFIndex::search_batch(const float* queries,size_t rows,size_t
   if (!rows || !k || !size()) return;
   if (!queries || !scores || !ids) bad("null search buffer");
   const size_t depth=std::min(candidates,size());
-  auto weights=index_.codec().query_weights(queries,rows);
+  auto weights=index_.codec().query_weights_gemm(queries,rows);
   std::vector<float> found_scores(product(rows,depth));
   std::vector<uint32_t> found_ids(product(rows,depth));
   index_.search_batch(queries,weights.data(),rows,candidates,nprobe,found_scores.data(),found_ids.data(),pruning);
@@ -418,7 +418,7 @@ void TieredQNestedIVFIndex::rescore_batch(const float* queries,size_t rows,const
   if (!rows || !k || !size() || !depth) return;
   if (!queries || !candidates || !tier_rows || !scores || !ids) bad("null rescore buffer");
   for (size_t i=0;i<product(rows,depth);++i) if (candidates[i]!=padding_id) check_row_id(candidates[i],size());
-  rescore_rows(queries,rows,index_.codec().query_weights(queries,rows),candidates,depth,tier_rows,k,scores,ids);
+  rescore_rows(queries,rows,index_.codec().query_weights_gemm(queries,rows),candidates,depth,tier_rows,k,scores,ids);
 }
 
 // tier_rows null reads each query's candidates from the attached tier.
@@ -426,8 +426,8 @@ void TieredQNestedIVFIndex::rescore_rows(const float* queries,size_t rows,std::v
                                          const uint32_t* candidates,size_t depth,const uint8_t* tier_rows,size_t k,
                                          float* scores,uint32_t* ids) const {
   const size_t d=index_.codec().config().dimensions,width=std::min(k,size()),tier_stride=tier_bytes_per_vector();
-  // Projected together, the queries share each pass over the suffix basis.
-  const auto refined_queries=refinement_.query(queries,rows,std::move(weights));
+  // One fused sgemm projects the whole batch (prefix lift + suffix-only ranks).
+  const auto refined_queries=refinement_.query_gemm(queries,rows,std::move(weights));
   #pragma omp parallel for schedule(dynamic)
   for (size_t q=0;q<rows;++q) {
     const uint32_t* row_ids=candidates+q*depth;

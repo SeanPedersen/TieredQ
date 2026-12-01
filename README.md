@@ -160,6 +160,11 @@ scores, ids = index.search(queries, k=10, nprobe=128)  # 40 candidates by defaul
 index.save("nested.tq")  # IVF, refinement and tier layout; attach the tier again after load()
 ```
 
+Batch searches project all queries with one sgemm (prefix weights and refinement ranks), which removed a ~1.5 ms
+per-query floor (DBpedia-100k, one core: 0.982 recall@10 at 1.0 ms instead of ~2.5 ms). Scores match single-query
+search up to float rounding, so near-tied ids may swap. Query GEMMs never use more BLAS threads than the caller's
+OpenMP team: the OpenMP build of OpenBLAS otherwise hangs after `omp_set_num_threads(1)`.
+
 Which index (#27; VIBE arxiv 1.34M × 768 and Qwen 8.84M × 1024, one core):
 
 | Need | Index | Why |

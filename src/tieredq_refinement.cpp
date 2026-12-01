@@ -173,6 +173,65 @@ float segment_sum_avx512(const uint8_t* prefix,const uint8_t* suffix,const Segme
   }
   return _mm512_reduce_add_ps(sum);
 }
+// AVX2 twin of segment_sum_avx512: a segment's 16 lanes as two 8-lane halves, fields by the same byte shuffles (or
+// a masked gather), tables of up to 32 levels looked up by vpermps and blends (lookups read at most 32 floats past a
+// table start: level_padding).
+__attribute__((target("avx2,fma")))
+inline __m256i fields_avx2(const FieldPattern* patterns,const uint8_t* doc,uint32_t bit,uint32_t bits,size_t half,
+                           __m256i live) {
+  if (!bits) return _mm256_setzero_si256();
+  const __m256i mask=_mm256_set1_epi32(int((1u<<bits)-1));
+  const __m256i lane=_mm256_add_epi32(_mm256_setr_epi32(0,1,2,3,4,5,6,7),_mm256_set1_epi32(int(half*8)));
+  if (bits>max_bits || !patterns[(bit%8)*pattern_widths+bits].fits) {
+    const __m256i offset=_mm256_add_epi32(_mm256_set1_epi32(int(bit)),_mm256_mullo_epi32(lane,_mm256_set1_epi32(int(bits))));
+    const __m256i word=_mm256_mask_i32gather_epi32(_mm256_setzero_si256(),reinterpret_cast<const int*>(doc),
+        _mm256_srli_epi32(offset,3),live,1);
+    return _mm256_and_si256(_mm256_srlv_epi32(word,_mm256_and_si256(offset,_mm256_set1_epi32(7))),mask);
+  }
+  const FieldPattern& pattern=patterns[(bit%8)*pattern_widths+bits];
+  const __m256i window=_mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(doc+bit/8)));
+  const __m256i word=_mm256_shuffle_epi8(window,_mm256_load_si256(reinterpret_cast<const __m256i*>(pattern.control+32*half)));
+  return _mm256_and_si256(_mm256_srlv_epi32(word,_mm256_load_si256(reinterpret_cast<const __m256i*>(pattern.shift+8*half))),mask);
+}
+__attribute__((target("avx2,fma")))
+inline __m256 pick_avx2(const float* table,__m256i code) { return _mm256_permutevar8x32_ps(_mm256_loadu_ps(table),code); }
+__attribute__((target("avx2,fma")))
+inline __m256 code_bit_avx2(__m256i code,int bit) {
+  const __m256i b=_mm256_set1_epi32(bit);
+  return _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(code,b),b));
+}
+__attribute__((target("avx2,fma")))
+inline __m256 levels_avx2(const float* table,uint32_t size,__m256i code,__m256i live) {
+  if (size<=8) return pick_avx2(table,code);
+  const __m256 upper=code_bit_avx2(code,8);
+  if (size<=16) return _mm256_blendv_ps(pick_avx2(table,code),pick_avx2(table+8,code),upper);
+  if (size<=32) {
+    const __m256 low=_mm256_blendv_ps(pick_avx2(table,code),pick_avx2(table+8,code),upper);
+    const __m256 high=_mm256_blendv_ps(pick_avx2(table+16,code),pick_avx2(table+24,code),upper);
+    return _mm256_blendv_ps(low,high,code_bit_avx2(code,16));
+  }
+  return _mm256_mask_i32gather_ps(_mm256_setzero_ps(),table,code,_mm256_castsi256_ps(live),4);
+}
+template<class Segment>
+__attribute__((target("avx2,fma")))
+float segment_sum_avx2(const uint8_t* prefix,const uint8_t* suffix,const Segment* first,const Segment* last,
+                       const float* levels,const float* weights) {
+  const FieldPattern* patterns=field_patterns();
+  __m256 sum=_mm256_setzero_ps();
+  for (const Segment* s=first;s!=last;++s) {
+    for (size_t half=0;half<2 && half*8<s->count;++half) {
+      const __m256i live=_mm256_cmpgt_epi32(_mm256_set1_epi32(int(s->count-half*8)),_mm256_setr_epi32(0,1,2,3,4,5,6,7));
+      const __m256i code=_mm256_or_si256(
+          _mm256_sllv_epi32(fields_avx2(patterns,prefix,s->prefix_bit,s->prefix_bits,half,live),_mm256_set1_epi32(int(s->shift))),
+          fields_avx2(patterns,suffix,s->suffix_bit,s->suffix_bits,half,live));
+      const __m256 level=levels_avx2(levels+s->table,s->table_size,code,live);
+      sum=_mm256_fmadd_ps(_mm256_maskload_ps(weights+s->position+half*8,live),level,sum);
+    }
+  }
+  const __m128 pair=_mm_add_ps(_mm256_castps256_ps128(sum),_mm256_extractf128_ps(sum,1));
+  const __m128 quad=_mm_add_ps(pair,_mm_movehl_ps(pair,pair));
+  return _mm_cvtss_f32(_mm_add_ss(quad,_mm_shuffle_ps(quad,quad,1)));
+}
 #endif
 // Query projection onto int8 rank panels (int8_panel_position, zero padded): out[r] = scale[r] * sum_i x[i] * c(i, r).
 // It streams from memory, so int8 halves the binary16 panels' traffic.
@@ -311,6 +370,14 @@ float projected_mean(const float* weights,const float* ratio,size_t count) {
   for (float value:partial) sum+=value;
   return sum;
 }
+bool avx2_kernel_available() {
+#ifdef TQ_REFINEMENT_X86
+  static const bool available=__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  return available;
+#else
+  return false;
+#endif
+}
 bool avx512_kernel_available() {
 #ifdef TQ_REFINEMENT_X86
   static const bool available=__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
@@ -321,8 +388,10 @@ bool avx512_kernel_available() {
 }
 TieredQKernel resolve_kernel(TieredQKernel kernel) {
   if (kernel==TieredQKernel::automatic)
-    return avx512_kernel_available() && !std::getenv("TQ_NO_AVX512") ? TieredQKernel::avx512 : TieredQKernel::scalar;
-  if (kernel==TieredQKernel::scalar || (kernel==TieredQKernel::avx512 && avx512_kernel_available())) return kernel;
+    return avx512_kernel_available() && !std::getenv("TQ_NO_AVX512") ? TieredQKernel::avx512 :
+           avx2_kernel_available() ? TieredQKernel::avx2 : TieredQKernel::scalar;
+  if (kernel==TieredQKernel::scalar || (kernel==TieredQKernel::avx512 && avx512_kernel_available()) ||
+      (kernel==TieredQKernel::avx2 && avx2_kernel_available())) return kernel;
   bad("refinement kernel unavailable");
   return TieredQKernel::scalar;
 }
@@ -458,6 +527,7 @@ size_t TieredQRefinement::memory_bytes(const TieredQ& prefix_owner) const {
   bytes+=segments_.capacity()*sizeof(Segment);
   if (encoder_ && encoder_->ready.load(std::memory_order_acquire))
     bytes+=encoder_->panels.data.capacity()*sizeof(float)+encoder_->centroid_dots.capacity()*sizeof(float);
+  if (const auto cached=std::atomic_load(&gemm_extra_)) bytes+=cached->capacity()*sizeof(float);  // built on first use
   return bytes;
 }
 
@@ -632,6 +702,36 @@ std::vector<TieredQRefinementQuery> TieredQRefinement::query(const float* vector
   return out;
 }
 
+const std::vector<float>& TieredQRefinement::gemm_extra() const {
+  if (auto cached=std::atomic_load(&gemm_extra_)) return *cached;
+  static std::mutex build_mutex;
+  std::lock_guard<std::mutex> lock(build_mutex);
+  if (auto cached=std::atomic_load(&gemm_extra_)) return *cached;
+  const size_t d=prefix_.model_dimensions(),extra=extra_mean_.size();
+  // the int8 panels query() projects with, dequantized (row-major d x extra)
+  std::vector<float> columns(d*extra);
+  for (size_t j=0;j<d;++j) for (size_t e=0;e<extra;++e)
+    columns[j*extra+e]=float(extra_panels_[int8_panel_position(d,extra,j,e)])*extra_panel_scale_[e];
+  std::shared_ptr<const std::vector<float>> frozen=
+      std::make_shared<const std::vector<float>>(prefix_.fuse_query_columns(std::move(columns),extra));
+  std::atomic_store(&gemm_extra_,frozen);
+  return *frozen;
+}
+
+std::vector<TieredQRefinementQuery> TieredQRefinement::query_gemm(const float* vectors,size_t rows,
+                                                                  std::vector<TieredQQuery> prefix_queries) const {
+  const size_t d=prefix_.model_dimensions(),extra=extra_mean_.size();
+  if (prefix_queries.size()!=rows) bad("refinement batch needs one prefix query per row");
+  if (rows && !vectors) bad("null refinement query");
+  for (const auto& prefix_query:prefix_queries) check_prefix_query(prefix_query);
+  std::vector<TieredQRefinementQuery> out(rows);
+  if (!rows) return out;
+  std::vector<float> inputs,weights(product(rows,extra));
+  if (extra) TieredQ::gemm_rows(prefix_.query_lift_inputs(vectors,rows,inputs),rows,d,gemm_extra().data(),extra,weights.data());
+  for (size_t row=0;row<rows;++row) out[row]=assemble_query(std::move(prefix_queries[row]),weights.data()+row*extra);
+  return out;
+}
+
 void TieredQRefinement::check_prefix_query(const TieredQQuery& prefix_query) const {
   if (prefix_query.weights.size()!=prefix_.coded_dimensions() ||
       prefix_query.centroid_scores.size()!=prefix_.config().num_centroids)
@@ -657,7 +757,9 @@ void TieredQRefinement::score(const uint8_t* prefix_rows,const uint8_t* suffix_r
   const tieredq_detail::Layout layout{prefix_.code_bytes()};
   auto sum=segment_sum_scalar<Segment>;
 #ifdef TQ_REFINEMENT_X86
-  if (resolve_kernel(kernel)==TieredQKernel::avx512) sum=segment_sum_avx512<Segment>;
+  const TieredQKernel resolved=resolve_kernel(kernel);
+  if (resolved==TieredQKernel::avx512) sum=segment_sum_avx512<Segment>;
+  else if (resolved==TieredQKernel::avx2) sum=segment_sum_avx2<Segment>;
 #else
   resolve_kernel(kernel);
 #endif

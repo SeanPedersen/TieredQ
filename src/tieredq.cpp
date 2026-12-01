@@ -8,6 +8,7 @@
 #include "tieredq_encode_float.h"
 #include "tieredq_profile.h"
 #include "tieredq_scan_int8.h"
+#include "tieredq_blas_threads.h"
 #include "tieredq_train_linalg.h"
 #include "tieredq_train_kmeans.h"
 #include "tieredq_train_stats.h"
@@ -831,6 +832,85 @@ std::vector<TieredQQuery> TieredQ::query_weights(const float* vectors,size_t row
   lift(vectors,rows,true,lifted.data());
   return model_query_weights(lifted.data(),rows);
 }
+// Query map of query_weights_gemm: F = W [basis | centroids^T], (input width) x (m + c), row-major, where W is the
+// metric's linear query lift (identity for inner product and cosine; the whitening panels for L2), so one GEMM of the
+// lift inputs gives the projection and the centroid dots.
+// W . columns for the metric's linear query lift W (identity unless L2: the whitening panels applied to the identity).
+std::vector<float> TieredQ::fuse_query_columns(std::vector<float> columns,size_t width) const {
+  if (config_.metric!=TieredQMetric::l2) return columns;
+  const size_t d=model_dimensions(),padded=lift_query_panels_.padded_columns();
+  std::vector<float> identity(d*d,0),lift_rows(d*padded),lift_matrix(d*d),fused(d*width);
+  for (size_t i=0;i<d;++i) identity[i*d+i]=1;
+  float_matrix(identity.data(),d,d,lift_query_panels_,lift_rows.data(),padded);
+  for (size_t i=0;i<d;++i) std::copy_n(lift_rows.data()+i*padded,d,lift_matrix.data()+i*d);
+  // row-major fused (d x width) = lift_matrix (d x d) . columns (d x width)
+  gemm_rows(lift_matrix.data(),d,d,columns.data(),width,fused.data());
+  return fused;
+}
+// Rows the fused query columns multiply: the L2 lift input, the normalized row for cosine, else the query itself.
+const float* TieredQ::query_lift_inputs(const float* vectors,size_t rows,std::vector<float>& inputs) const {
+  const size_t d=model_dimensions();
+  if (config_.metric==TieredQMetric::l2) {
+    inputs.resize(product(rows,d));
+    for (size_t i=0;i<rows;++i)
+      tieredq_detail::l2_lift_input(vectors+i*config_.dimensions,config_.dimensions,lift_scale_,true,inputs.data()+i*d);
+    return inputs.data();
+  }
+  if (config_.metric==TieredQMetric::cosine) {
+    inputs.resize(product(rows,d));
+    for (size_t i=0;i<rows;++i) tieredq_detail::normalize_row(vectors+i*d,d,inputs.data()+i*d);
+    return inputs.data();
+  }
+  return vectors;
+}
+// Row-major out (rows x width) = a (rows x inner) . b (inner x width), one sgemm.
+void TieredQ::gemm_rows(const float* a,size_t rows,size_t inner,const float* b,size_t width,float* out) {
+  const int n_rows=int(rows),ki=int(inner),wi=int(width);
+  const float one=1,zero=0;
+  const char normal='N';
+  const tieredq_detail::BlasThreads threads(tieredq_detail::query_blas_threads());
+  tieredq_detail::TrainingLinalg::get().gemm(&normal,&normal,&wi,&n_rows,&ki,&one,b,&wi,a,&ki,&zero,out,&wi);
+}
+const std::vector<float>& TieredQ::gemm_basis() const {
+  if (auto cached=std::atomic_load(&gemm_basis_)) return *cached;
+  static std::mutex build_mutex;
+  std::lock_guard<std::mutex> lock(build_mutex);
+  if (auto cached=std::atomic_load(&gemm_basis_)) return *cached;
+  const size_t d=model_dimensions(),m=coded_dimensions(),c=config_.num_centroids,width=m+c;
+  std::vector<float> right(d*width);  // [basis | centroids^T] in model space
+  for (size_t i=0;i<d;++i) {
+    for (size_t r=0;r<m;++r)
+      right[i*width+r]=basis_half_.empty() ? basis_[i*m+r]
+                                           : tieredq_detail::half_decode(basis_half_[tieredq_detail::basis_panel_position(d,i,r)]);
+    for (size_t id=0;id<c;++id) right[i*width+m+id]=centroids_[id*d+i];
+  }
+  std::shared_ptr<const std::vector<float>> frozen=std::make_shared<const std::vector<float>>(fuse_query_columns(std::move(right),width));
+  std::atomic_store(&gemm_basis_,frozen);
+  return *frozen;
+}
+std::vector<TieredQQuery> TieredQ::query_weights_gemm(const float* vectors,size_t rows) const {
+  if (query_decoder_ || rows==0) return query_weights(vectors,rows);
+  finite_rows(vectors,product(rows,config_.dimensions));
+  const size_t d=model_dimensions(),m=coded_dimensions(),centroids=config_.num_centroids,width=m+centroids;
+  std::vector<float> inputs,out_rows(rows*width);
+  gemm_rows(query_lift_inputs(vectors,rows,inputs),rows,d,gemm_basis().data(),width,out_rows.data());
+  std::vector<TieredQQuery> out(rows);
+  for (size_t row=0;row<rows;++row) {
+    const float* p=out_rows.data()+row*width;
+    const float* dot=p+m;
+    auto& q=out[row];
+    q.weights.resize(m);
+    float correction=0;
+    for (size_t r=0;r<m;++r) { q.weights[r]=p[r]*sigma_[r]; correction+=p[r]*mean_[r]; }
+    q.centroid_scores.resize(centroids); q.correction_weights.resize(centroids);
+    for (size_t id=0;id<centroids;++id) {
+      const float norm=2*centroid_half_norms_[id];
+      q.centroid_scores[id]=dot[id]+correction;
+      q.correction_weights[id]=norm>0 ? dot[id]/norm : 0;
+    }
+  }
+  return out;
+}
 TieredQQuery TieredQ::model_query_weights(const float* vector) const {
   finite_rows(vector,model_dimensions());
   TieredQQuery q;
@@ -1162,6 +1242,7 @@ size_t TieredQ::memory_bytes() const {
   for (const auto& v:levels_) n+=v.capacity()*sizeof(float);
   n+=centroid_half_norms_.capacity()*sizeof(float)+scan_plan_.capacity()*sizeof(tieredq_detail::ScanGroupPlan);
   for (const auto* v:{&lift_base_map_,&lift_query_map_,&lift_base_panels_.data,&lift_query_panels_.data}) n+=v->capacity()*sizeof(float);
+  if (const auto cached=std::atomic_load(&gemm_basis_)) n+=cached->capacity()*sizeof(float);  // built on first use
   return n+encoder_->bytes();
 }
 size_t TieredQ::memory_bytes_beyond(const TieredQ& owner) const {

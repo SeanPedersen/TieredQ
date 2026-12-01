@@ -77,7 +77,12 @@ void layout_test() {
     const float* query=probes.data()+q*dimensions;
     const auto hits=suffix.search(query,k,candidates),other=both.search(query,k,candidates);
     for (size_t i=0;i<k;++i) {
-      require(hits[i].id==ids[q*k+i] && hits[i].score==scores[q*k+i],"flat nested batch differs from single search");
+      // Batch query weights come from BLAS GEMMs: equal to single search up to float rounding (near ties may swap).
+      constexpr float score_tolerance=1e-4f;
+      const float bound=score_tolerance*std::max(1.0f,std::abs(hits[i].score));
+      const bool tied=(i+1<k && std::abs(hits[i+1].score-hits[i].score)<=bound) || (i>0 && std::abs(hits[i-1].score-hits[i].score)<=bound);
+      require(std::abs(hits[i].score-scores[q*k+i])<=bound && (hits[i].id==ids[q*k+i] || tied),
+              "flat nested batch differs from single search");
       require(hits[i].id==other[i].id && hits[i].score==other[i].score,"flat nested tier layouts disagree");
     }
     const auto truth=true_top(data,query);
