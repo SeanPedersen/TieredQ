@@ -512,3 +512,43 @@ here). Without it nested pays ~1.5 ms/query of refinement query projection. Scri
   (GEMM query paths are the first, ~3x latency win at 100k).
 - Harness pitfall: the system OpenBLAS is the OpenMP build: it ignores `OPENBLAS_NUM_THREADS` and spins forever in
   `exec_blas` after `omp_set_num_threads(1)`; call `openblas_set_num_threads(1)` (ctypes) before pinning.
+
+## Library port: `tq::IVFHyperHullIndex` (2026-12-01, `include/tieredq/ivf_hyperhull.h`, Python `tieredq.IVFHyperHullIndex`)
+
+The production path now lives in the TieredQ library; this prototype stays the place for experiments.
+
+What the port contains:
+- FastBuild (fp32 input only, non-streaming z).
+- Bit-plane residual sketches.
+- An optional self-search graph with reverse edges.
+- An SQ8 or FP16 final stage.
+- The sampled-threshold + radix select, and runtime AVX2/FMA/F16C kernels with a scalar fallback.
+- Query projection as an sgemm instead of fp16 strips.
+
+What it drops:
+- Legacy and TieredQ sketch modes.
+- Leaf, cell and NN-descent graphs.
+- Stage-1 TQ.
+- `beta`.
+
+Files:
+- `src/ivf_hyperhull_build.cpp`, `src/ivf_hyperhull_engine.{h,cpp}`, `src/ivf_hyperhull_index.cpp`.
+- Headers `src/ivf_hyperhull_{state,kernels,select}.h`.
+- Test `tests/test_ivf_hyperhull.cpp`.
+
+Parity on DBpedia-100k (256 lists, FP16 final, 1 core, same widths):
+- Recall@10 is identical at the 0.95 / 0.99 targets: 0.9522 / 0.9896.
+- Instructions per query are within 2% (`perf stat -e instructions:u` over the search loop only): 415 k vs 407 k and
+  954 k vs 936 k (playground `hh_bench/perf_ops.sh`).
+- The first port spent 1.75-2x the prototype's time: `nth_element` selection, then a per-row horizontal sum and an
+  unfused sketch scoring loop.
+- Cycles still read 8-14% higher at equal instructions, but they were measured during a host build. Compare wall time
+  again on a quiet host.
+- Library build RSS is higher only because its input is fp32 (the prototype took fp16).
+
+`effort` 1 equals the tuned 0.95 target (32 / 80 / 20 / 140, 1 hop 16 / 8).
+
+Not ported yet:
+- `stream_z` (low build RAM).
+- fp16 input.
+- Graph reprojection.

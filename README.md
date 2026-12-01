@@ -188,6 +188,33 @@ On MS MARCO 1M x 1024, SQ8 storage holds the rows in 0.99 GB instead of 3.9 GB a
 for 0.002-0.004 recall@15. NN-descent (pynndescent, rinnd) is still faster: 1.7x at 100K and 3.6-5x at 1M
 ([#56 study](ann-prototypes/knn_graph/README.md)).
 
+#### IVFHyperHullIndex: PCA-space IVF with sketch scoring
+
+`IVFHyperHullIndex.build(rows, *, coarse_lists=None, fine_per_coarse=32, pca_dims=None, coarse_dims=64, final="sq8",
+graph_k=16, gamma=0.5, seed=42)` is the production path of
+[`ann-prototypes/hyperhull-ivf`](ann-prototypes/hyperhull-ivf/CLAUDE.md) (#55/#67), and does not use the TieredQ codec:
+
+- Projects rows onto their top PCA dimensions (`pca_dims` defaults to the input width rounded up to 64, clamped to
+  128–256).
+- Partitions them into about sqrt(rows) coarse lists and 32 fine cells per list, both trained with e-means.
+- Stores every row's residual to its fine centroid as 4-bit codes. The 2-bit MSBs of the first 128 PCA dimensions sit
+  in their own 32 B plane, which a query scans first; it completes exact 4-bit scores only for the survivors.
+
+`search(queries, k=10, *, effort=1.0)` ranks the shortlisted lists' fine cells and scans their members' sketches. It
+reranks the best candidates with the SQ8 rows (`final="sq8"`, `dimensions` bytes per row) or the FP16 rows
+(`final="fp16"`), then follows one hop of the k-NN graph from the best results. Scores are −squared L2 distances from
+those stored rows; normalize rows and queries for cosine.
+
+`effort` scales every width; any width passed explicitly overrides its value (`shortlist`, `fine_cells`, `rerank`,
+`refine`, `hops`, `expand_from`, `expand_k`, `expand_exact`). `search_params(effort)` shows the widths an effort uses.
+`graph_k=0` skips the graph: builds are several times faster, but searches are slower at equal recall. The index is
+immutable once built, and `serialize()` / `IVFHyperHullIndex.deserialize(bytes)` save and load it.
+
+On DBpedia 100K × 1536 at 256 lists (FP16 final, one core), recall@10 is 0.918 / 0.953 / 0.973 / 0.987 at effort
+0.5 / 1 / 2 / 4. That matches the prototype at the same widths, with instructions per query within 2% of it (415 k at
+recall 0.95, 954 k at 0.99). The build takes 3.7 s on 8 threads and stores 3,316 B per row with FP16 rows, or
+1,780 B with SQ8.
+
 #### Low-RAM recipe (large sets)
 
 `TieredQNestedIVFIndex.build` defaults to the configuration that won on recall per GB of serving RAM on
