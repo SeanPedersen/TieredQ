@@ -5,6 +5,7 @@
 // where o is the norm outside the PCA subspace. The MSB pass scores each code as 4 * msb + 1.5 and moves the energy
 // of the unseen dims into o (bit-plane layout: ivf_hyperhull_state.h).
 #include "ivf_hyperhull_engine.h"
+#include "ivf_hyperhull_projector.h"
 #include "ivf_hyperhull_select.h"
 #include "tieredq_blas_threads.h"
 #include "tieredq_train_linalg.h"
@@ -300,9 +301,12 @@ void QueryEngine::finish(size_t slot, const float* query, size_t k, std::vector<
 
 namespace {
 // graph = best k of each record's found edges (rows x found_k, no_row = empty; self skipped) plus the reverse edges,
-// ties by record: deterministic and independent of the thread count.
-std::vector<uint32_t> merge_graph(size_t rows, size_t k, const std::vector<float>& dist,
-                                  std::vector<uint32_t> found, size_t found_k) {
+// ties by record: deterministic and independent of the thread count. A reverse edge is stored as the position of the
+// forward edge in found (Position: uint32_t whenever rows x found_k fits); its source is position / found_k. Each
+// record's edges are written into its own found slots, which are then compacted to rows x k in place.
+template <class Position>
+std::vector<uint32_t> merge_graph(size_t rows, size_t k, std::vector<float> dist, std::vector<uint32_t> found,
+                                  size_t found_k) {
   auto valid = [&](size_t at, size_t rec) { return found[at] != no_row && found[at] != rec; };
   std::vector<std::atomic<uint32_t>> degree(rows);
   for (auto& d : degree) d.store(0, std::memory_order_relaxed);
@@ -313,14 +317,14 @@ std::vector<uint32_t> merge_graph(size_t rows, size_t k, const std::vector<float
   std::vector<size_t> reverse_begin(rows + 1, 0);
   for (size_t r = 0; r < rows; ++r) reverse_begin[r + 1] = reverse_begin[r] + degree[r].load();
   for (size_t r = 0; r < rows; ++r) degree[r].store(0, std::memory_order_relaxed);
-  std::vector<size_t> reverse(reverse_begin[rows]);
+  std::vector<Position> reverse(reverse_begin[rows]);
 #pragma omp parallel for schedule(static)
   for (size_t r = 0; r < rows; ++r)
     for (size_t j = 0; j < found_k; ++j) {
       const size_t at = r * found_k + j;
-      if (valid(at, r)) reverse[reverse_begin[found[at]] + degree[found[at]].fetch_add(1)] = at;
+      if (valid(at, r)) reverse[reverse_begin[found[at]] + degree[found[at]].fetch_add(1)] = Position(at);
     }
-  std::vector<uint32_t> graph(rows * k);
+  std::vector<std::atomic<uint32_t>>().swap(degree);
 #pragma omp parallel
   {
     std::vector<Scored> candidates;
@@ -330,44 +334,56 @@ std::vector<uint32_t> merge_graph(size_t rows, size_t k, const std::vector<float
       for (size_t j = 0; j < found_k; ++j)
         if (valid(r * found_k + j, r)) candidates.emplace_back(dist[r * found_k + j], found[r * found_k + j]);
       for (size_t e = reverse_begin[r]; e < reverse_begin[r + 1]; ++e)
-        candidates.emplace_back(dist[reverse[e]], uint32_t(reverse[e] / found_k));
+        candidates.emplace_back(dist[reverse[e]], uint32_t(size_t(reverse[e]) / found_k));
       std::sort(candidates.begin(), candidates.end());
-      uint32_t* slot = graph.data() + r * k;
+      uint32_t* slot = found.data() + r * found_k;  // read above; no other record reads it from here on
       size_t filled = 0;
       for (size_t i = 0; i < candidates.size() && filled < k; ++i)
         if (std::find(slot, slot + filled, candidates[i].second) == slot + filled) slot[filled++] = candidates[i].second;
       for (; filled < k; ++filled) slot[filled] = uint32_t(r);  // self: always already seen by expansion
     }
   }
-  return graph;
+  dist = {};
+  reverse = {};
+  for (size_t r = 1; r < rows; ++r)
+    std::copy_n(found.data() + r * found_k, k, found.data() + r * k);  // destination ends before the source
+  found.resize(rows * k);
+  found.shrink_to_fit();
+  return found;
 }
 }  // namespace
 
-void build_graph(IVFHyperHullIndex::State& state, const float* rows, const float* z, const float* outside2,
-                 const IVFHyperHullSearch& params) {
+void build_graph(IVFHyperHullIndex::State& state, const float* rows, const HeldProjections* held,
+                 const float* outside2, const IVFHyperHullSearch& params) {
   const size_t n = state.rows, k = state.config.graph_k, found_k = k + 1, pca = state.pca_dims;
-  const size_t dims = state.dimensions();
+  const size_t dims = state.dimensions(), block = QueryEngine::block_queries;
   IVFHyperHullSearch self = params;
   self.hops = 0;
   std::vector<float> dist(n * found_k, std::numeric_limits<float>::infinity());
   std::vector<uint32_t> found(n * found_k, no_row);
-  const size_t blocks = (n + QueryEngine::block_queries - 1) / QueryEngine::block_queries;
+  const size_t blocks = (n + block - 1) / block;
   const tieredq_detail::BlasThreads single_blas(1);
 #pragma omp parallel
   {
     QueryEngine engine(state, self, rows);
-    std::vector<float> z_block(QueryEngine::block_queries * pca), outside_block(QueryEngine::block_queries);
+    std::vector<float> z_block(held ? block * pca : 0), outside_block(held ? block : 0);
+    std::vector<float> query_block(held ? 0 : block * dims);
     std::vector<Scored> best;
 #pragma omp for schedule(dynamic, 1)
     for (size_t b = 0; b < blocks; ++b) {
-      const size_t first = b * QueryEngine::block_queries;
-      const size_t count = std::min(QueryEngine::block_queries, n - first);
-      for (size_t j = 0; j < count; ++j) {
-        const size_t row = state.ids[first + j];
-        std::copy_n(z + row * pca, pca, z_block.data() + j * pca);
-        outside_block[j] = outside2[row];
+      const size_t first = b * block, count = std::min(block, n - first);
+      if (held) {
+        for (size_t j = 0; j < count; ++j) {
+          const size_t row = state.ids[first + j];
+          held->copy_row(row, z_block.data() + j * pca);
+          outside_block[j] = outside2[row];
+        }
+        engine.route_projected(z_block.data(), outside_block.data(), count);
+      } else {
+        for (size_t j = 0; j < count; ++j)
+          std::copy_n(rows + size_t(state.ids[first + j]) * dims, dims, query_block.data() + j * dims);
+        engine.route(query_block.data(), count);
       }
-      engine.route_projected(z_block.data(), outside_block.data(), count);
       for (size_t j = 0; j < count; ++j) {
         const size_t rec = first + j;
         engine.finish(j, rows + size_t(state.ids[rec]) * dims, found_k, best);
@@ -378,7 +394,9 @@ void build_graph(IVFHyperHullIndex::State& state, const float* rows, const float
       }
     }
   }
-  state.graph = merge_graph(n, k, dist, std::move(found), found_k);
+  const bool short_positions = n * found_k <= size_t(std::numeric_limits<uint32_t>::max());
+  state.graph = short_positions ? merge_graph<uint32_t>(n, k, std::move(dist), std::move(found), found_k)
+                                : merge_graph<size_t>(n, k, std::move(dist), std::move(found), found_k);
   state.graph_k = uint32_t(k);
 }
 }  // namespace tq::hyperhull

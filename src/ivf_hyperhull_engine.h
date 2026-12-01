@@ -59,8 +59,10 @@ class QueryEngine {
   SelectScratch select_;
 };
 
-// Rebuilds state.graph (graph_k records per record) by a self-search of every record: rows are the input rows,
-// z and outside2 their projections and outside energies (input order). Adds reverse edges, deterministic.
-void build_graph(IVFHyperHullIndex::State& state, const float* rows, const float* z, const float* outside2,
-                 const IVFHyperHullSearch& params);
+class HeldProjections;
+// Rebuilds state.graph (graph_k records per record) by a self-search of every record: rows are the input rows, held
+// and outside2 their projections and outside energies (input order); held null re-projects each block of rows.
+// Adds reverse edges, deterministic.
+void build_graph(IVFHyperHullIndex::State& state, const float* rows, const HeldProjections* held,
+                 const float* outside2, const IVFHyperHullSearch& params);
 }  // namespace tq::hyperhull

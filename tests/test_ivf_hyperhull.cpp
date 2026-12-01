@@ -1,7 +1,8 @@
 // IVFHyperHullIndex: on clustered data it reaches high recall@10 against brute force with SQ8 and FP16 finals, with
-// and without a graph and below 128 input dims (zero-padded PCA); scores are minus the final store's squared
-// distances; the scalar and AVX2 kernels agree; serialization round-trips bit for bit and rejects corruption; short
-// results are padded; builds are deterministic; invalid configs and search widths are rejected.
+// and without a graph, with the projected rows held as fp32 / fp16 or re-projected per stage, and below 128 input dims
+// (zero-padded PCA); scores are minus the final store's squared distances; the scalar and AVX2 kernels agree;
+// serialization round-trips bit for bit and rejects corruption; short results are padded; builds are deterministic
+// on both build paths; invalid configs and search widths are rejected.
 #include "tieredq/ivf_hyperhull.h"
 #include <algorithm>
 #include <cmath>
@@ -79,31 +80,38 @@ Results run(const IVFHyperHullIndex& index, const std::vector<float>& queries, c
   return r;
 }
 
-void recall_and_scores() {
+void check_recall_and_scores(IVFHyperHullProjections projections, IVFHyperHullFinal final_stage) {
   constexpr size_t dims = 200, rows = 4000, queries = 100;
   const auto data = clustered_rows(rows, dims, 1), query = clustered_rows(queries, dims, 2);
   const auto truth = brute_force(data, query, dims);
-  for (const auto final_stage : {IVFHyperHullFinal::sq8, IVFHyperHullFinal::fp16}) {
-    IVFHyperHullConfig config;
-    config.dimensions = dims;
-    config.final_stage = final_stage;
-    const auto index = IVFHyperHullIndex::build(config, data.data(), rows);
-    require(index.size() == rows && index.lists() == IVFHyperHullConfig::automatic_lists(rows), "index shape");
-    require(index.config().pca_dims == 256 && index.graph_k() == 16, "resolved config");
-    const auto result = run(index, query, index.search_params(4.0));
-    require(recall(result.ids, truth) >= 0.95, "recall@10 at effort 4");
-    require(recall(run(index, query, index.search_params(1.0)).ids, truth) >= 0.8, "recall@10 at effort 1");
-    const float tolerance = final_stage == IVFHyperHullFinal::sq8 ? 0.05f : 0.002f;
-    for (size_t i = 0; i < queries; ++i)
-      for (size_t j = 0; j < k; ++j) {
-        const float exact = squared_distance(query.data() + i * dims, data.data() + size_t(result.ids[i * k + j]) * dims, dims);
-        require(std::abs(-result.scores[i * k + j] - exact) <= tolerance * exact, "score is minus the squared distance");
-        require(j == 0 || result.scores[i * k + j] <= result.scores[i * k + j - 1], "best first");
-      }
-    const size_t row_bytes = final_stage == IVFHyperHullFinal::sq8 ? dims : 2 * dims;
-    require(index.storage_bytes() > rows * row_bytes && index.storage_bytes() < rows * (row_bytes + 400) + (2u << 20),
-            "storage bytes");
-  }
+  IVFHyperHullConfig config;
+  config.dimensions = dims;
+  config.final_stage = final_stage;
+  config.projections = projections;
+  const auto index = IVFHyperHullIndex::build(config, data.data(), rows);
+  require(index.size() == rows && index.lists() == IVFHyperHullConfig::automatic_lists(rows), "index shape");
+  require(index.config().pca_dims == 256 && index.graph_k() == 16, "resolved config");
+  require(index.config().projections == projections, "build path recorded");
+  const auto result = run(index, query, index.search_params(4.0));
+  require(recall(result.ids, truth) >= 0.95, "recall@10 at effort 4");
+  require(recall(run(index, query, index.search_params(1.0)).ids, truth) >= 0.8, "recall@10 at effort 1");
+  const float tolerance = final_stage == IVFHyperHullFinal::sq8 ? 0.05f : 0.002f;
+  for (size_t i = 0; i < queries; ++i)
+    for (size_t j = 0; j < k; ++j) {
+      const float exact = squared_distance(query.data() + i * dims, data.data() + size_t(result.ids[i * k + j]) * dims, dims);
+      require(std::abs(-result.scores[i * k + j] - exact) <= tolerance * exact, "score is minus the squared distance");
+      require(j == 0 || result.scores[i * k + j] <= result.scores[i * k + j - 1], "best first");
+    }
+  const size_t row_bytes = final_stage == IVFHyperHullFinal::sq8 ? dims : 2 * dims;
+  require(index.storage_bytes() > rows * row_bytes && index.storage_bytes() < rows * (row_bytes + 400) + (2u << 20),
+          "storage bytes");
+}
+
+void recall_and_scores() {
+  using P = IVFHyperHullProjections;
+  for (const auto projections : {P::fp32, P::fp16, P::stream})
+    for (const auto final_stage : {IVFHyperHullFinal::sq8, IVFHyperHullFinal::fp16})
+      check_recall_and_scores(projections, final_stage);
 }
 
 void kernels_agree() {
@@ -144,9 +152,18 @@ void serialization_and_determinism() {
   IVFHyperHullConfig config;
   config.dimensions = dims;
   config.graph_k = 8;
+  config.projections = IVFHyperHullProjections::fp32;
+  const auto held = IVFHyperHullIndex::build(config, data.data(), rows).serialize();
+  require(IVFHyperHullIndex::build(config, data.data(), rows).serialize() == held, "deterministic build");
+  config.projections.reset();
+  require(config.resolved_projections() == IVFHyperHullProjections::stream,
+          "automatic streaming at dimensions <= 2 x pca_dims");
+  auto wide = config;
+  wide.dimensions = 1536;
+  require(wide.resolved_projections() == IVFHyperHullProjections::fp16, "automatic fp16 above 2 x pca_dims");
   const auto index = IVFHyperHullIndex::build(config, data.data(), rows);
   const auto bytes = index.serialize();
-  require(IVFHyperHullIndex::build(config, data.data(), rows).serialize() == bytes, "deterministic build");
+  require(IVFHyperHullIndex::build(config, data.data(), rows).serialize() == bytes, "deterministic streaming build");
   const auto loaded = IVFHyperHullIndex::deserialize(bytes);
   require(loaded.serialize() == bytes && loaded.storage_bytes() == index.storage_bytes(), "round trip");
   const auto params = index.search_params(2.0);

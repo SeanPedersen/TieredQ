@@ -1,0 +1,296 @@
+// IVFHyperHullIndex build, encoding stages (ivf_hyperhull_build.h): fine centroid codes and the chain-ordered cell
+// layout, bit-plane residual sketches of the rows with their score terms, and the SQ8 / FP16 final store.
+#include "ivf_hyperhull_build.h"
+#include "tieredq_layout.h"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numeric>
+#include <omp.h>
+
+namespace tq::hyperhull {
+namespace {
+namespace tqd = tieredq_detail;
+using State = IVFHyperHullIndex::State;
+constexpr float fine_span = 2.55f;    // Gaussian clip of fine centroid codes, in standard deviations
+constexpr float sketch_span = 2.40f;  // Gaussian clip of residual sketch codes
+constexpr float code_levels = 15.0f;
+constexpr float sq8_levels = 255.0f;
+
+// Per-dimension grid lo + step * code (16 levels) covering mean +- span standard deviations.
+void gaussian_grid(const std::vector<double>& sum, const std::vector<double>& sum2, double count, float span,
+                   std::vector<float>& lo, std::vector<float>& step) {
+  lo.resize(sum.size());
+  step.resize(sum.size());
+  for (size_t d = 0; d < sum.size(); ++d) {
+    const double mean = sum[d] / std::max(count, 1.0);
+    const double sd = std::sqrt(std::max(sum2[d] / std::max(count, 1.0) - mean * mean, 0.0)) + 1e-12;
+    lo[d] = float(mean - span * sd);
+    step[d] = float(2.0 * span * sd / code_levels);
+  }
+}
+
+uint8_t code4(float value, float lo, float step) {
+  return uint8_t(std::clamp(std::rint((value - lo) / step), 0.0f, code_levels));
+}
+
+// Bit-plane split of pca_dims 4-bit codes into the MSB plane and the suffix (ivf_hyperhull_state.h).
+void pack_bitplane(const uint8_t* codes, size_t pca, uint8_t* hi, uint8_t* suffix) {
+  for (size_t j = 0; j < plane_bytes; ++j) {
+    uint8_t msb = 0, lsb = 0;
+    for (size_t part = 0; part < 4; ++part) {
+      const uint8_t c = codes[part * plane_bytes + j];
+      msb |= uint8_t((c >> 2) << (2 * part));
+      lsb |= uint8_t((c & 3) << (2 * part));
+    }
+    hi[j] = msb;
+    suffix[j] = lsb;
+  }
+  for (size_t b = 0; b < suffix_blocks(pca); ++b)
+    for (size_t j = 0; j < block_dims / 2; ++j) {
+      const size_t d = plane_dims + b * block_dims + j;
+      suffix[plane_bytes + b * block_dims / 2 + j] = uint8_t(codes[d] | (codes[d + block_dims / 2] << 4));
+    }
+}
+
+// Visit order of points (count x dims): a greedy nearest-neighbour chain from the point farthest from their mean;
+// skipped points go last. Points close in space become neighbours in memory.
+std::vector<uint32_t> chain_order(const float* points, size_t count, size_t dims, const std::vector<bool>& skip) {
+  std::vector<float> mean(dims, 0.0f);
+  size_t live = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (skip[i]) continue;
+    ++live;
+    for (size_t d = 0; d < dims; ++d) mean[d] += points[i * dims + d];
+  }
+  for (auto& v : mean) v /= float(std::max<size_t>(live, 1));
+  auto dist = [&](const float* a, const float* b) {
+    float sum = 0;
+    for (size_t d = 0; d < dims; ++d) sum += (a[d] - b[d]) * (a[d] - b[d]);
+    return sum;
+  };
+  std::vector<uint32_t> order;
+  std::vector<bool> used(skip);
+  size_t current = count;
+  float farthest = -1;
+  for (size_t i = 0; i < count; ++i)
+    if (!skip[i] && dist(points + i * dims, mean.data()) > farthest) farthest = dist(points + i * dims, mean.data()), current = i;
+  while (current < count) {
+    order.push_back(uint32_t(current));
+    used[current] = true;
+    size_t next = count;
+    float nearest = std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < count; ++i)
+      if (!used[i] && dist(points + i * dims, points + current * dims) < nearest)
+        nearest = dist(points + i * dims, points + current * dims), next = i;
+    current = next;
+  }
+  for (size_t i = 0; i < count; ++i)
+    if (skip[i]) order.push_back(uint32_t(i));
+  return order;
+}
+
+}  // namespace
+
+std::vector<uint32_t> layout_cells(State& s, const FinePartition& part, const std::vector<float>& coarse,
+                                   std::vector<float>& decoded) {
+  const size_t pca = s.pca_dims, m = s.fine_per_coarse, fines = s.fines(), lists = s.lists;
+  std::vector<uint32_t> cell_rows(fines, 0);
+  for (const uint32_t c : part.cell) ++cell_rows[c];
+  std::vector<double> sum(pca, 0.0), sum2(pca, 0.0);
+  size_t used = 0;
+  for (size_t f = 0; f < fines; ++f) {
+    if (!cell_rows[f]) continue;
+    ++used;
+    for (size_t d = 0; d < pca; ++d) {
+      const double v = part.centroids[f * pca + d];
+      sum[d] += v;
+      sum2[d] += v * v;
+    }
+  }
+  gaussian_grid(sum, sum2, double(used), fine_span, s.fine_lo, s.fine_step);
+  std::vector<uint8_t> codes(fines * pca);
+  std::vector<float> by_cell(fines * pca);
+#pragma omp parallel for schedule(static)
+  for (size_t f = 0; f < fines; ++f)
+    for (size_t d = 0; d < pca; ++d) {
+      const uint8_t c = code4(part.centroids[f * pca + d], s.fine_lo[d], s.fine_step[d]);
+      codes[f * pca + d] = c;
+      by_cell[f * pca + d] = s.fine_lo[d] + s.fine_step[d] * float(c);
+    }
+
+  // coarse lists into slots, each list's cells into positions slot * m + i, both along chains
+  std::vector<bool> empty_list(lists);
+  for (size_t l = 0; l < lists; ++l) {
+    size_t rows = 0;
+    for (size_t i = 0; i < m; ++i) rows += cell_rows[l * m + i];
+    empty_list[l] = rows == 0;
+  }
+  std::vector<float> coarse_head(lists * s.coarse_dims);
+  for (size_t l = 0; l < lists; ++l)
+    std::copy_n(coarse.data() + l * pca, s.coarse_dims, coarse_head.data() + l * s.coarse_dims);
+  const auto slot_list = chain_order(coarse_head.data(), lists, s.coarse_dims, empty_list);
+  s.coarse.resize(lists * s.coarse_dims);
+  s.coarse_norm.resize(lists);
+  std::vector<uint32_t> position(fines);
+#pragma omp parallel for schedule(dynamic, 16)
+  for (size_t slot = 0; slot < lists; ++slot) {
+    const size_t list = slot_list[slot];
+    const float* head = coarse_head.data() + list * s.coarse_dims;
+    std::copy_n(head, s.coarse_dims, s.coarse.data() + slot * s.coarse_dims);
+    s.coarse_norm[slot] = std::inner_product(head, head + s.coarse_dims, head, 0.0f);
+    std::vector<bool> empty(m);
+    for (size_t i = 0; i < m; ++i) empty[i] = cell_rows[list * m + i] == 0;
+    const auto order = chain_order(by_cell.data() + list * m * pca, m, pca, empty);
+    for (size_t i = 0; i < m; ++i) position[list * m + order[i]] = uint32_t(slot * m + i);
+  }
+
+  const size_t suffix = suffix_bytes(pca);
+  s.fine_hi.resize(fines * plane_bytes);
+  s.fine_suffix.resize(fines * suffix);
+  s.fine_bias.resize(fines);
+  s.fine_hi_bias.resize(fines);
+  decoded.resize(fines * pca);
+  s.record_offsets.assign(fines + 1, 0);
+#pragma omp parallel for schedule(static)
+  for (size_t f = 0; f < fines; ++f) {
+    const size_t pos = position[f];
+    const uint8_t* c = codes.data() + f * pca;
+    pack_bitplane(c, pca, s.fine_hi.data() + pos * plane_bytes, s.fine_suffix.data() + pos * suffix);
+    std::copy_n(by_cell.data() + f * pca, pca, decoded.data() + pos * pca);
+    float bias = 0, hi_bias = 0;
+    for (size_t d = 0; d < pca; ++d) bias += by_cell[f * pca + d] * by_cell[f * pca + d];
+    for (size_t d = 0; d < plane_dims; ++d) {
+      const float v = s.fine_lo[d] + s.fine_step[d] * (1.5f + 4.0f * float(c[d] >> 2));
+      hi_bias += v * v;
+    }
+    const float empty = std::numeric_limits<float>::infinity();
+    s.fine_bias[pos] = cell_rows[f] ? bias : empty;
+    s.fine_hi_bias[pos] = cell_rows[f] ? hi_bias : empty;
+    s.record_offsets[pos + 1] = cell_rows[f];
+  }
+  std::partial_sum(s.record_offsets.begin(), s.record_offsets.end(), s.record_offsets.begin());
+  return position;
+}
+
+void group_records(State& s, const FinePartition& part, const std::vector<uint32_t>& position) {
+  const size_t n = s.rows;
+  s.ids.resize(n);
+  s.record_cell.resize(n);
+  std::vector<uint32_t> cursor(s.record_offsets.begin(), s.record_offsets.end() - 1);
+  for (size_t r = 0; r < n; ++r) {
+    const uint32_t pos = position[part.cell[r]], rec = cursor[pos]++;
+    s.ids[rec] = uint32_t(r);
+    s.record_cell[rec] = pos;
+  }
+}
+
+ResidualMoments residual_moments(const State& s, const float* z, const std::vector<float>& decoded) {
+  const size_t pca = s.pca_dims, n = s.rows;
+  ResidualMoments out{std::vector<double>(pca, 0.0), std::vector<double>(pca, 0.0)};
+#pragma omp parallel
+  {
+    std::vector<double> local(pca, 0.0), local2(pca, 0.0);
+#pragma omp for schedule(static)
+    for (size_t rec = 0; rec < n; ++rec) {
+      const float* zr = z + size_t(s.ids[rec]) * pca;
+      const float* c = decoded.data() + size_t(s.record_cell[rec]) * pca;
+      for (size_t d = 0; d < pca; ++d) {
+        const double v = zr[d] - c[d];
+        local[d] += v;
+        local2[d] += v * v;
+      }
+    }
+#pragma omp critical
+    for (size_t d = 0; d < pca; ++d) out.sum[d] += local[d], out.sum2[d] += local2[d];
+  }
+  return out;
+}
+
+// sum(z - c) = sum_f (S_f - n_f c_f), sum(z - c)^2 = sum z^2 - 2 sum_f c_f S_f + sum_f n_f c_f^2 per dimension, with
+// S_f the cell's sum(z) and n_f its rows.
+ResidualMoments residual_moments(const State& s, const CellSums& sums, const std::vector<uint32_t>& position,
+                                 const std::vector<float>& decoded) {
+  const size_t pca = s.pca_dims;
+  ResidualMoments out{std::vector<double>(pca, 0.0), std::vector<double>(pca, 0.0)};
+  for (size_t list = 0; list < s.lists; ++list)
+    for (size_t d = 0; d < pca; ++d) out.sum2[d] += sums.list_sq[list * pca + d];
+  for (size_t f = 0; f < s.fines(); ++f) {
+    const size_t pos = position[f];
+    const double rows = double(s.record_offsets[pos + 1] - s.record_offsets[pos]);
+    const double* cell_sum = sums.cell_sum.data() + f * pca;
+    const float* c = decoded.data() + pos * pca;
+    for (size_t d = 0; d < pca; ++d) {
+      out.sum[d] += cell_sum[d] - rows * c[d];
+      out.sum2[d] += rows * double(c[d]) * c[d] - 2.0 * c[d] * cell_sum[d];
+    }
+  }
+  return out;
+}
+
+void set_sketch_grid(State& s, const ResidualMoments& moments) {
+  gaussian_grid(moments.sum, moments.sum2, double(s.rows), sketch_span, s.sketch_lo, s.sketch_step);
+  const size_t n = s.rows;
+  s.sketch_hi.resize(n * plane_bytes);
+  s.sketch_suffix.resize(n * suffix_bytes(s.pca_dims));
+  s.sketch_hi_terms.resize(2 * n);
+  s.sketch_full_terms.resize(2 * n);
+}
+
+void encode_sketches(State& s, size_t first, size_t count, const float* z, bool record_order, const float* outside2,
+                     const std::vector<float>& decoded) {
+  const size_t pca = s.pca_dims, suffix = suffix_bytes(pca);
+#pragma omp parallel
+  {
+    std::vector<uint8_t> codes(pca);
+#pragma omp for schedule(static)
+    for (size_t rec = first; rec < first + count; ++rec) {
+      const size_t row = s.ids[rec];
+      const float* zr = z + (record_order ? rec - first : row) * pca;
+      const float* c = decoded.data() + size_t(s.record_cell[rec]) * pca;
+      float norm2 = 0, cross = 0, hi_term = 0, tail2 = 0;
+      for (size_t d = 0; d < pca; ++d) {
+        codes[d] = code4(zr[d] - c[d], s.sketch_lo[d], s.sketch_step[d]);
+        const float e = s.sketch_lo[d] + s.sketch_step[d] * float(codes[d]);
+        norm2 += e * e;
+        cross += c[d] * e;
+        if (d >= plane_dims) tail2 += e * e;
+      }
+      for (size_t d = 0; d < plane_dims; ++d) {
+        const float v = s.sketch_lo[d] + s.sketch_step[d] * (1.5f + 4.0f * float(codes[d] >> 2));
+        hi_term += v * v + 2.0f * c[d] * v;
+      }
+      pack_bitplane(codes.data(), pca, s.sketch_hi.data() + rec * plane_bytes, s.sketch_suffix.data() + rec * suffix);
+      const float outside = outside2[row], hi_outside = outside + tail2;
+      s.sketch_full_terms[2 * rec] = norm2 + 2.0f * cross + outside;
+      s.sketch_full_terms[2 * rec + 1] = std::sqrt(outside);
+      s.sketch_hi_terms[2 * rec] = hi_term + hi_outside;
+      s.sketch_hi_terms[2 * rec + 1] = std::sqrt(hi_outside);
+    }
+  }
+}
+
+void encode_final(State& s, const float* rows) {
+  const size_t dims = s.dimensions(), n = s.rows;
+  if (s.config.final_stage == IVFHyperHullFinal::fp16) {
+    s.fp16.resize(n * dims);
+#pragma omp parallel for schedule(static)
+    for (size_t rec = 0; rec < n; ++rec)
+      for (size_t d = 0; d < dims; ++d) s.fp16[rec * dims + d] = tqd::half_encode(rows[size_t(s.ids[rec]) * dims + d]);
+    return;
+  }
+  std::vector<float> lo(dims, std::numeric_limits<float>::infinity()), hi(dims, -std::numeric_limits<float>::infinity());
+  for (size_t r = 0; r < n; ++r)
+    for (size_t d = 0; d < dims; ++d) lo[d] = std::min(lo[d], rows[r * dims + d]), hi[d] = std::max(hi[d], rows[r * dims + d]);
+  s.sq8_lo = lo;
+  s.sq8_step.resize(dims);
+  for (size_t d = 0; d < dims; ++d) s.sq8_step[d] = (hi[d] - lo[d]) / sq8_levels;
+  s.sq8.resize(n * dims);
+#pragma omp parallel for schedule(static)
+  for (size_t rec = 0; rec < n; ++rec)
+    for (size_t d = 0; d < dims; ++d) {
+      const float step = s.sq8_step[d], x = rows[size_t(s.ids[rec]) * dims + d];
+      s.sq8[rec * dims + d] = step > 0 ? uint8_t(std::clamp(std::rint((x - lo[d]) / step), 0.0f, sq8_levels)) : 0;
+    }
+}
+}  // namespace tq::hyperhull

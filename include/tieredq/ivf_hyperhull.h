@@ -21,6 +21,10 @@
 namespace tq {
 // Rows the final rerank reads: per-dimension min/max uint8 (dimensions bytes per row) or binary16 (2x).
 enum class IVFHyperHullFinal : uint32_t { sq8 = 0, fp16 = 1 };
+// How the build keeps the rows' PCA projections (rows x pca_dims) between stages: held as float32 or float16, or
+// not held and re-projected by each stage (stream: lowest RAM, costs projections in proportion to dimensions).
+// fp16 and stream yield a slightly different, equivalent partition.
+enum class IVFHyperHullProjections : uint32_t { fp32 = 0, fp16 = 1, stream = 2 };
 
 // Search widths; IVFHyperHullIndex::search_params(effort) derives them from the index's list count.
 struct IVFHyperHullSearch {
@@ -51,10 +55,13 @@ struct IVFHyperHullConfig {
   double coarse_epochs = 2.5;
   double fine_epochs = 2.5;
   uint64_t seed = 42;
+  // Unset: stream when dimensions <= 2 x pca_dims (re-projecting is cheap), else fp16. Build-only (not serialized).
+  std::optional<IVFHyperHullProjections> projections;
 
   // The power of two nearest sqrt(rows), at least 16 and at most rows (256 at 100K, 1024 at 1M rows).
   static uint32_t automatic_lists(size_t rows);
   uint32_t resolved_pca_dims() const;
+  IVFHyperHullProjections resolved_projections() const;
   // Self-search widths of the graph build for an index of `lists` coarse lists.
   static IVFHyperHullSearch automatic_graph_search(uint32_t lists);
   void validate() const;

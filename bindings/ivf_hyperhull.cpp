@@ -19,6 +19,12 @@ tq::IVFHyperHullFinal parse_final(const std::string& name) {
   if (name == "fp16") return tq::IVFHyperHullFinal::fp16;
   throw std::invalid_argument("final must be 'sq8' or 'fp16'");
 }
+tq::IVFHyperHullProjections parse_projections(const std::string& name) {
+  if (name == "fp32") return tq::IVFHyperHullProjections::fp32;
+  if (name == "fp16") return tq::IVFHyperHullProjections::fp16;
+  if (name == "stream") return tq::IVFHyperHullProjections::stream;
+  throw std::invalid_argument("projections must be 'fp32', 'fp16' or 'stream'");
+}
 tq::TieredQKernel parse_kernel(const std::string& name) {
   if (name == "automatic") return tq::TieredQKernel::automatic;
   if (name == "scalar") return tq::TieredQKernel::scalar;
@@ -40,7 +46,8 @@ class PythonIVFHyperHullIndex {
 
   static PythonIVFHyperHullIndex build(Matrix rows, std::optional<uint32_t> coarse_lists, uint32_t fine_per_coarse,
                                        std::optional<uint32_t> pca_dims, uint32_t coarse_dims,
-                                       const std::string& final_stage, uint32_t graph_k, float gamma, uint64_t seed) {
+                                       const std::string& final_stage, uint32_t graph_k, float gamma, uint64_t seed,
+                                       const std::optional<std::string>& projections) {
     tq::IVFHyperHullConfig config;
     config.dimensions = uint32_t(rows.shape(1));
     config.coarse_lists = coarse_lists.value_or(0);
@@ -51,6 +58,7 @@ class PythonIVFHyperHullIndex {
     config.graph_k = graph_k;
     config.gamma = gamma;
     config.seed = seed;
+    if (projections) config.projections = parse_projections(*projections);
     nb::gil_scoped_release release;
     return PythonIVFHyperHullIndex(tq::IVFHyperHullIndex::build(config, rows.data(), rows.shape(0)));
   }
@@ -118,10 +126,14 @@ void bind_ivf_hyperhull(nb::module_& module) {
                   "coarse_lists"_a = nb::none(), "fine_per_coarse"_a = defaults.fine_per_coarse,
                   "pca_dims"_a = nb::none(), "coarse_dims"_a = defaults.coarse_dims, "final"_a = "sq8",
                   "graph_k"_a = defaults.graph_k, "gamma"_a = defaults.gamma, "seed"_a = defaults.seed,
+                  "projections"_a = nb::none(),
                   "Builds over float32 rows (rows x dimensions); row i is answered as id i. coarse_lists None: the\n"
                   "power of two nearest sqrt(rows). pca_dims None: min(256, dimensions rounded up to 64), at least\n"
                   "128. final 'sq8' (dimensions bytes per row) or 'fp16'. graph_k 0 skips the graph (several times\n"
-                  "faster builds, slower searches at equal recall).")
+                  "faster builds, slower searches at equal recall). projections: how the build keeps the rows' PCA\n"
+                  "projections, 'fp32', 'fp16' (half the RAM) or 'stream' (re-projected per stage, lowest RAM); fp16\n"
+                  "and stream give a slightly different partition. None: 'stream' when dimensions <= 2 x pca_dims,\n"
+                  "else 'fp16'.")
       .def_static("deserialize", &PythonIVFHyperHullIndex::deserialize, "data"_a,
                   "Index from serialize() bytes (checksummed).")
       .def("serialize", &PythonIVFHyperHullIndex::serialize)

@@ -191,7 +191,7 @@ for 0.002-0.004 recall@15. NN-descent (pynndescent, rinnd) is still faster: 1.7x
 #### IVFHyperHullIndex: PCA-space IVF with sketch scoring
 
 `IVFHyperHullIndex.build(rows, *, coarse_lists=None, fine_per_coarse=32, pca_dims=None, coarse_dims=64, final="sq8",
-graph_k=16, gamma=0.5, seed=42)` is the production path of
+graph_k=16, gamma=0.5, seed=42, projections=None)` is the production path of
 [`ann-prototypes/hyperhull-ivf`](ann-prototypes/hyperhull-ivf/CLAUDE.md) (#55/#67), and does not use the TieredQ codec:
 
 - Projects rows onto their top PCA dimensions (`pca_dims` defaults to the input width rounded up to 64, clamped to
@@ -209,6 +209,18 @@ those stored rows; normalize rows and queries for cosine.
 `refine`, `hops`, `expand_from`, `expand_k`, `expand_exact`). `search_params(effort)` shows the widths an effort uses.
 `graph_k=0` skips the graph: builds are several times faster, but searches are slower at equal recall. The index is
 immutable once built, and `serialize()` / `IVFHyperHullIndex.deserialize(bytes)` save and load it.
+
+`projections` sets how the build keeps every row's PCA projection (rows × `pca_dims`) between its stages:
+`"fp32"`, `"fp16"` (half the memory, converted back per stage at almost no cost), or `"stream"` (not held: each stage
+re-projects the rows it needs, at a cost that grows with `dimensions`). `fp16` and `stream` give a slightly different
+partition with equal recall across seeds. `None` picks `"stream"` when `dimensions` ≤ 2 × `pca_dims` and `"fp16"`
+above. Build RAM above the input and build time (8 threads, graph on / off, A-B-A' runs on a laptop i7-8550U):
+
+| 100K rows | `fp32` | `fp16` | `stream` | FAISS IVF-PQ fast-scan + Refine(SQ8) |
+|---|---|---|---|---|
+| DBpedia × 1536 (default: fp16) | 337–342 / 311–318 MB, 2.4–2.7 / 1.6–2.1 s | 293–297 / 281–285 MB, 2.7–2.8 / 1.8–1.9 s | 262–268 / 248–258 MB, 3.9 / 2.7–3.0 s | 540–553 MB, 3.7–4.7 s |
+| DBpedia truncated to 512 (default: stream) | | 192 / 179–180 MB, 1.6 / 0.8–0.9 s | 151–155 / 146–147 MB, 1.8 / 1.0 s | |
+| SIFT × 128 (default: stream) | 130 / 103–105 MB, 0.9 / 0.3–0.4 s | | 85 / 66 MB, 1.0 / 0.3–0.5 s | 96–97 MB, 0.6 s |
 
 On DBpedia 100K × 1536 at 256 lists (FP16 final, one core), recall@10 is 0.918 / 0.953 / 0.973 / 0.987 at effort
 0.5 / 1 / 2 / 4. That matches the prototype at the same widths, with instructions per query within 2% of it (415 k at
