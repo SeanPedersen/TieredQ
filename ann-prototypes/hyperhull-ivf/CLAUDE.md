@@ -549,6 +549,79 @@ Parity on DBpedia-100k (256 lists, FP16 final, 1 core, same widths):
 `effort` 1 equals the tuned 0.95 target (32 / 80 / 20 / 140, 1 hop 16 / 8).
 
 Not ported yet:
-- `stream_z` (low build RAM).
 - fp16 input.
-- Graph reprojection.
+(`stream_z` and graph reprojection: ported as `projections`, see "Library build RAM" below.)
+
+### Library defaults vs FAISS at an equal final store (2026-12-01, DBpedia-100k, 256 lists, 1 pinned core, quiet host)
+
+Setup:
+- Script `hh_bench/fair_faiss.py`, log `hh_bench/fair_faiss.log`; run order A-B-A'.
+- HyperHull is at its defaults (SQ8 final, graph_k 16).
+- FAISS is `IVF256,PQ192x4fs,Refine(SQ8)`, best of an nprobe 4-64 × k_factor 2-16 grid.
+
+Results (HyperHull values are the mean of A and A'):
+
+| recall@10 | HyperHull | FAISS PQ+Refine(SQ8) | speedup |
+|---|---|---|---|
+| 0.95 | 0.9494 @ 61 us | 0.9520 @ 113 us | 1.8x |
+| 0.97 | 0.9688 @ 85 us | 0.9662 @ 157 us | 1.8x |
+| 0.98 | 0.9788 @ 106 us | 0.9768 @ 175 us | 1.7x |
+| 0.987 | 0.9868 @ 162 us | 0.9812 @ 214 us (grid edge) | |
+
+Cost per index:
+
+| | B/row | build | build peak RSS |
+|---|---|---|---|
+| HyperHull | 1,780 | 2.5 s | 1,570 MB |
+| FAISS PQ+Refine(SQ8) | 1,661 | 3.7 s | 1,182 MB |
+
+- Refine(Flat) at 6,268 B/row gives no recall over Refine(SQ8) at this range.
+- IVF-SQ8 without refine is 6-30x slower (0.946 at 1.4 ms).
+
+Open issues:
+- HyperHull's effort curve flattens near 0.987: rerank grows only with sqrt(effort). The prototype reached 0.992 with
+  wider rerank, so retune effort above ~3.
+- Build RSS is +390 MB from holding z plus the graph build buffers; port `stream_z`.
+
+### Library build RAM: projections modes + graph scratch (2026-12-01, DBpedia/SIFT-100k, local 8 thr, uncommitted)
+
+Scripts in playground `hh_bench/`: `build_ram.py` (overhead = VmHWM after `clear_refs` minus RSS before the build),
+`serialize_hash.py` (bit-identity), `recall_stream.py` (recall@10 at effort 1/2/4 across seeds),
+`stream_timing.sh` (A-B-A', waits for load < 1.5), logs `stream_timing.log` / `stream_timing2.log`.
+
+- **The brief's fine-stage RSS jump (764-867 MB at 8 thr) did not reproduce.** Committed build 5997696: 320 MB no
+  graph / 345 MB graph over 6 runs; 1 thread 294 MB; one malloc arena -5 MB; `glibc.malloc.hugetlb=1` no change.
+  Thread arenas cost ~5-25 MB here. No `malloc_trim` added.
+- **Streaming** (now `projections = stream`; not serialized). Without z: coarse sample projected once and held (re-projecting it per
+  e-means batch cost +0.4-1 s at 1536-d), assignment per slab (~16 MB centred rows) filling outside2, each list
+  re-projected inside the fine loop (512-row slabs per thread) with per-cell sum(z) / per-list sum(z^2) in fp64,
+  sketch grid from those sums, records re-projected in record order for the codes, graph self-search routes gathered
+  input rows (`QueryEngine::route`). Files: `src/ivf_hyperhull_projector.h`, encoding split into
+  `src/ivf_hyperhull_encode.cpp` + `src/ivf_hyperhull_build.h`.
+- **Graph merge:** reverse edges are 4 B positions (8 B only if rows x (k+1) >= 2^32), each record's edges are merged
+  into its own candidate slots, then compacted to n x k in place.
+- **Non-stream path bit-identical** (serialize sha256 of graph+SQ8 / no graph / graph+FP16 at DBpedia-100k, 8 thr).
+  Builds are deterministic per thread count only (3 threads give other hashes, before and after).
+- Recall@10 effort 1/2/4, means over seeds 42/1/2, held -> stream: DBpedia 0.9523/0.9702/0.9837 -> 0.9516/0.9717/0.9837;
+  SIFT 0.9665/0.9795/0.9875 -> 0.9679/0.9800/0.9879 (seed spread ~0.005 at effort 1).
+
+| 100k, overhead MB / build s (graph, no graph) | fp32 (held z) | stream | FAISS PQ+Refine(SQ8) |
+|---|---|---|---|
+| DBpedia-1536 | 337-341 / 311-318, 2.6-2.7 / 1.8-1.9 s | 262-268 / 248-258, 3.9 / 2.7-3.0 s | 540-553, 3.7-4.7 s |
+| SIFT-128 | 130 / 103-105, 0.9 / 0.3-0.4 s | 85 / 66, 1.0 / 0.3-0.5 s | 96-97, 0.6 s |
+
+- Streaming is free at 128-d and costs ~+1 s (+50-60%) at 1536-d for -20% RAM (every row is re-projected 3 more
+  times).
+- **`stream_build` became `IVFHyperHullConfig::projections`** (`IVFHyperHullProjections` fp32 / fp16 / stream; Python
+  `projections=None|"fp32"|"fp16"|"stream"`). fp16 holds z as float16 (`HeldProjections` in
+  `src/ivf_hyperhull_projector.h`, F16C decode per stage) and derives the sketch grid from per-cell sums like stream.
+  **Default (unset): stream at dimensions <= 2 x pca_dims, else fp16.** fp32 stays bit-identical to 5997696.
+- Quiet A-B (`hh_bench/projections_timing.sh`, log `projections_timing.log`), overhead graph / no graph, build s:
+  1536-d fp32 340-342 / 315-317 MB, 2.4-2.7 / 1.6-2.1 s; fp16 293-297 / 284-285 MB, 2.7-2.8 / 1.8-1.9 s (free).
+  512-d (DBpedia truncated, the auto boundary): fp16 192 / 179-180 MB, 1.6 / 0.8-0.9 s; stream 151-155 / 146-147 MB,
+  1.8 / 1.0 s (+0.1-0.2 s for -35 MB), so the boundary stays at 2 x pca_dims.
+- Recall@10 DBpedia-20k subset, effort 1/2/4, means over seeds 42/1/2: fp32 0.9557/0.9773/0.9894, fp16
+  0.9549/0.9783/0.9895, stream 0.9557/0.9771/0.9891 (`hh_bench/recall_stream.py`).
+- Stream peak at 1536-d is now set by PCA (sample 32,768 x 1536 x 4 B = 201 MB; stage peak 242 MB) and encode
+  (SQ8 store 150 MB + sketches). Next lever there: accumulate the PCA scatter slab by slab (stream path only), or
+  hold z as fp16 (half of z, no re-projection).
