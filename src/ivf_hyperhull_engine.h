@@ -37,7 +37,7 @@ class QueryEngine {
   float cell_score(uint32_t pos);  // full fine score of a cell, computed once per query
   void prepare_nav(const float* z, float resid);
   float score_nav(uint32_t rec) const;
-  void prepare_final(const float* query);
+  void prepare_final(size_t slot, const float* query);
   float score_final_fast(const float* query, uint32_t rec) const;
   float score_final_exact(const float* query, uint32_t rec) const;
   void append_final(const float* query, const uint32_t* records, size_t count, bool use_nav);
@@ -49,9 +49,13 @@ class QueryEngine {
   const Kernels& kernels_;
   const float* input_rows_;
   bool nav_only_, skip_exact_;
-  size_t tail_blocks_, suffix_bytes_, nav_blocks_, nav_bytes_;
+  size_t tail_blocks_, suffix_bytes_, nav_blocks_, nav_bytes_, tq_stride_;
   // Routed block.
   std::vector<float> z_, resid_, coarse_;
+  std::vector<TieredQQuery> tq_queries_;
+  TieredQQuery tq_single_;
+  const TieredQQuery* tq_query_ = nullptr;
+  float tq_dist_offset_ = 0, tq_dist_scale_ = 1;
   // Per-query state.
   std::vector<int8_t> fine_w_, sketch_w_, nav_w_;
   std::vector<int16_t> sq8_w_;

@@ -40,6 +40,6 @@ void set_nav_grid(IVFHyperHullIndex::State& s, const std::vector<double>& sum, c
 // (record_order) or all rows in input order; outside2 is by input row. Also encodes nav_q4 when allocated.
 void encode_sketches(IVFHyperHullIndex::State& s, size_t first, size_t count, const float* z, bool record_order,
                      const float* outside2, const std::vector<float>& decoded);
-// SQ8 (per-dimension min/max) or FP16 rows in record order.
+// SQ8 (per-dimension min/max), FP16, or TieredQ rows in record order.
 void encode_final(IVFHyperHullIndex::State& s, const float* rows);
 }  // namespace tq::hyperhull

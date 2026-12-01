@@ -3,6 +3,7 @@
 #include "ivf_hyperhull_state.h"
 #include "tieredq_blas_threads.h"
 #include "tieredq_io.h"
+#include "tieredq_layout.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -16,7 +17,7 @@ namespace {
 namespace tqd = tieredq_detail;
 using State = IVFHyperHullIndex::State;
 constexpr char magic[8] = {'T', 'Q', 'H', 'H', 'I', 'V', 'F', '1'};
-constexpr uint32_t format_version = 2;
+constexpr uint32_t format_version = 3;
 
 template <class V> size_t bytes_of(const V& values) { return values.size() * sizeof(typename V::value_type); }
 
@@ -56,6 +57,18 @@ void check_index(const State& s) {
   }
   for (const uint32_t neighbour : s.graph)
     if (neighbour >= n) tqd::bad("IVFHyperHullIndex: invalid graph edge");
+  if (s.config.final_stage == IVFHyperHullFinal::tieredq) {
+    if (!s.tq_codec) tqd::bad("IVFHyperHullIndex: missing TieredQ codec");
+    const size_t stride = s.tq_codec->bytes_per_vector(), cb = s.tq_codec->code_bytes();
+    const uint32_t centroids = s.tq_codec->config().num_centroids;
+    if (s.tq_codes.size() != tqd::product(n, stride)) tqd::bad("IVFHyperHullIndex: TieredQ codes size mismatch");
+    const tqd::Layout layout{cb};
+    for (size_t rec = 0; rec < n; ++rec) {
+      const uint8_t* doc = s.tq_codes.data() + rec * stride;
+      if (doc[cb] >= centroids) tqd::bad("IVFHyperHullIndex: invalid TieredQ centroid id");
+      layout.validate_payload(doc);
+    }
+  }
 }
 
 void check_search(const IVFHyperHullSearch& p) {
@@ -150,14 +163,17 @@ IVFHyperHullBuildStats IVFHyperHullIndex::build_stats() const { return state_->s
 
 size_t IVFHyperHullIndex::storage_bytes() const {
   const State& s = *state_;
-  return bytes_of(s.mean) + bytes_of(s.basis) + bytes_of(s.basis_offset) + bytes_of(s.coarse) +
-         bytes_of(s.coarse_norm) + bytes_of(s.fine_lo) + bytes_of(s.fine_step) + bytes_of(s.sketch_lo) +
-         bytes_of(s.sketch_step) + bytes_of(s.fine_hi) + bytes_of(s.fine_suffix) + bytes_of(s.fine_bias) +
-         bytes_of(s.fine_hi_bias) + bytes_of(s.record_offsets) + bytes_of(s.sketch_hi) + bytes_of(s.sketch_suffix) +
-         bytes_of(s.sketch_hi_terms) + bytes_of(s.sketch_full_terms) + bytes_of(s.record_cell) + bytes_of(s.ids) +
-         bytes_of(s.sq8) + bytes_of(s.sq8_lo) + bytes_of(s.sq8_step) + bytes_of(s.sq8_norm2) + bytes_of(s.fp16) +
-         bytes_of(s.nav_lo) + bytes_of(s.nav_step) + bytes_of(s.nav_terms) + bytes_of(s.nav_q4) +
-         bytes_of(s.graph_offsets) + bytes_of(s.graph);
+  size_t total = bytes_of(s.mean) + bytes_of(s.basis) + bytes_of(s.basis_offset) + bytes_of(s.coarse) +
+                 bytes_of(s.coarse_norm) + bytes_of(s.fine_lo) + bytes_of(s.fine_step) + bytes_of(s.sketch_lo) +
+                 bytes_of(s.sketch_step) + bytes_of(s.fine_hi) + bytes_of(s.fine_suffix) + bytes_of(s.fine_bias) +
+                 bytes_of(s.fine_hi_bias) + bytes_of(s.record_offsets) + bytes_of(s.sketch_hi) +
+                 bytes_of(s.sketch_suffix) + bytes_of(s.sketch_hi_terms) + bytes_of(s.sketch_full_terms) +
+                 bytes_of(s.record_cell) + bytes_of(s.ids) + bytes_of(s.sq8) + bytes_of(s.sq8_lo) +
+                 bytes_of(s.sq8_step) + bytes_of(s.sq8_norm2) + bytes_of(s.fp16) + bytes_of(s.nav_lo) +
+                 bytes_of(s.nav_step) + bytes_of(s.nav_terms) + bytes_of(s.nav_q4) + bytes_of(s.graph_offsets) +
+                 bytes_of(s.graph);
+  if (s.tq_codec) total += s.tq_codec->memory_bytes() + bytes_of(s.tq_codes);
+  return total;
 }
 
 std::vector<uint8_t> IVFHyperHullIndex::serialize() const {
@@ -173,6 +189,8 @@ std::vector<uint8_t> IVFHyperHullIndex::serialize() const {
   out.u64(std::bit_cast<uint64_t>(c.coarse_epochs));
   out.u64(std::bit_cast<uint64_t>(c.fine_epochs));
   out.u64(c.seed);
+  out.u32(c.final_code_bits);
+  out.u32(uint32_t(c.final_metric));
   out.u64(s.rows);
   out.u32(s.graph_k);
   for (const auto* v : {&s.mean, &s.basis, &s.basis_offset, &s.coarse, &s.coarse_norm, &s.fine_lo, &s.fine_step,
@@ -184,6 +202,14 @@ std::vector<uint8_t> IVFHyperHullIndex::serialize() const {
     write_array(out, *v);
   for (const auto* v : {&s.record_offsets, &s.record_cell, &s.ids, &s.graph_offsets, &s.graph}) write_array(out, *v);
   write_array(out, s.fp16);
+  if (c.final_stage == IVFHyperHullFinal::tieredq) {
+    const auto codec_bytes = s.tq_codec->serialize();
+    write_array(out, codec_bytes);
+    write_array(out, s.tq_codes);
+  } else {
+    out.u64(0);
+    out.u64(0);
+  }
   out.u64(tqd::checksum(out.data.data(), out.data.size()));
   return std::move(out.data);
 }
@@ -198,7 +224,7 @@ IVFHyperHullIndex IVFHyperHullIndex::deserialize(const std::vector<uint8_t>& byt
   if (stored != tqd::checksum(bytes.data(), body)) tqd::bad("IVFHyperHullIndex: checksum mismatch");
   tqd::Reader in{bytes, sizeof(magic)};
   const uint32_t version = in.u32();
-  if (version != 1 && version != format_version) tqd::bad("IVFHyperHullIndex: unsupported format version");
+  if (version < 1 || version > format_version) tqd::bad("IVFHyperHullIndex: unsupported format version");
   auto s = std::make_unique<State>();
   IVFHyperHullConfig& c = s->config;
   c.dimensions = in.u32();
@@ -214,6 +240,14 @@ IVFHyperHullIndex IVFHyperHullIndex::deserialize(const std::vector<uint8_t>& byt
   c.coarse_epochs = std::bit_cast<double>(in.u64());
   c.fine_epochs = std::bit_cast<double>(in.u64());
   c.seed = in.u64();
+  if (version >= 3) {
+    c.final_code_bits = in.u32();
+    c.final_metric = TieredQMetric(in.u32());
+  } else {
+    c.final_code_bits = 0;
+    c.final_metric = TieredQMetric::l2;
+    if (c.final_stage == IVFHyperHullFinal::tieredq) tqd::bad("IVFHyperHullIndex: tieredq requires format version 3");
+  }
   c.validate();
   s->rows = in.u64();
   s->graph_k = in.u32();
@@ -226,6 +260,8 @@ IVFHyperHullIndex IVFHyperHullIndex::deserialize(const std::vector<uint8_t>& byt
     tqd::bad("IVFHyperHullIndex: invalid header");
   const size_t n = s->rows, dims = c.dimensions, pca = s->pca_dims, fines = s->fines();
   const bool sq8 = c.final_stage == IVFHyperHullFinal::sq8;
+  const bool fp16 = c.final_stage == IVFHyperHullFinal::fp16;
+  const bool is_tq = c.final_stage == IVFHyperHullFinal::tieredq;
   const size_t sq8_dims = sq8 ? dims : 0, suffix = hyperhull::suffix_bytes(pca);
   s->mean = read_floats(in, dims);
   s->basis = read_floats(in, tqd::product(pca, dims));
@@ -270,7 +306,23 @@ IVFHyperHullIndex IVFHyperHullIndex::deserialize(const std::vector<uint8_t>& byt
       for (size_t r = 0; r <= n; ++r) s->graph_offsets[r] = uint32_t(r * s->graph_k);
     }
   }
-  s->fp16 = read_array<hyperhull::LineVector<uint16_t>>(in, sq8 ? 0 : tqd::product(n, dims));
+  s->fp16 = read_array<hyperhull::LineVector<uint16_t>>(in, fp16 ? tqd::product(n, dims) : 0);
+  if (version >= 3) {
+    if (is_tq) {
+      const uint64_t codec_len = in.u64();
+      if (codec_len == 0 || codec_len > in.remaining()) tqd::bad("IVFHyperHullIndex: invalid TieredQ codec length");
+      std::vector<uint8_t> codec_bytes(static_cast<size_t>(codec_len));
+      in.bytes(codec_bytes.data(), codec_bytes.size());
+      s->tq_codec = TieredQ::deserialize(codec_bytes);
+      if (s->tq_codec->config().dimensions != dims || s->tq_codec->config().metric != c.final_metric ||
+          s->tq_codec->fast_prefix_bits() != 0)
+        tqd::bad("IVFHyperHullIndex: TieredQ codec mismatch");
+      hyperhull::prepare_tq_serving(*s);
+      s->tq_codes = read_array<hyperhull::LineVector<uint8_t>>(in, tqd::product(n, s->tq_codec->bytes_per_vector()));
+    } else {
+      if (in.u64() != 0 || in.u64() != 0) tqd::bad("IVFHyperHullIndex: unexpected TieredQ payload");
+    }
+  }
   if (version == 1 && sq8) {
     s->sq8_norm2.resize(n);
 #pragma omp parallel for schedule(static)

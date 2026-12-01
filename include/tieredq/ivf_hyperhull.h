@@ -1,5 +1,5 @@
 // IVFHyperHullIndex: a two-level IVF over PCA space, searched through quantized cell "hulls" and member sketches,
-// with an SQ8 or FP16 final rerank (the production path of ann-prototypes/hyperhull-ivf, #55/#67).
+// with an SQ8, FP16, or TieredQ final rerank (the production path of ann-prototypes/hyperhull-ivf, #55/#67).
 //
 // Build: PCA basis (pca_dims, zero-padded past the input width) from a seeded sample; coarse lists by e-means in PCA
 // space; fine cells by e-means inside each list; 4-bit Gaussian-clipped codes of every fine centroid and of every row's
@@ -8,8 +8,9 @@
 // Search per query: project, rank coarse lists on the first coarse_dims PCA dims, rank the shortlisted lists' fine cells
 // (MSB pass, then exact 4-bit for the best), scan the selected cells' sketches (MSB pass, then exact 4-bit for the best
 // `refine`), rerank the best `rerank` with the final store, optionally expand graph neighbours of the best results.
-// L2 only (normalize rows and queries for cosine); scores are -|q - x|^2 from the final store (larger is better).
-// Uses TieredQ's e-means trainer and BLAS assignment, not the TieredQ codec.
+// L2 routing (normalize rows and queries for cosine); scores are -|q - x|^2 from the final store (larger is better;
+// with final_stage == tieredq and final_metric cosine/inner_product, scores are 2 * sim - 2, matching -|q - x|^2 on
+// unit-normalized vectors).
 #pragma once
 #include "tieredq/tieredq.h"
 #include <cstddef>
@@ -19,8 +20,9 @@
 #include <vector>
 
 namespace tq {
-// Rows the final rerank reads: per-dimension min/max uint8 (dimensions bytes per row) or binary16 (2x).
-enum class IVFHyperHullFinal : uint32_t { sq8 = 0, fp16 = 1 };
+// Rows the final rerank reads: per-dimension min/max uint8 (dimensions bytes per row), binary16 (2x), or compact
+// TieredQ codes (final_code_bits / 8 + 5 bytes per row).
+enum class IVFHyperHullFinal : uint32_t { sq8 = 0, fp16 = 1, tieredq = 2 };
 // How the build keeps the rows' PCA projections (rows x pca_dims) between stages: held as float32 or float16, or
 // not held and re-projected by each stage (stream: lowest RAM, costs projections in proportion to dimensions).
 // fp16 and stream yield a slightly different, equivalent partition.
@@ -48,6 +50,8 @@ struct IVFHyperHullConfig {
                                  // (PCA dims past the input width are zero)
   uint32_t coarse_dims = 64;     // leading PCA dims that rank coarse lists; even, at most pca_dims
   IVFHyperHullFinal final_stage = IVFHyperHullFinal::sq8;
+  uint32_t final_code_bits = 0;  // tieredq final bit budget (0: 2 * dimensions); ignored for sq8 / fp16
+  TieredQMetric final_metric = TieredQMetric::l2;  // tieredq final metric (l2 preserves -|q-x|^2; cosine/ip for unit norm)
   uint32_t graph_k = 24;         // max RNG graph degree per row; 0 builds no graph (pure IVF, faster builds)
   std::optional<IVFHyperHullSearch> graph_search;  // unset: automatic_graph_search(lists)
   float gamma = 0.5f;            // weight of the energy outside the PCA subspace in sketch scores
@@ -62,6 +66,7 @@ struct IVFHyperHullConfig {
   // The power of two nearest sqrt(rows), at least 16 and at most rows (256 at 100K, 1024 at 1M rows).
   static uint32_t automatic_lists(size_t rows);
   uint32_t resolved_pca_dims() const;
+  uint32_t resolved_final_code_bits() const;
   IVFHyperHullProjections resolved_projections() const;
   // Self-search widths of the graph build for an index of `lists` coarse lists.
   static IVFHyperHullSearch automatic_graph_search(uint32_t lists);

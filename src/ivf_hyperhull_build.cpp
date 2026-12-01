@@ -292,8 +292,11 @@ std::unique_ptr<State> build_state(const IVFHyperHullConfig& config, const float
   config.validate();
   if (!rows || count == 0) throw std::invalid_argument("IVFHyperHullIndex: build needs rows");
   if (count >= (size_t{1} << 31)) throw std::invalid_argument("IVFHyperHullIndex: at most 2^31 - 1 rows");
+  if (config.final_stage == IVFHyperHullFinal::tieredq && count < 2)
+    throw std::invalid_argument("IVFHyperHullIndex: tieredq final stage needs at least 2 rows");
   auto s = std::make_unique<State>();
   s->config = config;
+  if (config.final_stage == IVFHyperHullFinal::tieredq) s->config.final_code_bits = config.resolved_final_code_bits();
   s->rows = count;
   s->lists = config.coarse_lists ? config.coarse_lists : IVFHyperHullConfig::automatic_lists(count);
   if (s->lists > count) throw std::invalid_argument("IVFHyperHullIndex: coarse_lists exceeds the row count");
@@ -394,6 +397,10 @@ uint32_t IVFHyperHullConfig::resolved_pca_dims() const {
   return std::clamp((dimensions + align - 1) / align * align, min_dims, max_auto);
 }
 
+uint32_t IVFHyperHullConfig::resolved_final_code_bits() const {
+  return final_code_bits ? final_code_bits : 2 * dimensions;
+}
+
 IVFHyperHullSearch IVFHyperHullConfig::automatic_graph_search(uint32_t lists) {
   // Compact MSB-only self-search supplying ~48-64 candidates per record for RNG pruning (32/64/48/0 at 1024 lists).
   IVFHyperHullSearch p;
@@ -416,7 +423,16 @@ void IVFHyperHullConfig::validate() const {
   if (!(gamma >= 0.0f) || !std::isfinite(gamma)) fail("gamma must be finite and non-negative");
   if (pca_sample == 0 || sample_rows_per_list == 0) fail("sample sizes must be positive");
   if (!(coarse_epochs > 0) || !(fine_epochs > 0)) fail("epochs must be positive");
-  if (final_stage != IVFHyperHullFinal::sq8 && final_stage != IVFHyperHullFinal::fp16) fail("unknown final stage");
+  if (final_stage != IVFHyperHullFinal::sq8 && final_stage != IVFHyperHullFinal::fp16 &&
+      final_stage != IVFHyperHullFinal::tieredq)
+    fail("unknown final stage");
+  if (final_metric != TieredQMetric::l2 && final_metric != TieredQMetric::cosine &&
+      final_metric != TieredQMetric::inner_product)
+    fail("unknown final metric");
+  if (final_stage == IVFHyperHullFinal::tieredq) {
+    const uint64_t bits = final_code_bits ? uint64_t(final_code_bits) : uint64_t(dimensions) * 2;
+    if (bits == 0 || bits > uint64_t(dimensions) * 8) fail("final_code_bits must be in [1, 8 * dimensions]");
+  }
   if (projections && *projections != IVFHyperHullProjections::fp32 && *projections != IVFHyperHullProjections::fp16 &&
       *projections != IVFHyperHullProjections::stream)
     fail("unknown projections mode");

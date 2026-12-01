@@ -1,12 +1,19 @@
 // IVFHyperHullIndex build, encoding stages (ivf_hyperhull_build.h): fine centroid codes and the chain-ordered cell
-// layout, bit-plane residual sketches of the rows with their score terms, and the SQ8 / FP16 final store.
+// layout, bit-plane residual sketches of the rows with their score terms, and the SQ8 / FP16 / TieredQ final store.
 #include "ivf_hyperhull_build.h"
+#include "tieredq_encode.h"
 #include "tieredq_layout.h"
+#include "training_rng.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <numeric>
 #include <omp.h>
+
+namespace tq::tieredq_detail {
+void TieredQAccess::release_encoder(TieredQ& c) { c.encoder_ = std::make_shared<LazyEncoder>(); }
+}  // namespace tq::tieredq_detail
 
 namespace tq::hyperhull {
 namespace {
@@ -320,8 +327,64 @@ void encode_sketches(State& s, size_t first, size_t count, const float* z, bool 
   }
 }
 
+void prepare_tq_serving(State& s) {
+  if (!s.tq_codec) return;
+  tqd::TieredQAccess::release_encoder(*s.tq_codec);
+  tqd::TieredQAccess::compact(*s.tq_codec);
+  tqd::TieredQAccess::warm_gemm_basis(*s.tq_codec);
+  TqPlan plan;
+  plan.code_bytes = s.tq_codec->code_bytes();
+  plan.row_bytes = s.tq_codec->bytes_per_vector();
+  const auto& codec_levels = tqd::TieredQAccess::levels(*s.tq_codec);
+  std::vector<uint32_t> table_offsets(codec_levels.size(), UINT32_MAX);
+  for (const auto& t : s.tq_codec->tiers()) {
+    if (table_offsets[t.bits] == UINT32_MAX) {
+      table_offsets[t.bits] = uint32_t(plan.levels.size());
+      const auto& book = codec_levels[t.bits];
+      plan.levels.insert(plan.levels.end(), book.begin(), book.end());
+    }
+    plan.tiers.push_back({t.bit_offset, t.start, t.dimensions, t.bits, table_offsets[t.bits]});
+  }
+  // Trailing zero pad guarantees 32-float AVX2 register loads for small tables stay in-bounds.
+  plan.levels.resize(plan.levels.size() + 32, 0.0f);
+  s.tq_plan = std::move(plan);
+}
+
 void encode_final(State& s, const float* rows) {
   const size_t dims = s.dimensions(), n = s.rows;
+  if (s.config.final_stage == IVFHyperHullFinal::tieredq) {
+    constexpr size_t tq_sample_limit = 32768;
+    constexpr size_t tq_max_centroids = 256;
+    constexpr size_t encode_slab_bytes = size_t{32} << 20;
+    const size_t sample_n = std::min<size_t>(n, tq_sample_limit);
+    auto picked = tqd::TrainingRng(s.config.seed).choice(n, sample_n);
+    std::sort(picked.begin(), picked.end());
+    std::vector<uint32_t> sample_ids(sample_n);
+    for (size_t i = 0; i < sample_n; ++i) sample_ids[i] = uint32_t(picked[i]);
+
+    TieredQConfig tq_cfg;
+    tq_cfg.dimensions = uint32_t(dims);
+    tq_cfg.code_bits = s.config.resolved_final_code_bits();
+    tq_cfg.num_centroids = uint32_t(std::clamp<size_t>(sample_n / 2, 1, tq_max_centroids));
+    tq_cfg.target_mode = TieredQIndexMode::full;
+    tq_cfg.fine_tiers = false;
+    tq_cfg.metric = s.config.final_metric;
+    s.tq_codec = TieredQ::train_sampled(tq_cfg, rows, n, sample_ids.data(), sample_n, s.config.seed);
+
+    const size_t stride = s.tq_codec->bytes_per_vector();
+    s.tq_codes.resize(n * stride);
+    const size_t slab_rows = std::clamp<size_t>(encode_slab_bytes / (dims * sizeof(float)), 1024, 16384);
+    std::vector<float> slab(std::min(n, slab_rows) * dims);
+    for (size_t first = 0; first < n; first += slab_rows) {
+      const size_t count = std::min(slab_rows, n - first);
+#pragma omp parallel for schedule(static)
+      for (size_t i = 0; i < count; ++i)
+        std::copy_n(rows + size_t(s.ids[first + i]) * dims, dims, slab.data() + i * dims);
+      s.tq_codec->encode(slab.data(), count, s.tq_codes.data() + first * stride);
+    }
+    prepare_tq_serving(s);
+    return;
+  }
   if (s.config.final_stage == IVFHyperHullFinal::fp16) {
     s.fp16.resize(n * dims);
 #pragma omp parallel for schedule(static)

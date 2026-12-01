@@ -16,7 +16,7 @@
 namespace tq {
 namespace tieredq_detail { struct FastFine; class FastRowReader; class StageProfile; struct FastScanCache; struct FastQueryBasis; struct EncoderData; class LazyEncoder;
                            struct TrainingRows;
-                           struct CoarseQuantizer; struct CoarseRouter; struct Writer; }
+                           struct CoarseQuantizer; struct CoarseRouter; struct Writer; struct TieredQAccess; }
 enum class TieredQIndexMode { fast, full };
 enum class TieredQKernel { automatic, scalar, avx2, avx512, neon };
 // Similarity an index serves; scores are always larger-is-better. Cosine normalizes rows and queries. L2 lifts rows
@@ -206,6 +206,7 @@ class TieredQ {
   friend class TieredQFastBlocks;
   friend class TieredQRefinement;
   friend class TieredQNestedIVFIndex;
+  friend struct tieredq_detail::TieredQAccess;
   TieredQ() = default;
   // The fast-scan view of a fine-tier model: the same model serving prefix tiers (none wider than its prefix width,
   // code_bits = their bits) without fine tiers; it shares the model's large arrays, and derived state is rebuilt as

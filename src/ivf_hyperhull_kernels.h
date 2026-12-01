@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
+#include <vector>
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #define TQ_HYPERHULL_X86 1
@@ -32,6 +34,7 @@ struct Kernels {
   float (*l2_nibble_pair)(const float* step, size_t blocks, const uint8_t* a, const uint8_t* b);
   float (*l2_fp16)(const float* query, const uint16_t* row, size_t dims);
   float (*l2_f32)(const float* query, const float* row, size_t dims);
+  float (*tq_score)(const TqPlan& plan, const uint8_t* doc, const TieredQQuery& query);
 };
 
 namespace kernel_detail {
@@ -131,6 +134,29 @@ inline float l2_f32_scalar(const float* query, const float* row, size_t dims) {
   float sum = 0;
   for (size_t i = 0; i < dims; ++i) sum += (query[i] - row[i]) * (query[i] - row[i]);
   return sum;
+}
+inline float tq_score_scalar(const TqPlan& plan, const uint8_t* doc, const TieredQQuery& q) {
+  const float* weights = q.weights.data();
+  const float* levels = plan.levels.data();
+  float dot = 0.0f;
+  for (const auto& t : plan.tiers) {
+    const float* book = levels + t.table_offset;
+    const float* w = weights + t.rank_start;
+    const uint32_t bits = t.bits;
+    const uint32_t mask = (1u << bits) - 1;
+    uint32_t bit = t.bit_offset;
+    for (uint32_t j = 0; j < t.dimensions; ++j) {
+      uint32_t word;
+      std::memcpy(&word, doc + (bit >> 3), sizeof(word));
+      dot += w[j] * book[(word >> (bit & 7)) & mask];
+      bit += bits;
+    }
+  }
+  const size_t cb = plan.code_bytes;
+  const uint8_t cid = doc[cb];
+  const float factor = tieredq_detail::half_decode(uint16_t(doc[cb + 1]) | (uint16_t(doc[cb + 2]) << 8));
+  const float corr = tieredq_detail::half_decode(uint16_t(doc[cb + 3]) | (uint16_t(doc[cb + 4]) << 8));
+  return q.centroid_scores[cid] + q.correction_weights[cid] * corr + factor * dot;
 }
 
 #ifdef TQ_HYPERHULL_X86
@@ -364,6 +390,162 @@ TQ_HYPERHULL_AVX2 inline float l2_f32_avx2(const float* query, const float* row,
   for (; i < dims; ++i) sum += (query[i] - row[i]) * (query[i] - row[i]);
   return sum;
 }
+struct TqPattern8 {
+  alignas(32) uint8_t shuffle[32];
+  alignas(32) uint32_t shift[8];
+};
+inline const TqPattern8* tq_patterns8() {
+  static const auto patterns = [] {
+    std::vector<TqPattern8> out(8 * 9);
+    for (uint32_t start = 0; start < 8; ++start) {
+      for (uint32_t bits = 1; bits <= 8; ++bits) {
+        auto& p = out[start * 9 + bits];
+        for (uint32_t k = 0; k < 8; ++k) {
+          const uint32_t t = start + k * bits;
+          const uint32_t byte = t >> 3;
+          const uint32_t rem = t & 7;
+          const bool second = rem + bits > 8;
+          p.shuffle[4 * k + 0] = uint8_t(byte);
+          p.shuffle[4 * k + 1] = second ? uint8_t(byte + 1) : 0x80;
+          p.shuffle[4 * k + 2] = 0x80;
+          p.shuffle[4 * k + 3] = 0x80;
+          p.shift[k] = rem;
+        }
+      }
+    }
+    return out;
+  }();
+  return patterns.data();
+}
+TQ_HYPERHULL_AVX2 inline __m256i tq_unpack8_u32_avx2(const uint8_t* ptr, __m256i shuf, __m256i shft, __m256i mask) {
+  uint32_t raw;
+  std::memcpy(&raw, ptr, sizeof(raw));
+  const __m256i win = _mm256_set1_epi32(int(raw));
+  const __m256i word = _mm256_shuffle_epi8(win, shuf);
+  return _mm256_and_si256(_mm256_srlv_epi32(word, shft), mask);
+}
+TQ_HYPERHULL_AVX2 inline __m256i tq_unpack8_u64_avx2(const uint8_t* ptr, __m256i shuf, __m256i shft, __m256i mask) {
+  const __m256i win = _mm256_broadcastq_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(ptr)));
+  const __m256i word = _mm256_shuffle_epi8(win, shuf);
+  return _mm256_and_si256(_mm256_srlv_epi32(word, shft), mask);
+}
+TQ_HYPERHULL_AVX2 inline __m256i tq_unpack8_u128_avx2(const uint8_t* ptr, __m256i shuf, __m256i shft, __m256i mask) {
+  const __m256i win = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)));
+  const __m256i word = _mm256_shuffle_epi8(win, shuf);
+  return _mm256_and_si256(_mm256_srlv_epi32(word, shft), mask);
+}
+TQ_HYPERHULL_AVX2 inline float tq_score_avx2(const TqPlan& plan, const uint8_t* doc, const TieredQQuery& q) {
+  const TqPattern8* patterns = tq_patterns8();
+  const float* weights = q.weights.data();
+  const float* levels = plan.levels.data();
+  const size_t row_bytes = plan.row_bytes;
+  __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+  float tail_sum = 0.0f;
+
+  for (const auto& t : plan.tiers) {
+    const float* book = levels + t.table_offset;
+    const float* w = weights + t.rank_start;
+    const uint32_t bits = t.bits;
+    const uint32_t dims = t.dimensions;
+    uint32_t j = 0;
+
+    if (bits >= 1 && bits <= 8) {
+      // Stepping by 8 codes advances by `bits` whole bytes, keeping bit_offset % 8 invariant across the tier.
+      // 8 codes span at most 4 B for bits<=3 (always fits within code+5B metadata), 8 B for bits<=7, 9 B for bits==8.
+      const auto& pat = patterns[(t.bit_offset & 7) * 9 + bits];
+      const __m256i shuf = _mm256_load_si256(reinterpret_cast<const __m256i*>(pat.shuffle));
+      const __m256i shft = _mm256_load_si256(reinterpret_cast<const __m256i*>(pat.shift));
+      const __m256i mask = _mm256_set1_epi32(int((1u << bits) - 1));
+      size_t byte_off = t.bit_offset >> 3;
+
+      if (bits <= 3) {
+        const __m256 tbl0 = _mm256_loadu_ps(book);
+        for (; j + 16 <= dims && byte_off + bits + 4 <= row_bytes; j += 16, byte_off += 2 * bits) {
+          const __m256i c0 = tq_unpack8_u32_avx2(doc + byte_off, shuf, shft, mask);
+          const __m256i c1 = tq_unpack8_u32_avx2(doc + byte_off + bits, shuf, shft, mask);
+          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), _mm256_permutevar8x32_ps(tbl0, c0), acc0);
+          acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j + 8), _mm256_permutevar8x32_ps(tbl0, c1), acc1);
+        }
+        for (; j + 8 <= dims && byte_off + 4 <= row_bytes; j += 8, byte_off += bits) {
+          const __m256i c0 = tq_unpack8_u32_avx2(doc + byte_off, shuf, shft, mask);
+          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), _mm256_permutevar8x32_ps(tbl0, c0), acc0);
+        }
+      } else if (bits == 4) {
+        const __m256 tbl0 = _mm256_loadu_ps(book);
+        const __m256 tbl1 = _mm256_loadu_ps(book + 8);
+        for (; j + 16 <= dims && byte_off + 12 <= row_bytes; j += 16, byte_off += 8) {
+          const __m256i c0 = tq_unpack8_u64_avx2(doc + byte_off, shuf, shft, mask);
+          const __m256i c1 = tq_unpack8_u64_avx2(doc + byte_off + 4, shuf, shft, mask);
+          const __m256 lv0 = _mm256_blendv_ps(_mm256_permutevar8x32_ps(tbl0, c0), _mm256_permutevar8x32_ps(tbl1, c0),
+                                              _mm256_castsi256_ps(_mm256_slli_epi32(c0, 28)));
+          const __m256 lv1 = _mm256_blendv_ps(_mm256_permutevar8x32_ps(tbl0, c1), _mm256_permutevar8x32_ps(tbl1, c1),
+                                              _mm256_castsi256_ps(_mm256_slli_epi32(c1, 28)));
+          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), lv0, acc0);
+          acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j + 8), lv1, acc1);
+        }
+        for (; j + 8 <= dims && byte_off + 8 <= row_bytes; j += 8, byte_off += 4) {
+          const __m256i c0 = tq_unpack8_u64_avx2(doc + byte_off, shuf, shft, mask);
+          const __m256 lv0 = _mm256_blendv_ps(_mm256_permutevar8x32_ps(tbl0, c0), _mm256_permutevar8x32_ps(tbl1, c0),
+                                              _mm256_castsi256_ps(_mm256_slli_epi32(c0, 28)));
+          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), lv0, acc0);
+        }
+      } else if (bits == 5) {
+        const __m256 tbl0 = _mm256_loadu_ps(book);
+        const __m256 tbl1 = _mm256_loadu_ps(book + 8);
+        const __m256 tbl2 = _mm256_loadu_ps(book + 16);
+        const __m256 tbl3 = _mm256_loadu_ps(book + 24);
+        for (; j + 8 <= dims && byte_off + 8 <= row_bytes; j += 8, byte_off += 5) {
+          const __m256i c0 = tq_unpack8_u64_avx2(doc + byte_off, shuf, shft, mask);
+          const __m256 u3 = _mm256_castsi256_ps(_mm256_slli_epi32(c0, 28));
+          const __m256 u4 = _mm256_castsi256_ps(_mm256_slli_epi32(c0, 27));
+          const __m256 lo = _mm256_blendv_ps(_mm256_permutevar8x32_ps(tbl0, c0), _mm256_permutevar8x32_ps(tbl1, c0), u3);
+          const __m256 hi = _mm256_blendv_ps(_mm256_permutevar8x32_ps(tbl2, c0), _mm256_permutevar8x32_ps(tbl3, c0), u3);
+          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), _mm256_blendv_ps(lo, hi, u4), acc0);
+        }
+      } else if (bits <= 7) {
+        for (; j + 16 <= dims && byte_off + bits + 8 <= row_bytes; j += 16, byte_off += 2 * bits) {
+          const __m256i c0 = tq_unpack8_u64_avx2(doc + byte_off, shuf, shft, mask);
+          const __m256i c1 = tq_unpack8_u64_avx2(doc + byte_off + bits, shuf, shft, mask);
+          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), _mm256_i32gather_ps(book, c0, 4), acc0);
+          acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j + 8), _mm256_i32gather_ps(book, c1, 4), acc1);
+        }
+        for (; j + 8 <= dims && byte_off + 8 <= row_bytes; j += 8, byte_off += bits) {
+          const __m256i c0 = tq_unpack8_u64_avx2(doc + byte_off, shuf, shft, mask);
+          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), _mm256_i32gather_ps(book, c0, 4), acc0);
+        }
+      } else {
+        for (; j + 16 <= dims && byte_off + 24 <= row_bytes; j += 16, byte_off += 16) {
+          const __m256i c0 = tq_unpack8_u128_avx2(doc + byte_off, shuf, shft, mask);
+          const __m256i c1 = tq_unpack8_u128_avx2(doc + byte_off + 8, shuf, shft, mask);
+          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), _mm256_i32gather_ps(book, c0, 4), acc0);
+          acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j + 8), _mm256_i32gather_ps(book, c1, 4), acc1);
+        }
+        for (; j + 8 <= dims && byte_off + 16 <= row_bytes; j += 8, byte_off += 8) {
+          const __m256i c0 = tq_unpack8_u128_avx2(doc + byte_off, shuf, shft, mask);
+          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), _mm256_i32gather_ps(book, c0, 4), acc0);
+        }
+      }
+    }
+
+    if (j < dims) {
+      const uint32_t smask = (1u << bits) - 1;
+      uint32_t bit = t.bit_offset + j * bits;
+      for (; j < dims; ++j) {
+        uint32_t word;
+        std::memcpy(&word, doc + (bit >> 3), sizeof(word));
+        tail_sum += w[j] * book[(word >> (bit & 7)) & smask];
+        bit += bits;
+      }
+    }
+  }
+
+  const float dot = hsum_f32(_mm256_add_ps(acc0, acc1)) + tail_sum;
+  const size_t cb = plan.code_bytes;
+  const uint8_t cid = doc[cb];
+  const float factor = _cvtsh_ss(uint16_t(doc[cb + 1]) | (uint16_t(doc[cb + 2]) << 8));
+  const float corr = _cvtsh_ss(uint16_t(doc[cb + 3]) | (uint16_t(doc[cb + 4]) << 8));
+  return q.centroid_scores[cid] + q.correction_weights[cid] * corr + factor * dot;
+}
 inline bool avx2_available() {
   static const bool available = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
                                 __builtin_cpu_supports("f16c");
@@ -376,10 +558,11 @@ inline const Kernels& kernels(TieredQKernel choice) {
   using namespace kernel_detail;
   static const Kernels scalar{plane_rows_scalar, suffix_rows_scalar, plane_scores_scalar, l2_sq8_scalar,
                               dot_u8_i16_scalar, l2_sq8_pair_scalar, nibble_dot_scalar, l2_nibble_pair_scalar,
-                              l2_fp16_scalar, l2_f32_scalar};
+                              l2_fp16_scalar, l2_f32_scalar, tq_score_scalar};
 #ifdef TQ_HYPERHULL_X86
   static const Kernels avx2{plane_rows_avx2, suffix_rows_avx2, plane_scores_avx2, l2_sq8_avx2, dot_u8_i16_avx2,
-                            l2_sq8_pair_avx2, nibble_dot_avx2, l2_nibble_pair_avx2, l2_fp16_avx2, l2_f32_avx2};
+                            l2_sq8_pair_avx2, nibble_dot_avx2, l2_nibble_pair_avx2, l2_fp16_avx2, l2_f32_avx2,
+                            tq_score_avx2};
   if (choice == TieredQKernel::avx2) {
     if (!avx2_available()) throw std::invalid_argument("IVFHyperHullIndex: this CPU lacks AVX2, FMA or F16C");
     return avx2;

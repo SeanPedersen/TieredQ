@@ -39,8 +39,8 @@ QueryEngine::QueryEngine(const IVFHyperHullIndex::State& state, const IVFHyperHu
     : state_(state), params_(params), kernels_(kernels(params.kernel)), input_rows_(input_rows),
       nav_only_(nav_only && state.has_nav()), skip_exact_(skip_exact), tail_blocks_(suffix_blocks(state.pca_dims)),
       suffix_bytes_(hyperhull::suffix_bytes(state.pca_dims)), nav_blocks_(state.nav_blocks()),
-      nav_bytes_(state.nav_bytes()), pos_score_(state.fines()), pos_epoch_(state.fines(), 0),
-      seen_((state.rows + 63) / 64, 0) {}
+      nav_bytes_(state.nav_bytes()), tq_stride_(state.tq_plan.row_bytes), pos_score_(state.fines()),
+      pos_epoch_(state.fines(), 0), seen_((state.rows + 63) / 64, 0) {}
 
 void QueryEngine::route(const float* queries, size_t count) {
   const size_t dims = state_.dimensions(), pca = state_.pca_dims;
@@ -64,6 +64,15 @@ void QueryEngine::route(const float* queries, size_t count) {
     }
   }
   coarse_scores(count);
+  if (!input_rows_ && !nav_only_ && state_.config.final_stage == IVFHyperHullFinal::tieredq) {
+    // Small cosine/ip batches are memory-bandwidth bound on the FP32 GEMM basis; FP16 panels cut traffic 2x.
+    if (count <= 4 && state_.config.final_metric != TieredQMetric::l2)
+      tq_queries_ = state_.tq_codec->query_weights(queries, count);
+    else
+      tq_queries_ = state_.tq_codec->query_weights_gemm(queries, count);
+  } else {
+    tq_queries_.clear();
+  }
 }
 
 void QueryEngine::route_projected(const float* z, const float* outside2, size_t count) {
@@ -71,6 +80,7 @@ void QueryEngine::route_projected(const float* z, const float* outside2, size_t 
   resid_.resize(count);
   for (size_t j = 0; j < count; ++j) resid_[j] = std::sqrt(std::max(outside2[j], 0.0f));
   coarse_scores(count);
+  tq_queries_.clear();
 }
 
 void QueryEngine::coarse_scores(size_t count) {
@@ -228,9 +238,27 @@ float QueryEngine::score_nav(uint32_t rec) const {
   return terms[0] + nav_offset_ + nav_scale_ * float(dot) - nav_resid_weight_ * terms[1];
 }
 
-void QueryEngine::prepare_final(const float* query) {
+void QueryEngine::prepare_final(size_t slot, const float* query) {
   const auto& s = state_;
-  if (!query || input_rows_ || s.config.final_stage != IVFHyperHullFinal::sq8) return;
+  if (!query || input_rows_) return;
+  if (s.config.final_stage == IVFHyperHullFinal::tieredq) {
+    if (slot < tq_queries_.size()) {
+      tq_query_ = &tq_queries_[slot];
+    } else {
+      tq_single_ = s.tq_codec->query_weights(query);
+      tq_query_ = &tq_single_;
+    }
+    if (s.config.final_metric == TieredQMetric::l2) {
+      const auto [scale, offset] = tieredq_detail::TieredQAccess::score_map(*s.tq_codec, query);
+      tq_dist_scale_ = float(scale);
+      tq_dist_offset_ = float(-offset);
+    } else {
+      tq_dist_scale_ = 2.0f;
+      tq_dist_offset_ = 2.0f;
+    }
+    return;
+  }
+  if (s.config.final_stage != IVFHyperHullFinal::sq8) return;
   const size_t dims = s.dimensions();
   centered_.resize(dims);
   sq8_w_.resize(dims);
@@ -260,6 +288,10 @@ float QueryEngine::score_final_fast(const float* query, uint32_t rec) const {
   const auto& s = state_;
   const size_t dims = s.dimensions();
   if (input_rows_) return kernels_.l2_f32(query, input_rows_ + size_t(s.ids[rec]) * dims, dims);
+  if (s.config.final_stage == IVFHyperHullFinal::tieredq) {
+    const float raw = kernels_.tq_score(s.tq_plan, s.tq_codes.data() + size_t(rec) * tq_stride_, *tq_query_);
+    return tq_dist_offset_ - tq_dist_scale_ * raw;
+  }
   if (s.config.final_stage == IVFHyperHullFinal::fp16)
     return kernels_.l2_fp16(query, s.fp16.data() + size_t(rec) * dims, dims);
   const int32_t dot = kernels_.dot_u8_i16(sq8_w_.data(), s.sq8.data() + size_t(rec) * dims, dims);
@@ -270,6 +302,10 @@ float QueryEngine::score_final_exact(const float* query, uint32_t rec) const {
   const auto& s = state_;
   const size_t dims = s.dimensions();
   if (input_rows_) return kernels_.l2_f32(query, input_rows_ + size_t(s.ids[rec]) * dims, dims);
+  if (s.config.final_stage == IVFHyperHullFinal::tieredq) {
+    const float raw = kernels_.tq_score(s.tq_plan, s.tq_codes.data() + size_t(rec) * tq_stride_, *tq_query_);
+    return tq_dist_offset_ - tq_dist_scale_ * raw;
+  }
   if (s.config.final_stage == IVFHyperHullFinal::fp16)
     return kernels_.l2_fp16(query, s.fp16.data() + size_t(rec) * dims, dims);
   return kernels_.l2_sq8(centered_.data(), s.sq8_step.data(), s.sq8.data() + size_t(rec) * dims, dims);
@@ -279,6 +315,7 @@ void QueryEngine::seed_fine_cells(const float* query, bool use_nav) {
   const auto& s = state_;
   const size_t dims = s.dimensions();
   const bool is_sq8 = !use_nav && !input_rows_ && s.config.final_stage == IVFHyperHullFinal::sq8;
+  const bool is_tq = !use_nav && !input_rows_ && s.config.final_stage == IVFHyperHullFinal::tieredq;
   for (const uint32_t pos : fine_sel_) {
     const uint32_t first = s.record_offsets[pos], last = s.record_offsets[pos + 1];
     for (uint32_t rec = first; rec < last; ++rec) {
@@ -287,6 +324,8 @@ void QueryEngine::seed_fine_cells(const float* query, bool use_nav) {
           kernel_detail::prefetch_bytes(s.nav_q4.data() + size_t(rec + final_ahead) * nav_bytes_, nav_bytes_);
         else if (is_sq8)
           kernel_detail::prefetch_bytes(s.sq8.data() + size_t(rec + final_ahead) * dims, dims);
+        else if (is_tq)
+          kernel_detail::prefetch_bytes(s.tq_codes.data() + size_t(rec + final_ahead) * tq_stride_, tq_stride_);
       }
       best_.emplace_back(use_nav ? score_nav(rec) : score_final_fast(query, rec), rec);
     }
@@ -310,6 +349,15 @@ void QueryEngine::append_final(const float* query, const uint32_t* records, size
   if (input_rows_) {
     for (size_t i = 0; i < count; ++i)
       best_.emplace_back(kernels_.l2_f32(query, input_rows_ + size_t(s.ids[records[i]]) * dims, dims), records[i]);
+    return;
+  }
+  if (s.config.final_stage == IVFHyperHullFinal::tieredq) {
+    const uint8_t* base = s.tq_codes.data();
+    for (size_t i = 0; i < count; ++i) {
+      if (i + final_ahead < count)
+        kernel_detail::prefetch_bytes(base + size_t(records[i + final_ahead]) * tq_stride_, tq_stride_);
+      best_.emplace_back(score_final_fast(query, records[i]), records[i]);
+    }
     return;
   }
   if (s.config.final_stage == IVFHyperHullFinal::fp16) {
@@ -392,6 +440,7 @@ void QueryEngine::walk_graph(const float* query, uint32_t ef, bool use_nav) {
   const size_t dims = s.dimensions();
   const bool is_sq8 = !use_nav && !input_rows_ && s.config.final_stage == IVFHyperHullFinal::sq8;
   const bool is_fp16 = !use_nav && !input_rows_ && s.config.final_stage == IVFHyperHullFinal::fp16;
+  const bool is_tq = !use_nav && !input_rows_ && s.config.final_stage == IVFHyperHullFinal::tieredq;
   const size_t beam = std::max<size_t>(ef, 1);
 
   touched_words_.clear();
@@ -425,6 +474,7 @@ void QueryEngine::walk_graph(const float* query, uint32_t ef, bool use_nav) {
   const uint8_t* sq8_data = s.sq8.data();
   const float* sq8_norm2 = s.sq8_norm2.data();
   const uint16_t* fp16_data = s.fp16.data();
+  const uint8_t* tq_data = s.tq_codes.data();
   const uint8_t* nav_data = s.nav_q4.data();
   const float* nav_terms = s.nav_terms.data();
 
@@ -448,6 +498,8 @@ void QueryEngine::walk_graph(const float* query, uint32_t ef, bool use_nav) {
         __builtin_prefetch(sq8_norm2 + nb);
       } else if (is_fp16) {
         kernel_detail::prefetch_bytes(fp16_data + size_t(nb) * dims, dims * sizeof(uint16_t));
+      } else if (is_tq) {
+        kernel_detail::prefetch_bytes(tq_data + size_t(nb) * tq_stride_, tq_stride_);
       }
     }
     if (cur < best_.size()) {
@@ -497,7 +549,7 @@ void QueryEngine::finish(size_t slot, const float* query, size_t k, std::vector<
   const bool use_walk = params_.ef > 0 && s.graph_k > 0;
   const bool use_nav = (use_walk || nav_only_ || (params_.hops > 0 && s.sketch_suffix.empty())) && s.has_nav();
   if (use_nav) prepare_nav(z, resid_[slot]);
-  if (!nav_only_) prepare_final(query);
+  if (!nav_only_) prepare_final(slot, query);
 
   const bool direct_seed = use_walk && params_.refine == 0 && params_.fine_cells <= 8 && !input_rows_;
   if (direct_seed) {

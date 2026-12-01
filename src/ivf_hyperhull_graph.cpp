@@ -26,20 +26,22 @@ constexpr float rng_alpha2 = 1.0f;  // exact HNSW/RNG heuristic: compact mean de
 //   high-dim (has_nav): 4-bit PCA nav_q4 + gamma-weighted outside energy
 //   low-dim SQ8       : centered int16 dot_u8_i16 + l2_sq8_pair
 //   low-dim FP16      : l2_fp16
+//   low-dim TieredQ   : raw FP32 input rows (preserving full RNG graph quality)
 class RecordScorer {
  public:
-  RecordScorer(const IVFHyperHullIndex::State& s, const Kernels& k)
-      : s_(s), k_(k), dims_(s.dimensions()), use_nav_(s.has_nav()),
+  RecordScorer(const IVFHyperHullIndex::State& s, const Kernels& k, const float* rows)
+      : s_(s), k_(k), rows_(rows), dims_(s.dimensions()), use_nav_(s.has_nav()),
         is_sq8_(!use_nav_ && s.config.final_stage == IVFHyperHullFinal::sq8),
+        is_f32_(!use_nav_ && s.config.final_stage == IVFHyperHullFinal::tieredq),
         nav_blocks_(s.nav_blocks()), nav_bytes_(s.nav_bytes()), gamma_(s.config.gamma),
-        step2_(is_sq8_ ? dims_ : 0), w_(is_sq8_ ? dims_ : 0), q_(is_sq8_ || use_nav_ ? 0 : dims_) {
+        step2_(is_sq8_ ? dims_ : 0), w_(is_sq8_ ? dims_ : 0), q_(is_sq8_ || is_f32_ || use_nav_ ? 0 : dims_) {
     if (is_sq8_)
       for (size_t d = 0; d < dims_; ++d) step2_[d] = s.sq8_step[d] * s.sq8_step[d];
   }
 
   void prepare(uint32_t rec) {
     rec_ = rec;
-    if (use_nav_) return;
+    if (use_nav_ || is_f32_) return;
     if (is_sq8_) {
       const uint8_t* c = s_.sq8.data() + size_t(rec) * dims_;
       float max_w = 0;
@@ -61,6 +63,7 @@ class RecordScorer {
 
   float dist_to(uint32_t nb) const {
     if (use_nav_) return nav_pair(rec_, nb);
+    if (is_f32_) return k_.l2_f32(rows_ + size_t(s_.ids[rec_]) * dims_, rows_ + size_t(s_.ids[nb]) * dims_, dims_);
     if (is_sq8_) {
       const int32_t dot = k_.dot_u8_i16(w_.data(), s_.sq8.data() + size_t(nb) * dims_, dims_);
       return std::max(0.0f, rec_norm2_ + s_.sq8_norm2[nb] - 2.0f * w_scale_ * float(dot));
@@ -70,6 +73,7 @@ class RecordScorer {
 
   float pair_dist(uint32_t a, uint32_t b, std::vector<float>& scratch) const {
     if (use_nav_) return nav_pair(a, b);
+    if (is_f32_) return k_.l2_f32(rows_ + size_t(s_.ids[a]) * dims_, rows_ + size_t(s_.ids[b]) * dims_, dims_);
     if (is_sq8_)
       return k_.l2_sq8_pair(s_.sq8_step.data(), s_.sq8.data() + size_t(a) * dims_, s_.sq8.data() + size_t(b) * dims_,
                             dims_);
@@ -88,8 +92,9 @@ class RecordScorer {
 
   const IVFHyperHullIndex::State& s_;
   const Kernels& k_;
+  const float* rows_;
   size_t dims_;
-  bool use_nav_, is_sq8_;
+  bool use_nav_, is_sq8_, is_f32_;
   size_t nav_blocks_, nav_bytes_;
   float gamma_;
   uint32_t rec_ = 0;
@@ -144,10 +149,12 @@ void build_graph(IVFHyperHullIndex::State& state, const float* rows, const HeldP
   const Kernels& k = kernels(self.kernel);
   const size_t blocks = (n + block - 1) / block;
   const tieredq_detail::BlasThreads single_blas(1);
+  const float* graph_input_rows =
+      (!state.has_nav() && state.config.final_stage == IVFHyperHullFinal::tieredq) ? rows : nullptr;
 #pragma omp parallel
   {
-    QueryEngine engine(state, self, nullptr, state.has_nav(), true);
-    RecordScorer scorer(state, k);
+    QueryEngine engine(state, self, graph_input_rows, state.has_nav(), true);
+    RecordScorer scorer(state, k, rows);
     std::vector<float> z_block(held ? block * pca : 0), outside_block(held ? block : 0);
     std::vector<float> query_block(held ? 0 : block * dims);
     std::vector<Scored> best, cands;
@@ -213,7 +220,7 @@ void build_graph(IVFHyperHullIndex::State& state, const float* rows, const HeldP
   const size_t max_rev_cands = std::max<size_t>(64, 4 * max_deg);
 #pragma omp parallel
   {
-    RecordScorer scorer(state, k);
+    RecordScorer scorer(state, k, rows);
     std::vector<uint32_t> merged;
     std::vector<Scored> cands;
     std::vector<float> pair_scratch;

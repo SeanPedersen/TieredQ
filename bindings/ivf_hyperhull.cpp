@@ -1,7 +1,8 @@
-// IVFHyperHullIndex: PCA-space two-level IVF searched through quantized cell and member sketches with an SQ8 or FP16
-// final rerank and an optional k-NN graph. Immutable once built, so concurrent searches need no lock; native calls
-// release the GIL.
+// IVFHyperHullIndex: PCA-space two-level IVF searched through quantized cell and member sketches with an SQ8, FP16,
+// or TieredQ final rerank and an optional k-NN graph. Immutable once built, so concurrent searches need no lock;
+// native calls release the GIL.
 #include "arrays.h"
+#include "training.h"
 #include <tieredq/ivf_hyperhull.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
@@ -17,7 +18,13 @@ namespace {
 tq::IVFHyperHullFinal parse_final(const std::string& name) {
   if (name == "sq8") return tq::IVFHyperHullFinal::sq8;
   if (name == "fp16") return tq::IVFHyperHullFinal::fp16;
-  throw std::invalid_argument("final must be 'sq8' or 'fp16'");
+  if (name == "tieredq") return tq::IVFHyperHullFinal::tieredq;
+  throw std::invalid_argument("final must be 'sq8', 'fp16' or 'tieredq'");
+}
+const char* final_name(tq::IVFHyperHullFinal stage) {
+  if (stage == tq::IVFHyperHullFinal::fp16) return "fp16";
+  if (stage == tq::IVFHyperHullFinal::tieredq) return "tieredq";
+  return "sq8";
 }
 tq::IVFHyperHullProjections parse_projections(const std::string& name) {
   if (name == "fp32") return tq::IVFHyperHullProjections::fp32;
@@ -46,7 +53,8 @@ class PythonIVFHyperHullIndex {
 
   static PythonIVFHyperHullIndex build(Matrix rows, std::optional<uint32_t> coarse_lists, uint32_t fine_per_coarse,
                                        std::optional<uint32_t> pca_dims, uint32_t coarse_dims,
-                                       const std::string& final_stage, uint32_t graph_k, float gamma, uint64_t seed,
+                                       const std::string& final_stage, std::optional<uint32_t> final_code_bits,
+                                       const std::string& final_metric, uint32_t graph_k, float gamma, uint64_t seed,
                                        const std::optional<std::string>& projections) {
     tq::IVFHyperHullConfig config;
     config.dimensions = uint32_t(rows.shape(1));
@@ -55,6 +63,8 @@ class PythonIVFHyperHullIndex {
     config.pca_dims = pca_dims.value_or(0);
     config.coarse_dims = coarse_dims;
     config.final_stage = parse_final(final_stage);
+    config.final_code_bits = final_code_bits.value_or(0);
+    config.final_metric = parse_metric(final_metric);
     config.graph_k = graph_k;
     config.gamma = gamma;
     config.seed = seed;
@@ -121,20 +131,23 @@ void bind_ivf_hyperhull(nb::module_& module) {
   nb::class_<PythonIVFHyperHullIndex>(module, "IVFHyperHullIndex",
       "Two-level IVF in PCA space (L2): coarse lists ranked on the leading PCA dims, fine cells and member\n"
       "residual sketches scored from 4-bit bit-plane codes (2-bit MSB pass, exact 4-bit for survivors), the best\n"
-      "candidates reranked from SQ8 (default) or FP16 rows, plus an optional k-NN graph expansion. Normalize rows\n"
-      "and queries for cosine. Scores are -squared distances from the final store.")
+      "candidates reranked from SQ8 (default), FP16, or TieredQ rows, plus an optional k-NN graph expansion.\n"
+      "Normalize rows and queries for cosine. Scores are -squared distances from the final store (with\n"
+      "final='tieredq' and final_metric='cosine'|'ip', scores are 2*sim - 2, equal to -|q - x|^2 on unit vectors).")
       .def_static("build", &PythonIVFHyperHullIndex::build, "rows"_a.noconvert(), nb::kw_only(),
                   "coarse_lists"_a = nb::none(), "fine_per_coarse"_a = defaults.fine_per_coarse,
                   "pca_dims"_a = nb::none(), "coarse_dims"_a = defaults.coarse_dims, "final"_a = "sq8",
+                  "final_code_bits"_a = nb::none(), "final_metric"_a = "l2",
                   "graph_k"_a = defaults.graph_k, "gamma"_a = defaults.gamma, "seed"_a = defaults.seed,
                   "projections"_a = nb::none(),
                   "Builds over float32 rows (rows x dimensions); row i is answered as id i. coarse_lists None: the\n"
                   "power of two nearest sqrt(rows). pca_dims None: min(256, dimensions rounded up to 64), at least\n"
-                  "128. final 'sq8' (dimensions bytes per row) or 'fp16'. graph_k 0 skips the graph (several times\n"
-                  "faster builds, slower searches at equal recall). projections: how the build keeps the rows' PCA\n"
-                  "projections, 'fp32', 'fp16' (half the RAM) or 'stream' (re-projected per stage, lowest RAM); fp16\n"
-                  "and stream give a slightly different partition. None: 'stream' when dimensions <= 2 x pca_dims,\n"
-                  "else 'fp16'.")
+                  "128. final 'sq8' (dimensions bytes per row), 'fp16', or 'tieredq' (final_code_bits / 8 + 5 bytes\n"
+                  "per row; final_code_bits None defaults to 2 * dimensions; final_metric 'l2' | 'cosine' | 'ip').\n"
+                  "graph_k 0 skips the graph (several times faster builds, slower searches at equal recall).\n"
+                  "projections: how the build keeps the rows' PCA projections, 'fp32', 'fp16' (half the RAM) or\n"
+                  "'stream' (re-projected per stage, lowest RAM); fp16 and stream give a slightly different partition.\n"
+                  "None: 'stream' when dimensions <= 2 x pca_dims, else 'fp16'.")
       .def_static("deserialize", &PythonIVFHyperHullIndex::deserialize, "data"_a,
                   "Index from serialize() bytes (checksummed).")
       .def("serialize", &PythonIVFHyperHullIndex::serialize)
@@ -159,6 +172,9 @@ void bind_ivf_hyperhull(nb::module_& module) {
       .def_prop_ro("lists", [](const PythonIVFHyperHullIndex& self) { return self.index().lists(); })
       .def_prop_ro("graph_k", [](const PythonIVFHyperHullIndex& self) { return self.index().graph_k(); })
       .def_prop_ro("pca_dims", [](const PythonIVFHyperHullIndex& self) { return self.index().config().pca_dims; })
+      .def_prop_ro("final", [](const PythonIVFHyperHullIndex& self) { return final_name(self.index().config().final_stage); })
+      .def_prop_ro("final_code_bits", [](const PythonIVFHyperHullIndex& self) { return self.index().config().final_code_bits; })
+      .def_prop_ro("final_metric", [](const PythonIVFHyperHullIndex& self) { return metric_name(self.index().config().final_metric); })
       .def_prop_ro("storage_bytes", [](const PythonIVFHyperHullIndex& self) { return self.index().storage_bytes(); })
       .def_prop_ro("build_stats", &PythonIVFHyperHullIndex::build_stats,
                    "Wall seconds per build stage (zeros once deserialized).");

@@ -14,14 +14,54 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace tq {
+namespace tieredq_detail {
+// Internal accessor for IVFHyperHullIndex's TieredQ final stage (no public TieredQ ABI change).
+struct TieredQAccess {
+  static const std::vector<std::vector<float>>& levels(const TieredQ& c) { return c.levels_; }
+  static std::pair<double, double> score_map(const TieredQ& c, const float* query) { return c.score_map(query); }
+  static void warm_gemm_basis(const TieredQ& c) { (void)c.gemm_basis(); }
+  static void compact(TieredQ& c) {
+    c.tiers_.shrink_to_fit();
+    c.mean_.shrink_to_fit();
+    c.sigma_.shrink_to_fit();
+    c.levels_.shrink_to_fit();
+    for (auto& l : c.levels_) l.shrink_to_fit();
+    c.centroid_half_norms_.shrink_to_fit();
+    c.scan_plan_.shrink_to_fit();
+    c.lift_base_map_.shrink_to_fit();
+    c.lift_query_map_.shrink_to_fit();
+    c.lift_base_panels_.data.shrink_to_fit();
+    c.lift_query_panels_.data.shrink_to_fit();
+  }
+  static void release_encoder(TieredQ& c);
+};
+}  // namespace tieredq_detail
+
 namespace hyperhull {
 constexpr size_t plane_dims = 128;   // dims of the MSB pass
 constexpr size_t plane_bytes = 32;   // 2 bits x 128 dims
 constexpr size_t block_dims = 64;    // 4-bit block width of the suffix tail
 constexpr uint32_t no_row = UINT32_MAX;
+
+// Flat serving plan for single-row TieredQ scoring: tiers + contiguous L1-resident codebooks (padded for AVX2 loads).
+struct TqTierPlan {
+  uint32_t bit_offset = 0;
+  uint32_t rank_start = 0;
+  uint32_t dimensions = 0;
+  uint32_t bits = 0;
+  uint32_t table_offset = 0;
+};
+struct TqPlan {
+  size_t code_bytes = 0;
+  size_t row_bytes = 0;
+  std::vector<TqTierPlan> tiers;
+  std::vector<float> levels;
+};
 
 // Cache-line aligned storage for code rows, so a 32 B plane row never straddles two lines.
 template <class T> struct LineAllocator {
@@ -59,6 +99,9 @@ struct IVFHyperHullIndex::State {
   hyperhull::LineVector<uint8_t> sq8;
   std::vector<float> sq8_lo, sq8_step, sq8_norm2;
   hyperhull::LineVector<uint16_t> fp16;
+  std::optional<TieredQ> tq_codec;
+  hyperhull::LineVector<uint8_t> tq_codes;
+  hyperhull::TqPlan tq_plan;
   // High-dim graph navigation store (when dimensions > pca_dims and graph_k > 0): contiguous 4-bit PCA-space
   // nibble codes (pca_dims / 2 bytes per record) and [|z_hat|^2 + outside2, sqrt(outside2)] terms.
   std::vector<float> nav_lo, nav_step, nav_terms;
@@ -76,6 +119,8 @@ struct IVFHyperHullIndex::State {
 };
 
 namespace hyperhull {
+// Builds derived TieredQ serving state (releases encoder cache, warms GEMM basis, flattens L1 codebooks).
+void prepare_tq_serving(IVFHyperHullIndex::State& s);
 // Trains and encodes an index over rows (ivf_hyperhull_build.cpp).
 std::unique_ptr<IVFHyperHullIndex::State> build_state(const IVFHyperHullConfig& config, const float* rows, size_t count);
 }  // namespace hyperhull
