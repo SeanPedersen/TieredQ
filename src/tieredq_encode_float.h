@@ -56,12 +56,20 @@ __attribute__((target("avx512f"))) inline __m512 load_panel_avx512(const float* 
 __attribute__((target("avx512f"))) inline __m512 load_panel_avx512(const uint16_t* p) {
   return _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)));
 }
-// Rows x one panel (3 zmm wide).
-template<size_t Rows,class T>
-__attribute__((target("avx512f"))) inline void panel_tile_avx512(const float* a, size_t lda, const T* panel, size_t depth, float* c, size_t ldc) {
+// Rows x one panel (3 zmm wide), over depth slice [k_begin, k_end).
+template<size_t Rows,bool Accumulate,class T>
+__attribute__((target("avx512f"))) inline void panel_tile_avx512(const float* a, size_t lda, const T* panel, size_t k_begin, size_t k_end, float* c, size_t ldc) {
   __m512 acc[Rows][3];
-  for (size_t i = 0; i < Rows; ++i) acc[i][0] = acc[i][1] = acc[i][2] = _mm512_setzero_ps();
-  for (size_t k = 0; k < depth; ++k) {
+  for (size_t i = 0; i < Rows; ++i) {
+    if constexpr (Accumulate) {
+      acc[i][0] = _mm512_loadu_ps(c + i * ldc);
+      acc[i][1] = _mm512_loadu_ps(c + i * ldc + 16);
+      acc[i][2] = _mm512_loadu_ps(c + i * ldc + 32);
+    } else {
+      acc[i][0] = acc[i][1] = acc[i][2] = _mm512_setzero_ps();
+    }
+  }
+  for (size_t k = k_begin; k < k_end; ++k) {
     const T* bk = panel + k * float_panel_width;
     const __m512 b0 = load_panel_avx512(bk), b1 = load_panel_avx512(bk + 16), b2 = load_panel_avx512(bk + 32);
     for (size_t i = 0; i < Rows; ++i) {
@@ -72,54 +80,91 @@ __attribute__((target("avx512f"))) inline void panel_tile_avx512(const float* a,
   for (size_t i = 0; i < Rows; ++i)
     for (size_t h = 0; h < 3; ++h) _mm512_storeu_ps(c + i * ldc + 16 * h, acc[i][h]);
 }
+constexpr size_t float_k_block = 256, float_avx2_k_block = 128;
 template<class T>
 __attribute__((target("avx512f"))) inline void panel_matrix_avx512(const float* a, size_t rows, size_t lda, PanelSpan<T> b, float* c, size_t ldc) {
+  if (!b.depth) { for (size_t r = 0; r < rows; ++r) std::fill_n(c + r * ldc, b.padded_columns, 0.0f); return; }
   const size_t full = rows / float_tile_rows * float_tile_rows;
+  const size_t k_step = rows > float_tile_rows ? float_k_block : b.depth;
   for (size_t p = 0; p < b.padded_columns / float_panel_width; ++p) {
     const T* panel = b.data + p * b.depth * float_panel_width;
     float* out = c + p * float_panel_width;
-    for (size_t r0 = 0; r0 < full; r0 += float_tile_rows)
-      panel_tile_avx512<float_tile_rows>(a + r0 * lda, lda, panel, b.depth, out + r0 * ldc, ldc);
-    if (full < rows) with_tile_rows<float_tile_rows - 1>(rows - full, [&](auto tile) {
-      panel_tile_avx512<decltype(tile)::value>(a + full * lda, lda, panel, b.depth, out + full * ldc, ldc);
-    });
+    for (size_t k0 = 0; k0 < b.depth; k0 += k_step) {
+      const size_t k1 = std::min(b.depth, k0 + k_step);
+      if (k0 == 0) {
+        for (size_t r0 = 0; r0 < full; r0 += float_tile_rows)
+          panel_tile_avx512<float_tile_rows, false>(a + r0 * lda, lda, panel, k0, k1, out + r0 * ldc, ldc);
+        if (full < rows) with_tile_rows<float_tile_rows - 1>(rows - full, [&](auto tile) {
+          panel_tile_avx512<decltype(tile)::value, false>(a + full * lda, lda, panel, k0, k1, out + full * ldc, ldc);
+        });
+      } else {
+        for (size_t r0 = 0; r0 < full; r0 += float_tile_rows)
+          panel_tile_avx512<float_tile_rows, true>(a + r0 * lda, lda, panel, k0, k1, out + r0 * ldc, ldc);
+        if (full < rows) with_tile_rows<float_tile_rows - 1>(rows - full, [&](auto tile) {
+          panel_tile_avx512<decltype(tile)::value, true>(a + full * lda, lda, panel, k0, k1, out + full * ldc, ldc);
+        });
+      }
+    }
   }
 }
-// AVX2 tile: float_avx2_rows rows x one third of a panel (3 ymm), 12 accumulators of the 16 registers. F16C is in
+// AVX2 tile: float_avx2_rows rows x one half of a panel (3 ymm), 12 accumulators of the 16 registers. F16C is in
 // the target for the binary16 loads; every AVX2 CPU has it, and FP32 panels never execute it.
 constexpr size_t float_avx2_rows = 4, float_avx2_columns = 24;
 __attribute__((target("avx2,fma,f16c"))) inline __m256 load_panel_avx2(const float* p) { return _mm256_loadu_ps(p); }
 __attribute__((target("avx2,fma,f16c"))) inline __m256 load_panel_avx2(const uint16_t* p) {
   return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
 }
-template<size_t Rows,class T>
-__attribute__((target("avx2,fma,f16c"))) inline void panel_tile_avx2(const float* a, size_t lda, const T* panel, size_t depth, float* c, size_t ldc) {
-  for (size_t c0 = 0; c0 < float_panel_width; c0 += float_avx2_columns) {
-    __m256 acc[Rows][3];
-    for (size_t i = 0; i < Rows; ++i) acc[i][0] = acc[i][1] = acc[i][2] = _mm256_setzero_ps();
-    for (size_t k = 0; k < depth; ++k) {
-      const T* bk = panel + k * float_panel_width + c0;
-      const __m256 b0 = load_panel_avx2(bk), b1 = load_panel_avx2(bk + 8), b2 = load_panel_avx2(bk + 16);
-      for (size_t i = 0; i < Rows; ++i) {
-        const __m256 v = _mm256_broadcast_ss(a + i * lda + k);
-        acc[i][0] = _mm256_fmadd_ps(v, b0, acc[i][0]); acc[i][1] = _mm256_fmadd_ps(v, b1, acc[i][1]); acc[i][2] = _mm256_fmadd_ps(v, b2, acc[i][2]);
-      }
+template<size_t Rows,bool Accumulate,class T>
+__attribute__((target("avx2,fma,f16c"))) inline void panel_subtile_avx2(
+    const float* a, size_t lda, const T* panel, size_t k_begin, size_t k_end, size_t c0, float* c, size_t ldc) {
+  __m256 acc[Rows][3];
+  for (size_t i = 0; i < Rows; ++i) {
+    if constexpr (Accumulate) {
+      acc[i][0] = _mm256_loadu_ps(c + i * ldc + c0);
+      acc[i][1] = _mm256_loadu_ps(c + i * ldc + c0 + 8);
+      acc[i][2] = _mm256_loadu_ps(c + i * ldc + c0 + 16);
+    } else {
+      acc[i][0] = acc[i][1] = acc[i][2] = _mm256_setzero_ps();
     }
-    for (size_t i = 0; i < Rows; ++i)
-      for (size_t h = 0; h < 3; ++h) _mm256_storeu_ps(c + i * ldc + c0 + 8 * h, acc[i][h]);
   }
+  for (size_t k = k_begin; k < k_end; ++k) {
+    const T* bk = panel + k * float_panel_width + c0;
+    const __m256 b0 = load_panel_avx2(bk), b1 = load_panel_avx2(bk + 8), b2 = load_panel_avx2(bk + 16);
+    for (size_t i = 0; i < Rows; ++i) {
+      const __m256 v = _mm256_broadcast_ss(a + i * lda + k);
+      acc[i][0] = _mm256_fmadd_ps(v, b0, acc[i][0]); acc[i][1] = _mm256_fmadd_ps(v, b1, acc[i][1]); acc[i][2] = _mm256_fmadd_ps(v, b2, acc[i][2]);
+    }
+  }
+  for (size_t i = 0; i < Rows; ++i)
+    for (size_t h = 0; h < 3; ++h) _mm256_storeu_ps(c + i * ldc + c0 + 8 * h, acc[i][h]);
 }
 template<class T>
 __attribute__((target("avx2,fma,f16c"))) inline void panel_matrix_avx2(const float* a, size_t rows, size_t lda, PanelSpan<T> b, float* c, size_t ldc) {
+  if (!b.depth) { for (size_t r = 0; r < rows; ++r) std::fill_n(c + r * ldc, b.padded_columns, 0.0f); return; }
   const size_t full = rows / float_avx2_rows * float_avx2_rows;
+  const size_t k_step = rows > float_avx2_rows ? float_avx2_k_block : b.depth;
   for (size_t p = 0; p < b.padded_columns / float_panel_width; ++p) {
     const T* panel = b.data + p * b.depth * float_panel_width;
     float* out = c + p * float_panel_width;
-    for (size_t r0 = 0; r0 < full; r0 += float_avx2_rows)
-      panel_tile_avx2<float_avx2_rows>(a + r0 * lda, lda, panel, b.depth, out + r0 * ldc, ldc);
-    if (full < rows) with_tile_rows<float_avx2_rows - 1>(rows - full, [&](auto tile) {
-      panel_tile_avx2<decltype(tile)::value>(a + full * lda, lda, panel, b.depth, out + full * ldc, ldc);
-    });
+    // Hoisting c0 and K-blocking keeps each 256 x 24 subpanel L1-resident while preserving exact k=0..depth-1 FMA order.
+    for (size_t c0 = 0; c0 < float_panel_width; c0 += float_avx2_columns) {
+      for (size_t k0 = 0; k0 < b.depth; k0 += k_step) {
+        const size_t k1 = std::min(b.depth, k0 + k_step);
+        if (k0 == 0) {
+          for (size_t r0 = 0; r0 < full; r0 += float_avx2_rows)
+            panel_subtile_avx2<float_avx2_rows, false>(a + r0 * lda, lda, panel, k0, k1, c0, out + r0 * ldc, ldc);
+          if (full < rows) with_tile_rows<float_avx2_rows - 1>(rows - full, [&](auto tile) {
+            panel_subtile_avx2<decltype(tile)::value, false>(a + full * lda, lda, panel, k0, k1, c0, out + full * ldc, ldc);
+          });
+        } else {
+          for (size_t r0 = 0; r0 < full; r0 += float_avx2_rows)
+            panel_subtile_avx2<float_avx2_rows, true>(a + r0 * lda, lda, panel, k0, k1, c0, out + r0 * ldc, ldc);
+          if (full < rows) with_tile_rows<float_avx2_rows - 1>(rows - full, [&](auto tile) {
+            panel_subtile_avx2<decltype(tile)::value, true>(a + full * lda, lda, panel, k0, k1, c0, out + full * ldc, ldc);
+          });
+        }
+      }
+    }
   }
 }
 #endif

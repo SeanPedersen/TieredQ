@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <omp.h>
 #include <vector>
 
 namespace tq::tieredq_detail {
@@ -22,8 +23,8 @@ inline void update_centroids_reference(const float* sample,size_t rows,size_t di
 template<class Value>
 void update_centroids_with(Value value,size_t rows,size_t dimensions,const uint32_t* ids,std::vector<float>& centroids) {
   const size_t clusters=centroids.size()/dimensions;
-  constexpr size_t minimum_parallel_dimensions=1536;
-  if (dimensions<minimum_parallel_dimensions) {
+  constexpr size_t minimum_parallel_work=65536;
+  if (rows*dimensions<minimum_parallel_work || (clusters==1 && dimensions<256) || omp_in_parallel()) {
     std::vector<double> sums(centroids.size()); std::vector<size_t> counts(clusters);
     for (size_t i=0;i<rows;++i) {
       const size_t id=ids[i]; ++counts[id];

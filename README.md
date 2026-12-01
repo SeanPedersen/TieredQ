@@ -55,11 +55,14 @@ after `code_bits` are keyword-only:
 | `max_tier_bits` | `12` | Per-coordinate total width cap for fine tiers, 1–12; does not increase the total `code_bits` budget. |
 | `scale_search_stride` | `1` | Fast build: values above 1 make each row's scale search read every stride-th rank of each tier. Not saved with the index. |
 
-- Encoding picks one scale per row from a fixed 49-point grid with a coarse-to-fine search: every 7th point, then the
-  ±3 neighbours of the best one (#69). It builds 1.4–2.4x faster than scoring all 49 points, with recall@10 within
-  0.1 pt on DBpedia-OpenAI-100k and landmark-nomic-760k. `scale_search_stride=4` also scores the grid on every 4th rank
-  of each tier: about 1.7x faster again at 4 bits/dim (no gain at 1 bit/dim), for −0.15 to −0.4 pt recall@10.
-  `TieredQIVFIndex` and `TieredQNestedIVFIndex.build` take the same argument.
+- Encoding picks one scale per row from a fixed 49-point grid with an FP32 SIMD coarse-to-fine search: every 7th point,
+  then the ±3 neighbours of the best one, followed by exact FP64 O(1)-bucket quantization (#69). Combined with
+  L1-blocked panel projection, parallel fast-storage packing, and accelerated training (row-blocked BLAS k-means,
+  FP32 PCA covariance/eigendecomposition for wide models, parallel tier rotations), builds run ~7–9x faster than the
+  original exhaustive FP64 search (and 3.2–4.0x faster than `eaa0597`) on landmark-nomic-760k (6.4s at 1 b/dim, 15.0s
+  at 4 b/dim) with recall@10 preserved across landmark-760k, DBpedia-OpenAI-100k, GloVe-100k, and SIFT-100k.
+  `scale_search_stride` remains supported on `TieredQIndex`, `TieredQIVFIndex`, and `TieredQNestedIVFIndex.build`
+  (with FP32 scale search no longer dominating encode time, `stride=4` saves ~5% at 4 b/dim for ~0.1 pt recall@10).
 - `metric="ip"` (inner product) is the default; `metric="cosine"` normalizes rows and
   queries, and `metric="l2"` serves Euclidean search with scores of `-|q - x|^2`.
   L2 lifts vectors into one extra dimension with a lift whitened for the query

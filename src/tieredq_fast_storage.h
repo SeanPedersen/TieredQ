@@ -47,10 +47,15 @@ inline void append_fast_rows(FastScanCache& cache,const std::vector<std::vector<
     for (size_t code=0;code<book.size();++code)
       levels[ti][code]=int8_t(std::clamp<long>(std::lround(book[code]/cache.level_scale[ti]),-cache.level_max,cache.level_max));
   }
-  for (size_t i=0;i<count;++i) {
-    if (rows[i*stride+code_bytes]>=centroids) bad("invalid fast centroid id");
-    layout.validate_payload(rows+i*stride);
+  int bad_centroid = 0, bad_payload = 0;
+#pragma omp parallel for schedule(static) reduction(|:bad_centroid,bad_payload) if(count >= 256 && !omp_in_parallel())
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t* row = rows + i * stride;
+    if (row[code_bytes] >= centroids) bad_centroid = 1;
+    else if (!std::isfinite(layout.factor(row)) || !std::isfinite(layout.correction(row))) bad_payload = 1;
   }
+  if (bad_centroid) bad("invalid fast centroid id");
+  if (bad_payload) bad("nonfinite fp16 metadata");
   auto reserve=[](auto& values,size_t required) {
     if (required<=values.capacity()) return;
     constexpr size_t growth_divisor=2;
@@ -64,23 +69,48 @@ inline void append_fast_rows(FastScanCache& cache,const std::vector<std::vector<
   cache.factor.resize(padded,0);cache.correction.resize(padded,0);cache.centroid.resize(padded,0);
   if (cache.lookup) cache.lookup->codes.resize(product(product(blocks,cache.lookup->pairs()),block_docs),0);
   else cache.levels.resize(product(blocks,cache.level_block_bytes()),0);
-  for (size_t i=0;i<count;++i) {
-    const uint8_t* row=rows+i*stride;const size_t doc=cache.count+i;
-    cache.factor[doc]=layout.half(row,layout.factor_offset());cache.correction[doc]=layout.half(row,layout.correction_offset());cache.centroid[doc]=row[code_bytes];
-    if (cache.lookup) {
-      auto& lookup=*cache.lookup;
-      for (size_t g=0;g<lookup.groups.size();++g) {
-        const auto& group=lookup.groups[g];
-        const uint8_t code=uint8_t(lookup_group_code(lookup,group,row));
-        const size_t position=fast_lookup_position(lookup,doc,g);
-        const size_t shift=g%lookup_pair_groups*lookup_code_bits;
-        lookup.codes[position]=uint8_t((lookup.codes[position]&~((lookup_table_entries-1)<<shift))|(code<<shift));
+  const size_t base_doc = cache.count;
+#pragma omp parallel for schedule(static) if(count >= 1024 && !omp_in_parallel())
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t* row = rows + i * stride;
+    const size_t doc = base_doc + i;
+    cache.factor[doc] = layout.half(row, layout.factor_offset());
+    cache.correction[doc] = layout.half(row, layout.correction_offset());
+    cache.centroid[doc] = row[code_bytes];
+  }
+  if (cache.lookup) {
+    pack_lookup_rows(*cache.lookup, rows, stride, base_doc, count);
+  } else if (cache.code_lookup()) {
+    const size_t lead = (base_doc % fast_scan_block_docs) ? std::min(count, fast_scan_block_docs - (base_doc % fast_scan_block_docs)) : 0;
+    for (size_t i = 0; i < lead; ++i) store_code_row(cache, base_doc + i, rows + i * stride);
+    const size_t rest = count - lead;
+    const size_t nblk = (rest + fast_scan_block_docs - 1) / fast_scan_block_docs;
+#pragma omp parallel for schedule(static) if(nblk > 1 && !omp_in_parallel())
+    for (size_t b = 0; b < nblk; ++b) {
+      const size_t i0 = lead + b * fast_scan_block_docs;
+      const size_t n = std::min(fast_scan_block_docs, rest - b * fast_scan_block_docs);
+      for (size_t j = 0; j < n; ++j) store_code_row(cache, base_doc + i0 + j, rows + (i0 + j) * stride);
+    }
+  } else {
+    const size_t lead = (base_doc % fast_scan_block_docs) ? std::min(count, fast_scan_block_docs - (base_doc % fast_scan_block_docs)) : 0;
+    auto write_levels = [&](size_t i) {
+      const uint8_t* row = rows + i * stride;
+      const size_t doc = base_doc + i;
+      for (size_t rank = 0; rank < cache.dimensions; ++rank) {
+        const size_t ti = cache.tier_of[rank];
+        const auto& tier = tiers[ti];
+        const auto code = read_code(row, tier.bit_offset + (rank - tier.start) * tier.bits, tier.bits);
+        cache.levels[fast_level_position(cache.groups, doc, rank)] = levels[ti][code];
       }
-    } else if (cache.code_lookup()) store_code_row(cache,doc,row);
-    else for (size_t rank=0;rank<cache.dimensions;++rank) {
-      const size_t ti=cache.tier_of[rank];const auto& tier=tiers[ti];
-      const auto code=read_code(row,tier.bit_offset+(rank-tier.start)*tier.bits,tier.bits);
-      cache.levels[fast_level_position(cache.groups,doc,rank)]=levels[ti][code];
+    };
+    for (size_t i = 0; i < lead; ++i) write_levels(i);
+    const size_t rest = count - lead;
+    const size_t nblk = (rest + fast_scan_block_docs - 1) / fast_scan_block_docs;
+#pragma omp parallel for schedule(static) if(nblk > 1 && !omp_in_parallel())
+    for (size_t b = 0; b < nblk; ++b) {
+      const size_t i0 = lead + b * fast_scan_block_docs;
+      const size_t n = std::min(fast_scan_block_docs, rest - b * fast_scan_block_docs);
+      for (size_t j = 0; j < n; ++j) write_levels(i0 + j);
     }
   }
   cache.count=total;cache.blocks=blocks;

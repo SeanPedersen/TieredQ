@@ -12,6 +12,7 @@
 #include <climits>
 #include <cstring>
 #include <memory>
+#include <omp.h>
 #include <string>
 #include <vector>
 
@@ -81,23 +82,71 @@ struct FastFine {
     return out;
   }
 
+  // Copies total_bits starting at src_bit into zeroed dst starting at dst_bit (used for contiguous non-fine tiers).
+  static void copy_bit_range(const uint8_t* src, size_t src_bit, uint8_t* dst, size_t dst_bit, size_t total_bits) {
+    if (!total_bits) return;
+    if ((src_bit & 7) == 0 && (dst_bit & 7) == 0) {
+      const size_t full_bytes = total_bits >> 3, rem = total_bits & 7;
+      if (full_bytes) std::memcpy(dst + (dst_bit >> 3), src + (src_bit >> 3), full_bytes);
+      if (rem) dst[(dst_bit >> 3) + full_bytes] |= uint8_t(src[(src_bit >> 3) + full_bytes] & ((1u << rem) - 1));
+      return;
+    }
+    size_t copied = 0;
+    while (copied < total_bits) {
+      const size_t n = std::min<size_t>(8, total_bits - copied);
+      const size_t sb = src_bit + copied, db = dst_bit + copied;
+      const unsigned s_off = unsigned(sb & 7), d_off = unsigned(db & 7);
+      uint32_t val = uint32_t(src[sb >> 3]) >> s_off;
+      if (s_off + n > 8) val |= uint32_t(src[(sb >> 3) + 1]) << (8 - s_off);
+      val &= (1u << n) - 1;
+      dst[db >> 3] |= uint8_t(val << d_off);
+      if (d_off + n > 8) dst[(db >> 3) + 1] |= uint8_t(val >> (8 - d_off));
+      copied += n;
+    }
+  }
+
   // Full-width payload rows -> prefix payload rows (same metadata) and fine rows.
   void split(const TieredQ& model,const uint8_t* rows,size_t count,uint8_t* prefix_rows,uint8_t* fine_rows) const {
     const size_t model_stride=model.bytes_per_vector(),model_code=model.code_bytes();
     const size_t prefix_stride=prefix.bytes_per_vector(),prefix_code=prefix.code_bytes();
+    const size_t metadata_bytes=model_stride-model_code;
     const auto& source=model.tiers();
-    std::fill_n(prefix_rows,count*prefix_stride,uint8_t(0)); std::fill_n(fine_rows,count*fine_bytes,uint8_t(0));
+    size_t first_nonfine=tiers.size();
+    for (size_t ti=0;ti<tiers.size();++ti) {
+      if (!tiers[ti].fine_bits) { first_nonfine=ti; break; }
+    }
+    bool contiguous_nonfine=first_nonfine<tiers.size();
+    size_t nonfine_bits=0;
+    const size_t nonfine_src_bit=contiguous_nonfine ? source[first_nonfine].bit_offset : 0;
+    const size_t nonfine_dst_bit=contiguous_nonfine ? tiers[first_nonfine].prefix_offset : 0;
+    for (size_t ti=first_nonfine;ti<tiers.size() && contiguous_nonfine;++ti) {
+      if (tiers[ti].fine_bits || source[ti].bit_offset!=nonfine_src_bit+nonfine_bits ||
+          tiers[ti].prefix_offset!=nonfine_dst_bit+nonfine_bits) {
+        contiguous_nonfine=false;
+      } else {
+        nonfine_bits+=size_t(tiers[ti].dimensions)*tiers[ti].bits;
+      }
+    }
+    const size_t per_code_tiers=contiguous_nonfine ? first_nonfine : tiers.size();
+#pragma omp parallel for schedule(static) if(count>=256 && !omp_in_parallel())
     for (size_t i=0;i<count;++i) {
-      const uint8_t* row=rows+i*model_stride; uint8_t* out=prefix_rows+i*prefix_stride; uint8_t* fine=fine_rows+i*fine_bytes;
-      for (size_t ti=0;ti<tiers.size();++ti) {
+      const uint8_t* row=rows+i*model_stride;
+      uint8_t* out=prefix_rows+i*prefix_stride;
+      uint8_t* fine=fine_rows+i*fine_bytes;
+      std::memset(out,0,prefix_code);
+      if (fine_bytes) std::memset(fine,0,fine_bytes);
+      for (size_t ti=0;ti<per_code_tiers;++ti) {
         const auto& t=tiers[ti];
+        const uint32_t pbits=t.bits-t.fine_bits, fmask=(1u<<t.fine_bits)-1;
+        const uint32_t s_off=source[ti].bit_offset;
         for (uint32_t j=0;j<t.dimensions;++j) {
-          const uint32_t code=read_wide_code(row,source[ti].bit_offset+j*t.bits,t.bits);
-          write_code(out,t.prefix_offset+j*(t.bits-t.fine_bits),t.bits-t.fine_bits,code>>t.fine_bits);
-          if (t.fine_bits) write_code(fine,t.fine_offset+j*t.fine_bits,t.fine_bits,code&((1u<<t.fine_bits)-1));
+          const uint32_t code=read_wide_code(row,s_off+j*t.bits,t.bits);
+          write_code(out,t.prefix_offset+j*pbits,pbits,code>>t.fine_bits);
+          if (t.fine_bits) write_code(fine,t.fine_offset+j*t.fine_bits,t.fine_bits,code&fmask);
         }
       }
-      std::copy(row+model_code,row+model_stride,out+prefix_code);
+      if (contiguous_nonfine && nonfine_bits) copy_bit_range(row,nonfine_src_bit,out,nonfine_dst_bit,nonfine_bits);
+      std::memcpy(out+prefix_code,row+model_code,metadata_bytes);
     }
   }
 

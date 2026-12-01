@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <omp.h>
 #include <optional>
 
 namespace tq::tieredq_detail {
@@ -103,6 +104,79 @@ inline size_t fast_lookup_position(const FastScanLookupCache& cache,size_t doc,s
   const size_t block=doc/lookup_block_docs;
   return block*cache.pairs()*lookup_block_docs+group/lookup_pair_groups*cache.stride(block)+doc%lookup_block_docs;
 }
+// Hoists split-table pointers out of the per-document packing loop for one nibble group.
+struct FastGroupPacker {
+  uint32_t count = 0, bits = 0, mask = 0;
+  std::array<uint32_t, lookup_code_bits> bit{}, code_bits{}, part_shift{};
+  std::array<const uint8_t*, lookup_code_bits> split_code{};
+  FastGroupPacker() = default;
+  FastGroupPacker(const FastScanLookupCache& cache, const FastLookupGroup& group)
+      : count(group.count), bits(group.bits), mask((1u << group.bits) - 1) {
+    for (uint32_t j = 0; j < count; ++j) {
+      const auto& slot = group.slots[j];
+      bit[j] = slot.bit;
+      code_bits[j] = slot.code_bits;
+      part_shift[j] = slot.part_shift;
+      split_code[j] = slot.part == whole_code_part ? nullptr : cache.splits[slot.code_bits]->code.data();
+    }
+  }
+  inline uint8_t pack(const uint8_t* row) const {
+    uint32_t code = 0;
+    for (uint32_t j = 0; j < count; ++j) {
+      uint32_t part = uint32_t(read_code(row, bit[j], code_bits[j]));
+      if (split_code[j]) part = uint32_t(split_code[j][part]) >> part_shift[j];
+      code |= (part & mask) << (j * bits);
+    }
+    return uint8_t(code);
+  }
+};
+// Packs rows[0..count) into lookup.codes starting at first_doc, parallelized across disjoint lookup_block_docs blocks
+// with sequential pair-major writes inside each block.
+inline void pack_lookup_rows(FastScanLookupCache& lookup, const uint8_t* rows, size_t stride,
+                             size_t first_doc, size_t count) {
+  if (!count) return;
+  const size_t ngroups = lookup.groups.size(), pairs = lookup.pairs();
+  const size_t rem_in_block = first_doc % lookup_block_docs;
+  const size_t lead = rem_in_block ? std::min(count, lookup_block_docs - rem_in_block) : 0;
+  for (size_t i = 0; i < lead; ++i) {
+    const uint8_t* row = rows + i * stride;
+    const size_t doc = first_doc + i;
+    for (size_t g = 0; g < ngroups; ++g) {
+      const uint8_t code = uint8_t(lookup_group_code(lookup, lookup.groups[g], row));
+      const size_t pos = fast_lookup_position(lookup, doc, g);
+      const size_t shift = (g % lookup_pair_groups) * lookup_code_bits;
+      lookup.codes[pos] = uint8_t((lookup.codes[pos] & ~((lookup_table_entries - 1) << shift)) | (code << shift));
+    }
+  }
+  const size_t rest = count - lead;
+  if (!rest) return;
+  std::vector<FastGroupPacker> packers(ngroups);
+  for (size_t g = 0; g < ngroups; ++g) packers[g] = FastGroupPacker(lookup, lookup.groups[g]);
+  const size_t start_doc = first_doc + lead;
+  const size_t num_blocks = (rest + lookup_block_docs - 1) / lookup_block_docs;
+#pragma omp parallel for schedule(static) if(num_blocks > 1 && !omp_in_parallel())
+  for (size_t b = 0; b < num_blocks; ++b) {
+    const size_t i0 = lead + b * lookup_block_docs;
+    const size_t n = std::min(lookup_block_docs, rest - b * lookup_block_docs);
+    const size_t block_idx = (start_doc / lookup_block_docs) + b;
+    const size_t block_stride = lookup.stride(block_idx);
+    uint8_t* block_dst = lookup.codes.data() + block_idx * pairs * lookup_block_docs;
+    for (size_t p = 0; p < pairs; ++p) {
+      uint8_t* dst = block_dst + p * block_stride;
+      const auto& p0 = packers[p * lookup_pair_groups];
+      const bool has_hi = (p * lookup_pair_groups + 1) < ngroups;
+      if (has_hi) {
+        const auto& p1 = packers[p * lookup_pair_groups + 1];
+        for (size_t lane = 0; lane < n; ++lane) {
+          const uint8_t* row = rows + (i0 + lane) * stride;
+          dst[lane] = uint8_t(p0.pack(row) | (p1.pack(row) << lookup_code_bits));
+        }
+      } else {
+        for (size_t lane = 0; lane < n; ++lane) dst[lane] = p0.pack(rows + (i0 + lane) * stride);
+      }
+    }
+  }
+}
 struct FastScanLookupQuery {
   std::vector<int8_t> tables;
   std::vector<float> scales, centroid_scores, correction_weights;
@@ -190,15 +264,7 @@ inline std::shared_ptr<FastScanCache> build_fast_lookup_cache(
   cache->groups=lookup->groups.size();
   lookup->codes.assign(cache->blocks*lookup->pairs()*lookup_block_docs,0);
   build_fast_scan_metadata(*cache,cache->blocks*lookup_block_docs,stride,code_bytes,num_centroids,rows);
-  for (size_t doc=0;doc<count;++doc) {
-    const uint8_t* row=rows+doc*stride;
-    for (size_t g=0;g<lookup->groups.size();++g) {
-      const auto& group=lookup->groups[g];
-      const uint8_t code=uint8_t(lookup_group_code(*lookup,group,row));
-      const size_t pos=fast_lookup_position(*lookup,doc,g);
-      lookup->codes[pos]|=uint8_t(code<<(g%lookup_pair_groups*lookup_code_bits));
-    }
-  }
+  pack_lookup_rows(*lookup,rows,stride,0,count);
   cache->lookup=std::move(lookup);
   return cache;
 }

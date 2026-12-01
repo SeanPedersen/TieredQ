@@ -13,9 +13,11 @@
 
 extern "C" {
 void dsyevd_(const char*,const char*,const int*,double*,const int*,double*,double*,const int*,int*,const int*,int*);
+void ssyevd_(const char*,const char*,const int*,float*,const int*,float*,float*,const int*,int*,const int*,int*);
 void dgeqrf_(const int*,const int*,double*,const int*,double*,double*,const int*,int*);
 void dorgqr_(const int*,const int*,const int*,double*,const int*,const double*,double*,const int*,int*);
 void dsyrk_(const char*,const char*,const int*,const int*,const double*,const double*,const int*,const double*,double*,const int*);
+void ssyrk_(const char*,const char*,const int*,const int*,const float*,const float*,const int*,const float*,float*,const int*);
 void sgemm_(const char*,const char*,const int*,const int*,const int*,const float*,const float*,const int*,const float*,
             const int*,const float*,float*,const int*);
 }
@@ -24,9 +26,11 @@ namespace tq::tieredq_detail {
 class TrainingLinalg {
  public:
   decltype(&dsyevd_) eigen=&dsyevd_;
+  decltype(&ssyevd_) eigen_f32=&ssyevd_;
   decltype(&dgeqrf_) qr=&dgeqrf_;
   decltype(&dorgqr_) generate_q=&dorgqr_;
   decltype(&dsyrk_) syrk=&dsyrk_;
+  decltype(&ssyrk_) syrk_f32=&ssyrk_;
   decltype(&sgemm_) gemm=&sgemm_;
 
   std::vector<double> covariance(const std::vector<double>& residual,const std::vector<double>& mean,
@@ -57,6 +61,18 @@ class TrainingLinalg {
       const int n=int(std::min(chunk_rows,rows-r0));
       fill(r0,size_t(n),chunk.data());
       syrk(&lower,&normal,&dimensions,&n,&alpha,chunk.data(),&dimensions,&one,result.data(),&dimensions);
+    }
+    return result;
+  }
+
+  template<class Fill> std::vector<float> covariance_chunked_f32(int dimensions,size_t rows,Fill fill) const {
+    constexpr size_t chunk_rows=4096;
+    std::vector<float> result(size_t(dimensions)*dimensions,0.0f),chunk(std::min(rows,chunk_rows)*dimensions);
+    const char lower='L',normal='N'; const float alpha=1.0f/float(rows-1),one=1.0f;
+    for (size_t r0=0;r0<rows;r0+=chunk_rows) {
+      const int n=int(std::min(chunk_rows,rows-r0));
+      fill(r0,size_t(n),chunk.data());
+      syrk_f32(&lower,&normal,&dimensions,&n,&alpha,chunk.data(),&dimensions,&one,result.data(),&dimensions);
     }
     return result;
   }
@@ -96,14 +112,16 @@ class TrainingLinalg {
     if (!handle) throw std::runtime_error(std::string("TieredQ: cannot load BLAS: ")+dlerror());
     try {
       result.eigen=symbol<decltype(result.eigen)>(handle,"dsyevd_");
+      result.eigen_f32=symbol<decltype(result.eigen_f32)>(handle,"ssyevd_");
       result.qr=symbol<decltype(result.qr)>(handle,"dgeqrf_");
       result.generate_q=symbol<decltype(result.generate_q)>(handle,"dorgqr_");
       result.syrk=symbol<decltype(result.syrk)>(handle,"dsyrk_");
+      result.syrk_f32=symbol<decltype(result.syrk_f32)>(handle,"ssyrk_");
       result.gemm=symbol<decltype(result.gemm)>(handle,"sgemm_");
     } catch (...) { dlclose(handle); throw; }
     if (selection=="all") return result;
-    if (selection!="covariance") result.syrk=&dsyrk_;
-    if (selection!="eigen") result.eigen=&dsyevd_;
+    if (selection!="covariance") { result.syrk=&dsyrk_; result.syrk_f32=&ssyrk_; }
+    if (selection!="eigen") { result.eigen=&dsyevd_; result.eigen_f32=&ssyevd_; }
     if (selection!="qr") { result.qr=&dgeqrf_; result.generate_q=&dorgqr_; }
     if (selection!="gemm") result.gemm=&sgemm_;
     return result;

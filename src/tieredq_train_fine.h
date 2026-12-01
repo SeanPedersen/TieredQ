@@ -8,6 +8,7 @@
 #include "tieredq_lookup_layout.h"
 #include "tieredq_train_allocation.h"
 #include "tieredq_train_codebook.h"
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -18,9 +19,24 @@ struct FineBooks {
   unsigned prefix_bits;
   std::vector<std::vector<float>> books;
 };
+// Fine books depend only on (prefix_bits, prefix), not on the training data; cache computed books across train() calls.
 inline FineBooks fine_codebooks(const std::vector<float>& prefix,unsigned prefix_bits) {
+  struct CacheEntry { unsigned prefix_bits; std::vector<float> prefix; FineBooks result; };
+  static std::mutex cache_mutex;
+  static std::vector<CacheEntry> cache;
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    for (const auto& entry:cache)
+      if (entry.prefix_bits==prefix_bits && entry.prefix==prefix) return entry.result;
+  }
   FineBooks out{prefix_bits,std::vector<std::vector<float>>(widest_fine_code_bits+1)};
   for (unsigned b=prefix_bits+1;b<=widest_fine_code_bits;++b) out.books[b]=refined_prefix_codebook(prefix,b-prefix_bits);
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    for (const auto& entry:cache)
+      if (entry.prefix_bits==prefix_bits && entry.prefix==prefix) return entry.result;
+    cache.push_back({prefix_bits,prefix,out});
+  }
   return out;
 }
 

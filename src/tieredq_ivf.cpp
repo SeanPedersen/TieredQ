@@ -249,6 +249,7 @@ void TieredQIVFIndex::build(const float* rows,size_t count) {
   if (count && !rows) bad("null vector data");
   const size_t d=codec().config().dimensions;
   build([rows,d](const uint32_t* ids,size_t n,float* out) {
+#pragma omp parallel for schedule(static) if(n>=256 && !omp_in_parallel())
     for (size_t i=0;i<n;++i) std::copy_n(rows+size_t(ids[i])*d,d,out+i*d);
   },count);
 }

@@ -313,6 +313,40 @@ void grid_kernels() {
       require(std::bit_cast<uint64_t>(norms[point])==std::bit_cast<uint64_t>(reference_norms[point]),"grid norm order/boundary");
     }
   }
+  // Verify O(1) bucket tables match exact binary search at every threshold boundary and FP32 SIMD matches scalar.
+  for (unsigned bits=5;bits<=widest_fine_code_bits;++bits) {
+    const auto& bucket=work.books->buckets[bits];
+    const auto& th=work.thresholds[bits];
+    if (!bucket.valid) continue;
+    for (size_t i=0;i<th.size();i+=std::max<size_t>(1,th.size()/64)) {
+      const double t=th[i];
+      for (double x:{std::nextafter(t,-INFINITY),t,std::nextafter(t,INFINITY)})
+        require(bucket.quantize_f64(x,th.data())==quantize_code(x,th),"bucket quantize boundary");
+    }
+    for (double x:{-1e9,1e9,0.0})
+      require(bucket.quantize_f64(x,th.data())==quantize_code(x,th),"bucket quantize extreme");
+  }
+  for (size_t r=0;r<m;++r) {
+    work.z_f[r]=float(work.z[r]);
+    work.v_sigma_f[r]=float(work.v[r]*double(sigma[r]));
+  }
+  float const_dot=0,const_norm=0;
+  factor_invariant_1bit(tiers,levels,*work.books,work.z_f.data(),work.v_sigma_f.data(),work.sigma_sq_f.data(),
+                        float(scale_grid()[0]),float(scale_grid()[scale_grid_points-1]),
+                        const_dot,const_norm,work.varying_1bit);
+  const ScaleGridRowF32 row_f32{work.z_f.data(),work.v_sigma_f.data(),work.sigma_sq_f.data(),work.books,&work.varying_1bit};
+  std::array<float,scale_grid_f32_lanes> scales_f32{},ref_dots_f32{},ref_norms_f32{},dots_f32{},norms_f32{};
+  for (size_t i=0;i<8;++i) scales_f32[i]=float(scale_grid()[i*6]);
+  for (size_t i=8;i<scale_grid_f32_lanes;++i) scales_f32[i]=scales_f32[7];
+  scale_grid_terms_f32(tiers,levels,row_f32,ref_dots_f32.data(),ref_norms_f32.data(),TieredQKernel::scalar,scales_f32.data(),8);
+  for (auto kernel:{TieredQKernel::scalar,TieredQKernel::avx2,TieredQKernel::avx512,TieredQKernel::neon}) {
+    if (!TieredQ::kernel_available(kernel)) continue;
+    scale_grid_terms_f32(tiers,levels,row_f32,dots_f32.data(),norms_f32.data(),kernel,scales_f32.data(),8);
+    for (size_t i=0;i<8;++i) {
+      require(std::fabs(dots_f32[i]-ref_dots_f32[i])<=1e-4f*std::max(1.0f,std::fabs(ref_dots_f32[i])),"f32 grid dot parity");
+      require(std::fabs(norms_f32[i]-ref_norms_f32[i])<=1e-4f*std::max(1.0f,std::fabs(ref_norms_f32[i])),"f32 grid norm parity");
+    }
+  }
 }
 void half_tests() {
   using namespace tieredq_detail;

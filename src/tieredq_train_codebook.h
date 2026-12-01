@@ -2,6 +2,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <omp.h>
 #include <vector>
 namespace tq::tieredq_detail {
 constexpr double pi = 3.14159265358979323846;
@@ -30,7 +31,8 @@ inline double inverse_cdf(double p) {
 // bits (code >> fine_bits) are its prefix code and the prefix book still scores them alone.
 inline std::vector<float> refined_prefix_codebook(const std::vector<float>& prefix,unsigned fine_bits) {
   const size_t cells=prefix.size(),count=size_t(1)<<fine_bits;
-  std::vector<float> book; book.reserve(cells*count);
+  std::vector<float> book(cells*count);
+#pragma omp parallel for schedule(static) if(cells>=16 && !omp_in_parallel())
   for (size_t c=0;c<cells;++c) {
     const double lo=c ? (prefix[c-1]+double(prefix[c]))/2 : -INFINITY;
     const double hi=c+1<cells ? (prefix[c]+double(prefix[c+1]))/2 : INFINITY;
@@ -44,7 +46,7 @@ inline std::vector<float> refined_prefix_codebook(const std::vector<float>& pref
         const double part=cdf(b)-cdf(a);
         if (part>0) levels[i]=(pdf(a)-pdf(b))/part;
       }
-    book.insert(book.end(),levels.begin(),levels.end());
+    for (size_t i=0;i<count;++i) book[c*count+i]=float(levels[i]);
   }
   return book;
 }
