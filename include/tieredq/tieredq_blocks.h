@@ -28,6 +28,9 @@ class TieredQFastBlocks {
   TieredQFastBlocks(const TieredQ& codec, uint32_t format);
   const TieredQ& codec() const { return codec_; }
   uint32_t format() const { return format_; }
+  // Document alignment of the scan kernels' chunks on this CPU for this format: score_range starting on a multiple of
+  // it processes no lead-in documents (callers merging ranges into aligned spans avoid scanning a chunk twice).
+  size_t range_alignment() const;
   // Bytes of a block holding count documents (count may be 0).
   size_t block_bytes(size_t count) const;
   // rows: count codec().encode() rows (bytes_per_vector() each); writes block_bytes(count) bytes.
@@ -47,6 +50,12 @@ class TieredQFastBlocks {
   // Stores one encode() row in slot (< capacity) of a block laid out for capacity documents, replacing what the slot
   // held: the block's bytes then equal pack() of its capacity rows wherever pack() writes them.
   void write_row(uint8_t* block, size_t capacity, size_t slot, const uint8_t* row) const;
+  // Slot rows: stored documents pre-encoded once (encode_slot_rows), then placed by write_slot_row with plain byte
+  // copies; write_slot_row stores the same bytes as write_row of the encode() row. Engines that gather scattered
+  // candidates into a scratch block per query keep slot rows instead of encode() rows.
+  size_t slot_row_bytes() const;
+  void encode_slot_rows(const uint8_t* rows, size_t count, uint8_t* slot_rows) const;
+  void write_slot_row(uint8_t* block, size_t capacity, size_t slot, const uint8_t* slot_row) const;
 
   // One query's prepared tables plus a scan view; not thread-safe, reusable across blocks of this format.
   class Scanner {
@@ -59,6 +68,9 @@ class TieredQFastBlocks {
     // Writes live scores for slots [0, live) of a block laid out for capacity documents (live <= capacity), equal bit
     // for bit to score() of a block packed with those live rows.
     void score(const uint8_t* block, size_t capacity, size_t live, float* scores);
+    // Writes count scores for documents [first, first + count) of a block packed with capacity documents (e.g. one
+    // list or cell of a large block laid out in list order), equal to the matching entries of score().
+    void score_range(const uint8_t* block, size_t capacity, size_t first, size_t count, float* scores);
     struct Impl;
    private:
     friend class TieredQFastBlocks;

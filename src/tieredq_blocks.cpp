@@ -69,10 +69,13 @@ void borrow(FastScanCache& view, const uint8_t* block, size_t count) {
 }
 }  // namespace
 
+namespace { size_t chunk_alignment(const FastScanCache& geometry); }
+
 struct TieredQFastBlocks::Scanner::Impl {
   virtual ~Impl() = default;
   virtual void score(const uint8_t* block, size_t count, float* scores) = 0;
   virtual void score(const uint8_t* block, size_t capacity, size_t live, float* scores) = 0;
+  virtual void score_range(const uint8_t* block, size_t capacity, size_t first, size_t count, float* scores) = 0;
   // New query tables over the same scan view (model_query in model space, or the caller's weights).
   virtual void prepare(const TieredQ& codec, const float* model_query, const TieredQQuery* weights) = 0;
   const FastScanCache* origin = nullptr;  // the TieredQFastBlocks geometry the view copies
@@ -95,6 +98,19 @@ struct TypedScanner final : TieredQFastBlocks::Scanner::Impl {
   void score(const uint8_t* block, size_t capacity, size_t live, float* scores) override {
     if (live > capacity) bad("block live count exceeds its capacity");
     scan(block, capacity, live, scores);
+  }
+  void score_range(const uint8_t* block, size_t capacity, size_t first, size_t count, float* scores) override {
+    if (first + count > capacity) bad("block range exceeds its capacity");
+    if (!count) return;
+    if (!block || !scores) bad("null block buffer");
+    borrow(*view_, block, capacity);
+    // Kernels read whole vectors of documents from an aligned start (levels: a 16-document block, lookups: a 64-document
+    // chunk), so the scan starts there and the lead-in scores are dropped; padding lanes land in scratch.
+    const size_t align = chunk_alignment(*view_);
+    const size_t begin = first / align * align, lead = first - begin;
+    scratch_.resize(lead + count + 2 * align);
+    scan_(prepared_.data(), 1, begin, lead + count, scratch_.data(), scratch_.size());
+    std::copy_n(scratch_.data() + lead, count, scores);
   }
   // Scores documents [0, scored) of a block laid out for count documents.
   void scan(const uint8_t* block, size_t count, size_t scored, float* scores) {
@@ -120,6 +136,9 @@ TieredQFastBlocks::Scanner& TieredQFastBlocks::Scanner::operator=(Scanner&&) noe
 void TieredQFastBlocks::Scanner::score(const uint8_t* block, size_t count, float* scores) { impl_->score(block, count, scores); }
 void TieredQFastBlocks::Scanner::score(const uint8_t* block, size_t capacity, size_t live, float* scores) {
   impl_->score(block, capacity, live, scores);
+}
+void TieredQFastBlocks::Scanner::score_range(const uint8_t* block, size_t capacity, size_t first, size_t count, float* scores) {
+  impl_->score_range(block, capacity, first, count, scores);
 }
 
 std::shared_ptr<const tieredq_detail::FastRowReader> TieredQFastBlocks::make_reader(const TieredQ& codec, const FastScanCache& geometry) {
@@ -163,11 +182,46 @@ TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec, uint32_t format)
 
 size_t TieredQFastBlocks::block_bytes(size_t count) const { return shape_of(*empty_, count).total; }
 
+namespace {
+// Lookup chunks: 64 documents for AVX-512 kernels, 32 for AVX2 (tieredq_scan_int8_avx2.h); levels: 16-document blocks.
+size_t chunk_alignment(const FastScanCache& geometry) {
+  if (!geometry.lookup) return tieredq_detail::fast_scan_block_docs;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  static const bool wide = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
+  return wide ? tieredq_detail::lookup_chunk_docs : tieredq_detail::lookup_chunk_docs / 2;
+#else
+  return tieredq_detail::lookup_chunk_docs;
+#endif
+}
+}  // namespace
+
+size_t TieredQFastBlocks::range_alignment() const { return chunk_alignment(*empty_); }
+
 void TieredQFastBlocks::write_row(uint8_t* block, size_t capacity, size_t slot, const uint8_t* row) const {
   if (!block || !row) bad("null block buffer");
   if (slot >= capacity) bad("block slot out of range");
   const Shape s = shape_of(*empty_, capacity);
   writer_->write(block, {s.padded, s.code_offset, s.tail_block, s.tail_docs}, slot, row);
+}
+
+size_t TieredQFastBlocks::slot_row_bytes() const { return writer_->slot_row_bytes(); }
+
+void TieredQFastBlocks::encode_slot_rows(const uint8_t* rows, size_t count, uint8_t* slot_rows) const {
+  if (!count) return;
+  if (!rows || !slot_rows) bad("null slot row buffer");
+  const Shape s = shape_of(*empty_, 1);
+  std::vector<uint8_t> raw(s.total + alignment, 0);
+  auto* probe = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(raw.data()) + alignment - 1) & ~uintptr_t(alignment - 1));
+  const size_t stride = codec_.bytes_per_vector(), out = slot_row_bytes();
+  for (size_t i = 0; i < count; ++i)
+    writer_->encode_slot(rows + i * stride, {s.padded, s.code_offset, s.tail_block, s.tail_docs}, probe, slot_rows + i * out);
+}
+
+void TieredQFastBlocks::write_slot_row(uint8_t* block, size_t capacity, size_t slot, const uint8_t* slot_row) const {
+  if (!block || !slot_row) bad("null block buffer");
+  if (slot >= capacity) bad("block slot out of range");
+  const Shape s = shape_of(*empty_, capacity);
+  writer_->write_slot(block, {s.padded, s.code_offset, s.tail_block, s.tail_docs}, slot, slot_row);
 }
 
 void TieredQFastBlocks::pack(const uint8_t* rows, size_t count, uint8_t* block) const {

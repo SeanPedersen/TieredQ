@@ -37,6 +37,11 @@ struct LookupProgram {
   std::vector<const uint8_t*> code_of;
   std::array<std::vector<uint8_t>,widest_code_bits+1> split_inverse, identity;
   bool contiguous = false;  // ranks' codes fill the row from bit 0 in rank order
+  // The same slots by rank (sources of rank r: [rank_end[r - 1], rank_end[r])): the pair byte, the field's shift in
+  // it, its mask and the part shift, so a contiguous row decodes in one pass over the ranks.
+  struct Source { uint32_t pair, shift, mask, part_shift; };
+  std::vector<Source> sources;
+  std::vector<uint32_t> rank_end;
 };
 
 inline void build_lookup_program(const FastScanLookupCache& lookup,size_t ranks,LookupProgram& program) {
@@ -66,6 +71,18 @@ inline void build_lookup_program(const FastScanLookupCache& lookup,size_t ranks,
     if (!program.code_of[rank]) bad("lookup layout leaves a coded rank unstored");
     program.contiguous&=program.bit[rank]==next;
   }
+  std::vector<std::vector<LookupProgram::Source>> by_rank(ranks);
+  for (size_t g=0,slot=0;g<program.group_end.size();++g)
+    for (;slot<program.group_end[g];++slot) {
+      const auto& s=program.slots[slot];
+      by_rank[s.rank].push_back({uint32_t(g/lookup_pair_groups),uint32_t(g%lookup_pair_groups*lookup_code_bits)+s.shift,
+                                 s.mask,s.part_shift});
+    }
+  program.sources.clear(); program.rank_end.clear();
+  for (const auto& sources:by_rank) {
+    program.sources.insert(program.sources.end(),sources.begin(),sources.end());
+    program.rank_end.push_back(uint32_t(program.sources.size()));
+  }
 }
 
 // Byte stores alias everything, so the tables are read through local restrict pointers; contiguous codes stream
@@ -73,29 +90,34 @@ inline void build_lookup_program(const FastScanLookupCache& lookup,size_t ranks,
 // One document's pair bytes, the pair p at codes[p * stride].
 inline void read_lookup_codes(const LookupProgram& program,const uint8_t* block,size_t stride,
                        std::vector<uint32_t>& packed,uint8_t* row) {
-  uint32_t* __restrict parts=packed.data();
-  const size_t ranks=packed.size(),groups=program.group_end.size();
-  std::fill_n(parts,ranks,0);
-  const LookupProgram::Slot* __restrict slots=program.slots.data();
-  const uint32_t* __restrict group_end=program.group_end.data();
-  for (size_t g=0,slot=0;g<groups;++g) {
-    const uint32_t nibble=uint32_t(block[g/lookup_pair_groups*stride])>>(g%lookup_pair_groups*lookup_code_bits);
-    for (const size_t end=group_end[g];slot<end;++slot) parts[slots[slot].rank]|=(nibble>>slots[slot].shift&slots[slot].mask)<<slots[slot].part_shift;
-  }
+  // One pass over the ranks: each code assembled from its sources in a register. Contiguous rows stream through a
+  // 64-bit accumulator; others OR each code in at its bit offset (row is zeroed by the caller).
+  const LookupProgram::Source* __restrict sources=program.sources.data();
+  const uint32_t* __restrict rank_end=program.rank_end.data();
   const uint32_t* __restrict bit=program.bit.data();
   const uint32_t* __restrict width=program.width.data();
   const uint8_t* const* __restrict code_of=program.code_of.data();
+  const size_t ranks=program.rank_end.size();
+  auto code=[&](size_t rank,size_t& source) {
+    uint32_t part=0;
+    for (const size_t end=rank_end[rank];source<end;++source) {
+      const auto& s=sources[source];
+      part|=(uint32_t(block[s.pair*stride])>>s.shift&s.mask)<<s.part_shift;
+    }
+    return code_of[rank][part];
+  };
   if (!program.contiguous) {
-    for (size_t rank=0;rank<ranks;++rank) write_code(row,bit[rank],width[rank],code_of[rank][parts[rank]]);
+    for (size_t rank=0,source=0;rank<ranks;++rank) write_code(row,bit[rank],width[rank],code(rank,source));
     return;
   }
   uint64_t pending=0; uint32_t filled=0;
-  for (size_t rank=0;rank<ranks;++rank) {
-    pending|=uint64_t(code_of[rank][parts[rank]])<<filled;
+  for (size_t rank=0,source=0;rank<ranks;++rank) {
+    pending|=uint64_t(code(rank,source))<<filled;
     filled+=width[rank];
     for (;filled>=CHAR_BIT;filled-=CHAR_BIT,pending>>=CHAR_BIT) *row++=uint8_t(pending);
   }
   if (filled) *row=uint8_t(pending);
+  (void)packed;
 }
 
 // Int8 level -> code per tier, as the cache builders quantized each tier's codebook.

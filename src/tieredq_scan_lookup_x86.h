@@ -254,6 +254,76 @@ inline void fast_lookup_tables_avx512(const FastScanLookupCache& cache,const flo
   }
 }
 #endif
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+// AVX2 twin of fast_lookup_tables_avx512: two registers per group (entries 0-7, 8-15), the same scalar sequence per
+// entry (0, then + weight * level per slot in order, no FMA), scale and half-away rounding, so tables match the
+// portable build bit for bit.
+__attribute__((target("avx2")))
+inline void fast_lookup_tables_avx2(const FastScanLookupCache& cache,const float* weights,FastScanLookupQuery& query) {
+  static_assert(lookup_table_entries==16);
+  constexpr size_t lanes=8,halves=lookup_table_entries/lanes;
+  const __m256i codes[halves]={_mm256_setr_epi32(0,1,2,3,4,5,6,7),_mm256_setr_epi32(8,9,10,11,12,13,14,15)};
+  const auto magnitude=_mm256_castsi256_ps(_mm256_set1_epi32(INT32_MAX));
+  alignas(32) float values[lookup_scale_groups*lookup_table_entries];
+  for (size_t section=0,start=0;section<cache.section_ends.size();start=cache.section_ends[section++]) {
+    const size_t count=cache.section_ends[section]-start;
+    auto peak=_mm256_setzero_ps();
+    for (size_t g=0;g<count;++g) {
+      const auto& group=cache.groups[start+g];
+      const auto mask=_mm256_set1_epi32(int((1u<<group.bits)-1));
+      __m256 value[halves]={_mm256_setzero_ps(),_mm256_setzero_ps()};
+      for (uint32_t j=0;j<group.count;++j) {
+        // the book in two registers (levels 0-7, 8-15; lanes past its size read zero, as the AVX-512 masked load):
+        // vpermps picks by the low 3 index bits, bit 3 selects the register, so no gathers
+        const auto& levels=cache.slot_levels(group.slots[j]);
+        const auto size=_mm256_set1_epi32(int(std::min(levels.size(),lookup_table_entries)));
+        const __m256 book[halves]={
+            _mm256_maskload_ps(levels.data(),_mm256_cmpgt_epi32(size,codes[0])),
+            _mm256_maskload_ps(levels.data()+lanes,_mm256_cmpgt_epi32(size,codes[1]))};
+        const auto weight=_mm256_set1_ps(weights[group.slots[j].rank]);
+        const auto shift=_mm256_set1_epi32(int(j*group.bits));
+        for (size_t h=0;h<halves;++h) {
+          const auto index=_mm256_and_si256(_mm256_srlv_epi32(codes[h],shift),mask);
+          const auto upper=_mm256_castsi256_ps(_mm256_cmpgt_epi32(index,_mm256_set1_epi32(int(lanes-1))));
+          const auto level=_mm256_blendv_ps(_mm256_permutevar8x32_ps(book[0],index),_mm256_permutevar8x32_ps(book[1],index),upper);
+          value[h]=_mm256_add_ps(value[h],_mm256_mul_ps(weight,level));
+        }
+      }
+      for (size_t h=0;h<halves;++h) {
+        // x - x is zero exactly for finite x.
+        if (_mm256_movemask_ps(_mm256_cmp_ps(_mm256_sub_ps(value[h],value[h]),_mm256_setzero_ps(),_CMP_EQ_OQ))!=0xFF)
+          throw std::runtime_error("TieredQ: nonfinite fast scan table");
+        _mm256_store_ps(values+g*lookup_table_entries+h*lanes,value[h]);
+        peak=_mm256_max_ps(peak,_mm256_and_ps(value[h],magnitude));
+      }
+    }
+    alignas(32) float peaks[lanes];
+    _mm256_store_ps(peaks,peak);
+    const float largest=*std::max_element(peaks,peaks+lanes);
+    const float scale=largest>0 ? std::max(largest/lookup_quant_max,std::numeric_limits<float>::min()) : 1;
+    query.scales.push_back(scale);
+    const auto divisor=_mm256_set1_ps(scale),half=_mm256_set1_ps(0.5f),one=_mm256_set1_ps(1.0f);
+    const auto low=_mm256_set1_ps(-float(lookup_quant_max)),high=_mm256_set1_ps(float(lookup_quant_max));
+    for (size_t g=0;g<count;++g) {
+      __m256i whole_codes[halves];
+      for (size_t h=0;h<halves;++h) {
+        const auto x=_mm256_div_ps(_mm256_load_ps(values+g*lookup_table_entries+h*lanes),divisor);
+        const auto whole=_mm256_round_ps(x,_MM_FROUND_TO_ZERO|_MM_FROUND_NO_EXC);
+        const auto fraction=_mm256_and_ps(_mm256_sub_ps(x,whole),magnitude);
+        const auto away=_mm256_or_ps(one,_mm256_andnot_ps(magnitude,x));
+        auto rounded=_mm256_blendv_ps(whole,_mm256_add_ps(whole,away),_mm256_cmp_ps(fraction,half,_CMP_GE_OQ));
+        rounded=_mm256_min_ps(_mm256_max_ps(rounded,low),high);
+        whole_codes[h]=_mm256_cvttps_epi32(rounded);
+      }
+      // entries lie in [-lookup_quant_max, lookup_quant_max]: the saturating packs keep them exactly, in order
+      const auto words_low=_mm_packs_epi32(_mm256_castsi256_si128(whole_codes[0]),_mm256_extracti128_si256(whole_codes[0],1));
+      const auto words_high=_mm_packs_epi32(_mm256_castsi256_si128(whole_codes[1]),_mm256_extracti128_si256(whole_codes[1],1));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(query.tables.data()+(start+g)*lookup_table_entries),
+          _mm_packs_epi16(words_low,words_high));
+    }
+  }
+}
+#endif
 inline void fast_lookup_tables_scalar(const FastScanLookupCache& cache,const float* output,FastScanLookupQuery& query) {
   std::array<float,lookup_scale_groups*lookup_table_entries> values;
   for (size_t section=0,start=0;section<cache.section_ends.size();start=cache.section_ends[section++]) {
@@ -297,6 +367,10 @@ inline FastScanLookupQuery fast_lookup_query(const FastScanLookupCache& cache,co
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
   if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) {
     fast_lookup_tables_avx512(cache,output.data(),query);
+    return query;
+  }
+  if (__builtin_cpu_supports("avx2")) {
+    fast_lookup_tables_avx2(cache,output.data(),query);
     return query;
   }
 #endif

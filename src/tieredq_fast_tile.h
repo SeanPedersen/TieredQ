@@ -18,6 +18,12 @@ struct BlockPlacement {
   size_t padded = 0, code_offset = 0, tail_block = SIZE_MAX, tail_docs = 0;
 };
 
+// A slot's code bytes in any block are `chunks` runs of `chunk` bytes, run c at base + c * stride: one pair byte per
+// 256-document lookup block row, 4 int8 levels per scan group, or one 4-byte code word per word row.
+struct SlotChunks {
+  size_t base = 0, stride = 0, chunk = 0, chunks = 0;
+};
+
 class FastTileWriter {
  public:
   // geometry_storage: the format's empty fast storage.
@@ -36,6 +42,48 @@ class FastTileWriter {
   }
   FastTileWriter(const FastTileWriter&)=delete;
   FastTileWriter& operator=(const FastTileWriter&)=delete;
+
+  // Slot rows: a document's fast fields in slot order (factor u16 | correction u16 | centroid u8 | code chunks), so
+  // placing a stored document in a block is a copy instead of write()'s per-group re-encoding.
+  static constexpr size_t slot_header_bytes=2*sizeof(uint16_t)+sizeof(uint8_t);
+  size_t slot_row_bytes() const { const auto c=chunks_of({},0); return slot_header_bytes+c.chunks*c.chunk; }
+  // row: one encode() row; probe: zeroed block_bytes of a one-document block of `placement` (written and re-zeroed).
+  void encode_slot(const uint8_t* row,const BlockPlacement& placement,uint8_t* probe,uint8_t* out) const {
+    write(probe,placement,0,row);
+    std::memcpy(out,probe,sizeof(uint16_t));
+    std::memcpy(out+sizeof(uint16_t),probe+placement.padded*sizeof(uint16_t),sizeof(uint16_t));
+    out[2*sizeof(uint16_t)]=probe[placement.padded*2*sizeof(uint16_t)];
+    const auto c=chunks_of(placement,0);
+    uint8_t* codes=probe+placement.code_offset;
+    for (size_t i=0;i<c.chunks;++i) {
+      std::memcpy(out+slot_header_bytes+i*c.chunk,codes+c.base+i*c.stride,c.chunk);
+      std::memset(codes+c.base+i*c.stride,0,c.chunk);
+    }
+    std::memset(probe,0,placement.padded*(2*sizeof(uint16_t)+sizeof(uint8_t)));
+  }
+  // Same bytes as write() of the row slot_row was encoded from.
+  void write_slot(uint8_t* block,const BlockPlacement& placement,size_t slot,const uint8_t* slot_row) const {
+    std::memcpy(block+slot*sizeof(uint16_t),slot_row,sizeof(uint16_t));
+    std::memcpy(block+(placement.padded+slot)*sizeof(uint16_t),slot_row+sizeof(uint16_t),sizeof(uint16_t));
+    block[placement.padded*2*sizeof(uint16_t)+slot]=slot_row[2*sizeof(uint16_t)];
+    const auto c=chunks_of(placement,slot);
+    uint8_t* codes=block+placement.code_offset+c.base;
+    const uint8_t* source=slot_row+slot_header_bytes;
+    if (c.chunk==1) { for (size_t i=0;i<c.chunks;++i) codes[i*c.stride]=source[i]; return; }
+    for (size_t i=0;i<c.chunks;++i) std::memcpy(codes+i*c.stride,source+i*c.chunk,c.chunk);
+  }
+  SlotChunks chunks_of(const BlockPlacement& placement,size_t slot) const {
+    if (geometry_.lookup) {
+      const size_t pairs=geometry_.lookup->pairs(),block=slot/lookup_block_docs;
+      return {block*pairs*lookup_block_docs+slot%lookup_block_docs,
+              block==placement.tail_block ? placement.tail_docs : lookup_block_docs,1,pairs};
+    }
+    if (geometry_.code_lookup()) {
+      const size_t words=geometry_.code_words();
+      return {fast_code_word_position(words,slot,0),fast_scan_group_bytes,fast_code_word_bytes,words};
+    }
+    return {fast_level_position(geometry_.groups,slot,0),fast_scan_group_bytes,fast_scan_coordinates_per_group,geometry_.groups};
+  }
 
   void write(uint8_t* block,const BlockPlacement& placement,size_t slot,const uint8_t* row) const {
     if (row[code_bytes_]>=centroids_) bad("invalid fast centroid id");
