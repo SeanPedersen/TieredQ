@@ -579,8 +579,8 @@ Cost per index:
 - IVF-SQ8 without refine is 6-30x slower (0.946 at 1.4 ms).
 
 Open issues:
-- HyperHull's effort curve flattens near 0.987: rerank grows only with sqrt(effort). The prototype reached 0.992 with
-  wider rerank, so retune effort above ~3.
+- ~~HyperHull's effort curve flattens near 0.987~~: fixed by the effort retune below. Fine-cell coverage was the
+  limit, not rerank.
 - Build RSS is +390 MB from holding z plus the graph build buffers; port `stream_z`.
 
 ### Library build RAM: projections modes + graph scratch (2026-12-01, DBpedia/SIFT-100k, local 8 thr, uncommitted)
@@ -625,3 +625,222 @@ Scripts in playground `hh_bench/`: `build_ram.py` (overhead = VmHWM after `clear
 - Stream peak at 1536-d is now set by PCA (sample 32,768 x 1536 x 4 B = 201 MB; stage peak 242 MB) and encode
   (SQ8 store 150 MB + sketches). Next lever there: accumulate the PCA scatter slab by slab (stream path only), or
   hold z as fp16 (half of z, no re-projection).
+
+### Effort retune (2026-12-01, DBpedia/SIFT-100k, 1 pinned core, uncommitted)
+
+Scripts in playground `hh_bench/`: `effort_grid.py` (rerank x refine), `effort_expand.py` (ceiling, hops,
+expand widths, fine_cells), `effort_fine.py` (timed shortlist x fine_cells grid), `effort_ab.py` (old vs new A-B-A').
+
+- **Rerank / refine were not the limit.** At effort 4-8, rerank past 60 adds <= 0.0025 (DBpedia) and nothing on
+  SIFT past 30; refine x1.5-2 adds nothing. hops 2 / expand_exact 16-32: <= +0.003, only at effort <= 3.
+- **Fine-cell coverage is.** fine_cells x2 at the same shortlist adds +0.0025-0.005. SQ8 ceiling (all cells,
+  exhaustive rerank): DBpedia 0.9938, SIFT 0.9920. The old curve stopped at 0.990 because shortlist hit the list
+  cap at effort 8 and fine_cells = 2.5 x shortlist stopped with it.
+- **New `search_params`**: effort <= 2 unchanged; above it shortlist 2 sqrt(L) sqrt(2e), fine_cells 5 sqrt(L) e
+  (capped at the shortlisted cells), refine / rerank unchanged.
+
+| effort | DBpedia old | DBpedia new | SIFT old | SIFT new |
+|---|---|---|---|---|
+| 4 | 0.9848 / 127 us | 0.9840 / 126 us | 0.9866 / 98 us | 0.9866 / 93 us |
+| 8 | 0.9898 / 209 us | 0.9894 / 194 us | 0.9902 / 170 us | 0.9902 / 151 us |
+| 12 | 0.9898 / 221 us | 0.9908 / 265 us | 0.9902 / 182 us | 0.9912 / 209 us |
+| 16 | 0.9900 / 255 us | 0.9914 / 342 us | 0.9902 / 191 us | 0.9916 / 268 us |
+
+### Library at 1M vs FAISS (2026-12-01, local i7-8550U, effort retune in, uncommitted)
+
+Setup:
+- Scripts in playground `hh_bench/`: `fair_1m.py` (1 pinned core us, then 8-thread QPS on 4,000 queries),
+  `summarize_1m.py`, `build_ram.py`. Logs `fair_1m.log`, `build_ram_1m.log`.
+- 1,024 lists. HyperHull at its defaults (SQ8 final), graph_k 16 and 0, effort 0.5-16.
+- FAISS is `IVF1024,PQ{64|50}x4fs,Refine(SQ8)`, nprobe 8-256 x k_factor 2-16.
+- **The SIFT/GloVe timings below were taken while a Rust build ran on the host; SIFT was re-timed quietly
+  (`fair_1m_quiet.log`): HH 0.9498 @ 101 us vs FAISS 0.9518 @ 109 us, 0.97 159 vs 161 us, 0.98 249-334 vs 195 us.
+  So SIFT-1M is a tie up to 0.97, and HH loses 1.3-1.7x only at >= 0.98.** Instruction counts agree (below).
+
+SIFT-1M, best time / QPS reaching each recall@10:
+
+| | 0.90 | 0.95 | 0.97 | 0.98 | 0.985 |
+|---|---|---|---|---|---|
+| HH graph, 1 core | 85 us | 147 | 183 | 428 | 559 |
+| HH no graph, 1 core | 106 | 174 | 309 | 462 | 770 |
+| FAISS, 1 core | 81 | 115 | 170 | 208 | 275 |
+| HH graph, 8 thr QPS | 47.3k | 18.4k | 15.5k | 5.6k | 4.2k |
+| FAISS, 8 thr QPS | 39.3k | 26.5k | 17.6k | 15.2k | 10.4k |
+
+- The HH curve tops out at 0.989 (effort 16, 1.06 ms); FAISS at 0.9856 within its grid.
+
+GloVe-1.18M (angular), 1 core:
+
+| recall@10 | HH graph | HH no graph | FAISS |
+|---|---|---|---|
+| ~0.91 | 0.9096 / 356 us | 0.8968 / 272 us | 0.9070 / 289 us |
+| ~0.93 | 0.9292 / 426 us | 0.9196 / 391 us | 0.9306 / 393 us |
+| ~0.94 | 0.9416 / 531 us | 0.9348 / 510 us | 0.9374 / 491 us |
+| 0.956 / 0.964 | 733 / 971 us | | not reached (grid max 0.9374) |
+
+Cost per index:
+
+| | build (8 thr) | build overhead | index | B/row |
+|---|---|---|---|---|
+| SIFT HH graph / no graph | 25-27 / 7.6-8.2 s | 550 / 301 MB | 270 / 209 MB | 283 / 219 |
+| SIFT FAISS | 8.3-10.5 s | 569 MB | 161 MB | 169 |
+| GloVe HH graph / no graph | 36 / 6.1-7.1 s | 606 / 303 MB | 287 / 215 MB | 254 / 190 |
+| GloVe FAISS | 7.6-13 s | 531 MB | 151 MB | 134 |
+
+Verdict (low-dimensional 1M sets; SIFT corrected by the quiet re-run above): tie up to 0.97, loss above.
+- **Where we lose:**
+  - SIFT search is 1.3-1.7x slower at 0.98-0.985 (1 core, quiet); 8-thread QPS is 1.4-3x lower from 0.97 up.
+  - GloVe is 1.2x slower at 0.91 and about equal at 0.93-0.94.
+  - Index B/row is 1.7-1.9x FAISS's, from the sketch and the graph; the SQ8 rows are the same size.
+  - The graph build takes 70% (SIFT) / 83% (GloVe) of build time, so graph builds are 2.6-4.8x slower than FAISS.
+- **Where we win:**
+  - GloVe recall past 0.94: HH reaches 0.956-0.964, beyond FAISS's grid (FAISS needs k_factor > 16 there).
+  - Without the graph, build RAM is about half of FAISS's at equal or faster build time.
+- At 1536-d the projection cost is amortized and HH wins (1.7-1.8x, see above). At 100-128-d the sketch + graph
+  overhead per row is about the same size as the vector, and FAISS fast-scan PQ is cheaper. Baseline for #68.
+
+### landmark-nomic-768 (VIBE, 760,757 x 768 normalized, 2026-12-01, local, uncommitted)
+
+Data: `huggingface.co/datasets/vector-index-bench/vibe` `landmark-nomic-768-normalized.hdf5`, converted to
+`~/data/ann/vibe/landmark_{base,q,gt}.npy` (test queries 500-999, file GT = exact L2 on the normalized rows).
+Loader: playground `hh_bench/bench_data.py`. Logs `fair_landmark.log`, `fair_landmark_kf.log` (FAISS k_factor 16-128).
+PCA energy in the top 64 / 256 dims: 0.69 / 0.92 (DBpedia-1536 0.49 / 0.81, GloVe 0.72 at 64 of 100, SIFT 0.94 at
+64 of 128: SIFT decays fast, GloVe is the flat one).
+
+| recall@10 (1 core) | HH graph | HH no graph | FAISS IVF1024,PQ96x4fs,Refine(SQ8) |
+|---|---|---|---|
+| 0.975 | 0.9758 @ 71 us | ~86 us | 0.9750 @ 253 us (nprobe 16 kf 64) |
+| 0.986 | 0.9860 @ 96 us | 110 us | 0.9858 @ 292 us (32 / 64) |
+| 0.990 | 0.9902 @ 117 us | 171 us | 0.9910 @ 699 us (128 / 128) |
+| ceiling | 0.9930 (effort 6) | 0.9930 | 0.9910 in grid |
+
+- 8 threads: HH 67k / 37k / 21k QPS at 0.976 / 0.986 / 0.992; FAISS 25k at 0.95, kf 16 tops out at 0.965.
+- Build: HH 27-28 s (graph) / 11 s (no graph) vs FAISS 35-38 s. Overhead above the 2.2 GB input: 3.56 / 3.38 vs
+  4.06 GB. Index 719 / 673 vs 602 MB (991 / 927 vs 829 B/row).
+- Why HH wins here: PQ96x4 is 8 dims per 4-bit subquantizer, too coarse at 768-d, so FAISS needs k_factor 64-128
+  (640-1,280 SQ8 distances at 768-d per query). HH's PCA-256 sketch holds 92% of the energy, so it reranks 20-60.
+
+### Why FAISS fast-scan is fast (SIFT-1M, perf on the search loop, 1 core, quiet host)
+
+Scripts: playground `hh_bench/profile_1m.sh <stat|record> <ds> <rows> hh <effort> | faiss <nprobe> <kf>`
+(`EVENTS=` overrides the counters), logs `profile_sift.log`, `profile_sift_mem.log`.
+
+| per query | HH effort 1 (0.9498) | FAISS 32/8 (0.9518) | HH effort 4 (0.9798) | FAISS 64/16 (0.9824) |
+|---|---|---|---|---|
+| instructions | 475 k | 954 k | 1,422 k | 1,729 k |
+| cycles | 304 k (IPC 1.6) | 388 k (IPC 2.5) | 874 k (IPC 1.6) | 679 k (IPC 2.5) |
+| L3-miss stall cycles | 45 k | 33 k | | |
+| branch misses | 2 k | 2 k | 5 k | 3 k |
+| rows scanned (est.) | ~4.9 k (160 cells x ~30) | ~31 k (32 lists x ~977) | ~10 k | ~62 k |
+
+- FAISS spends ~12 cycles per scanned row, everything included. The fast-scan kernel:
+  - Each subquantizer's 16-entry uint8 LUT lives in a register, and `vpshufb` looks up 32 rows per instruction.
+  - Codes are interleaved in 32-row blocks, so sums accumulate vertically in uint16 with no horizontal adds.
+  - ~1,000-row lists are contiguous streams the hardware prefetcher follows.
+  - The coarse step (`fvec_L2sqr`, 1,024 x 128) is 10-15% of time.
+- HH scans 6x fewer rows but spends ~60 cycles per row.
+  - `plane_scores` takes 31-45% of cycles, and 20% of its samples sit on the `prefetcht0` after the row load.
+  - It reads ~30-row (~1 KB) cells scattered across memory, so every cell starts a fresh DRAM stream.
+  - Its per-row horizontal layout costs `maddubs` + `madd` + `phaddd` per row.
+  - Selection (`kth_key`, `select_smallest`) is another 15-19%.
+- So the LUT is half of the answer; the other half is layout (32-row vertical blocks, long contiguous lists).
+
+Ideas, cheapest first:
+- Prefetch the next selected cell while scanning the current one.
+- Larger fine cells at 1M (`fine_per_coarse` 8-16).
+- A fast-scan layout for the MSB plane: 2 bits x 2 dims = one nibble, so 64 nibble LUTs over 32-row blocks.
+
+### Fast-scan transfer attempts (2026-12-01, SIFT 10K/100K/1M + landmark, 1 pinned core): all negative, reverted
+
+Harness: playground `hh_bench/speed.py <ds> <rows> [efforts]` (caches the serialized index in ~/data/ann/hh_cache;
+`REBUILD=1` after format changes), `reinstall.sh`, `profile_1m.sh` (now `{cycles,instructions}` grouped per symbol).
+
+- **The 1M scan is not memory bound.** THP is on, TLB walks are ~5k cycles per query, and L3-miss stalls are
+  ~10% of 316k cycles (effort 1).
+- **Cross-cell prefetch** (2 selected cells ahead): one run read -5..-12% at 1M, but a quiet repeat on the same
+  cached index was equal to baseline (52 / 83 / 137 / 235 vs 54 / 83 / 138 / 233 us), and cycles were 316k vs 304k.
+  Noise; reverted.
+- **fine_per_coarse 16** (2x larger cells): worse at 1M on SIFT and landmark (0.974 @ 224 us vs 0.970 @ 128 us),
+  even at 100K. Finer cells route better than they cost.
+- **FAISS-style transposed sketch MSB plane** (32-record blocks, 64 uint8 nibble LUTs via vpshufb, uint16 even/odd
+  accumulation; format v2):
+  - Recall was identical at 10K to 1M, so the uint8 LUT is precise enough.
+  - The kernel ran ~13 instructions per computed row, vs ~30 for the row kernel.
+  - Net it was slower: 758k vs 496k instructions per query at 1M effort 1; 115 vs 78 us at 1M, 50 vs 36 us at 100K.
+  - Cause: cells are ~30 rows at 1M (~12 at 100K, ~3 at 10K) and start mid-block. Each spans ~2 blocks, so the
+    kernel computes ~14k rows for ~4.9k needed.
+  - The refine and expansion rows must also be gathered from the transposed blocks (9% of instructions).
+  - Zero waste would cap the gain at ~15% at 1M. Padding cells to blocks costs +16 B/row at 1M, +50 B/row at 100K.
+- **Lesson:** fast-scan pays because IVF lists are ~1,000 contiguous rows. HyperHull's speed comes from scanning 6x
+  fewer rows in tiny fine cells, and that granularity is exactly what blocked SIMD layouts can't use. The remaining
+  per-query cost is spread out: sketch kernel 30%, selection ~20%, fine-cell ranking ~16%, refine/expand ~15%.
+  No single kernel change gives more than ~10-15%.
+
+### Conceptual leaps probed (2026-12-01, local, loaded host: recall and op counts trustworthy, µs only within a run)
+Scripts / logs: playground/experiments/hh_bench/{oracle_stop,cascade_stop,graph_walk,graph_proto}.py + .log.
+- **#1 adaptive per-query effort / early stopping: not worth it.**
+  - Oracle (each query at its smallest sufficient effort) would be 1.8-6x at equal recall; 56-87% of queries are
+    done at effort 0.5.
+  - Realistic rule (stop when top-10 at effort e equals top-10 at e/2) recovers only 1.0-1.16x on SIFT-1M,
+    1.1-1.27x landmark, 1.2-1.45x GloVe, and only with an incremental engine. Restarting per rung is 0.55-0.8x.
+    Stable-looking queries still miss neighbours.
+- **#2 graph best-first search (#68): strong positive.**
+  - The current multi-hop expand (hops / expand_from / expand_exact) saturates after 2 hops: ~+0.005 recall.
+  - Python prototype: HNSW-style best-first (ef) from HH effort-0.5 top-10 seeds, exact fp32 distances, counting
+    distance evals per query:
+
+    | set | graph | 0.98 | 0.99 | top |
+    |---|---|---|---|---|
+    | SIFT-100K | exact 16-NN + reverse (HH graph, best case) | ~570 | n/a | 0.986 @ 982 |
+    | SIFT-100K | RNG-pruned, exact 64-NN candidates, mean deg 14 | ~300 | 487 | 0.999 @ 1,527 |
+    | SIFT-100K | RNG-pruned, HH self-search candidates, mean deg 9.6 | ~350 | 637 | 0.998 @ 1,136 |
+    | SIFT-1M | RNG-pruned, HH self-search candidates, mean deg 11.2 | ~857 (0.982) | ~1,400 | 0.993 @ 1,578 |
+
+  - Fixed HH at 1M: 0.986 @ effort 8 (444 µs), 0.989 @ effort 16 (810 µs). FAISS: 0.98 @ ~195 µs.
+  - Measured cost per eval (quiet host, hh_bench/eval_cost/eval_cost.cpp): random 128 B SQ8 rows at 1M cost 45 ns
+    with each neighbour batch (8-16) prefetched, 80-88 ns without.
+  - With ~55 ns per eval including heap and visited set: 0.98 ≈ 57 + 47 ≈ 105 µs, 0.993 ≈ 57 + 87 ≈ 145 µs. That is
+    ~1.9x FAISS at 0.98 and ~5.6x fixed HH at 0.989. Still an estimate until implemented; SQ8 instead of fp32
+    costs some recall.
+  - Quiet re-time of #1 on SIFT-1M: same verdict, 1.02-1.19x incremental, 0.57-0.66x restart.
+  - Fix needed:
+    - Prune the graph by RNG / HNSW from the existing self-search candidates.
+    - Store a variable degree (mean 10-14, below today's 16).
+    - Replace the fixed-hop expand with an ef-bounded best-first walk on SQ8, prefetching neighbour batches.
+
+### GH #68: CSR RNG graph, best-first `LinearPool` walk, centered `dot_u8_i16`, and high-dim `nav_q4` (2026-12-01, uncommitted)
+
+Implemented in `src/ivf_hyperhull_{kernels.h,state.h,encode.cpp,build.cpp,engine.{h,cpp},graph.cpp,index.cpp}`,
+`include/tieredq/ivf_hyperhull.h`, `bindings/ivf_hyperhull.cpp`, and `tests/test_ivf_hyperhull.cpp`:
+
+- **Centered `dot_u8_i16_avx2` SQ8 kernel (`sq8_norm2`, 4 B/row):** centers SQ8 codes around 128 (`v = step * (code - 128)`)
+  to prevent catastrophic cancellation on signed/normalized vectors (GloVe, Landmark, DBpedia), using `vpmovzxbw` +
+  `vpmaddwd` (~24 instructions / ~10 cycles for 128-d vs ~112 instructions for `l2_sq8_avx2`). Final top-k results are
+  exact-rescored with `l2_sq8`.
+- **High-dim 4-bit PCA navigation store (`nav_q4`, when `dimensions > pca_dims` and `graph_k > 0`):** contiguous 128 B
+  4-bit nibble-packed PCA-256 codes (`pca_dims / 2` bytes = 2 cache lines) + 8 B `[|z_hat|^2 + outside2, sqrt(outside2)]`.
+  Both graph build and best-first walk run on 128 B `nav_q4` (~14 cycles/eval via `nibble_lanes`), reranking only the top
+  `rerank` beam results on full-dim SQ8/FP16.
+- **Trimmed graph-mode storage:** when `graph_k > 0`, `sketch_suffix`, `sketch_full_terms`, and `record_cell` are never
+  allocated/serialized (saves 44 B/row on SIFT/GloVe, 108 B/row on Landmark/DBpedia); `graph_k=0` keeps full sketches.
+  Serialization bumped to `format_version = 2` (v1 files remain readable).
+- **CSR RNG graph (`src/ivf_hyperhull_graph.cpp`, default `graph_k = 24`):**
+  - Tried and rejected: (a) 1-pass ParlayANN batch-incremental Vamana (needed 2.4× wider `ef` at 1M and slower build on
+    GloVe due to hubness/flat-spectrum expansion), (b) 2-stage IVF-seed + multi-hop graph polish (+9–18 s build for ≤0.002
+    recall gain).
+  - Winner: compact MSB-only self-search (`32/64/48/0` at 1024 lists, scoring on compact `sq8`/`nav_q4`) with immediate
+    forward RNG pruning (`alpha = 1.0`, avoiding any N × C candidate matrix) + deterministic reverse-edge RNG merge with
+    fast-path copy when `deg <= max_deg`. Bit-for-bit deterministic independent of thread count.
+- **Best-first `LinearPool` walk (`IVFHyperHullSearch::ef`):** flat sorted beam in L1 cache with checked-bit cursor,
+  word-deduplicated `touched_words_` bitset reset, and back-to-back neighbor batch prefetching. `search_params(effort)`
+  uses a scale-invariant MSB seed (`~1.5 * sqrt(rows) * effort^0.25` rows) + `ef = 32 * effort` + dimension-aware
+  `rerank`.
+
+Full-scale results vs FAISS `IVF1024,PQ{dims/8}x4fs,Refine(SQ8)` (`fair_1m.py` + `build_ram.py`, laptop i7-8550U):
+
+| Dataset | Build (8 thr) | Build RAM | B/row | 1-core µs (HH vs FAISS) | 8-thr QPS (HH vs FAISS) |
+|---|---|---|---|---|---|
+| **landmark-nomic-768** (760K × 768) | **23.1 s** vs 35–38 s | **3,606** vs 4,056 MB | 1,005 vs 829 | 0.974: **78** vs 253 · 0.986: **86** vs 292 · 0.990: **112** vs 699 | **42k / 38k / 29k** vs 25k @ 0.95 |
+| **DBpedia-1536** (305K × 1536) | **20.0 s** vs 87.9 s | — | 1,802 vs 1,666 | 0.957: **124** vs 274 · 0.974: **182** vs 337 · 0.979: **278** vs 395 | **25k / 15k / 11k** vs 8.5k / 6.7k / 5.9k |
+| **SIFT-1M** (1M × 128) | 21.6–22.6 s vs 8.8 s | **552** vs 569 MB | 244 vs 169 | 0.964: **91** vs 127 · 0.981: **140** vs 195 · 0.985: **200** vs 249 · 0.987: **233** vs 402 | **35k / 23k / 17k / 13k** vs 23k / 15k / 10k / 9k |
+| **GloVe-1.18M** (1.18M × 100) | 29.8 s vs 15.1 s | 639 vs 531 MB | 230 vs 134 | 0.82: **129** vs 148 · 0.86: 210 vs 202 · 0.91: 511 vs 336 | **29k / 19k** / 7.4k vs 14k / 14k / 8.8k |

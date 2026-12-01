@@ -26,6 +26,10 @@ struct Kernels {
   void (*plane_scores)(const int8_t* weights, const uint8_t* rows, size_t count, const float* terms, float add,
                        float scale, float resid_weight, int32_t* dots, float* scores);
   float (*l2_sq8)(const float* centered, const float* step, const uint8_t* codes, size_t dims);  // centered = q - lo
+  int32_t (*dot_u8_i16)(const int16_t* weights, const uint8_t* codes, size_t dims);
+  float (*l2_sq8_pair)(const float* step, const uint8_t* a, const uint8_t* b, size_t dims);
+  int32_t (*nibble_dot)(const int8_t* weights, size_t blocks, const uint8_t* codes);
+  float (*l2_nibble_pair)(const float* step, size_t blocks, const uint8_t* a, const uint8_t* b);
   float (*l2_fp16)(const float* query, const uint16_t* row, size_t dims);
   float (*l2_f32)(const float* query, const float* row, size_t dims);
 };
@@ -85,6 +89,33 @@ inline float l2_sq8_scalar(const float* centered, const float* step, const uint8
   for (size_t i = 0; i < dims; ++i) {
     const float d = step[i] * float(codes[i]) - centered[i];
     sum += d * d;
+  }
+  return sum;
+}
+inline int32_t dot_u8_i16_scalar(const int16_t* weights, const uint8_t* codes, size_t dims) {
+  int32_t sum = 0;
+  for (size_t i = 0; i < dims; ++i) sum += int32_t(weights[i]) * int32_t(codes[i]);
+  return sum;
+}
+inline float l2_sq8_pair_scalar(const float* step, const uint8_t* a, const uint8_t* b, size_t dims) {
+  float sum = 0;
+  for (size_t i = 0; i < dims; ++i) {
+    const float d = step[i] * (float(a[i]) - float(b[i]));
+    sum += d * d;
+  }
+  return sum;
+}
+inline float l2_nibble_pair_scalar(const float* step, size_t blocks, const uint8_t* a, const uint8_t* b) {
+  float sum = 0;
+  for (size_t blk = 0; blk < blocks; ++blk) {
+    const uint8_t* pa = a + blk * (block_dims / 2);
+    const uint8_t* pb = b + blk * (block_dims / 2);
+    const float* s = step + blk * block_dims;
+    for (size_t j = 0; j < block_dims / 2; ++j) {
+      const float d0 = s[j] * (float(pa[j] & 15) - float(pb[j] & 15));
+      const float d1 = s[block_dims / 2 + j] * (float(pa[j] >> 4) - float(pb[j] >> 4));
+      sum += d0 * d0 + d1 * d1;
+    }
   }
   return sum;
 }
@@ -230,6 +261,78 @@ TQ_HYPERHULL_AVX2 inline float l2_sq8_avx2(const float* centered, const float* s
   }
   return sum;
 }
+TQ_HYPERHULL_AVX2 inline int32_t dot_u8_i16_avx2(const int16_t* weights, const uint8_t* codes, size_t dims) {
+  __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
+  size_t i = 0;
+  for (; i + 32 <= dims; i += 32) {
+    const __m256i c0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + i)));
+    const __m256i c1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + i + 16)));
+    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(c0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(weights + i))));
+    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(c1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(weights + i + 16))));
+  }
+  if (i + 16 <= dims) {
+    const __m256i c0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + i)));
+    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(c0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(weights + i))));
+    i += 16;
+  }
+  int32_t sum = hsum_i32(_mm256_add_epi32(acc0, acc1));
+  for (; i < dims; ++i) sum += int32_t(weights[i]) * int32_t(codes[i]);
+  return sum;
+}
+TQ_HYPERHULL_AVX2 inline float l2_sq8_pair_avx2(const float* step, const uint8_t* a, const uint8_t* b, size_t dims) {
+  __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+  size_t i = 0;
+  for (; i + 16 <= dims; i += 16) {
+    const __m256i va = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i)));
+    const __m256i vb = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i)));
+    const __m256i diff = _mm256_sub_epi16(va, vb);
+    const __m256 d0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(diff))),
+                                    _mm256_loadu_ps(step + i));
+    const __m256 d1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(diff, 1))),
+                                    _mm256_loadu_ps(step + i + 8));
+    acc0 = _mm256_fmadd_ps(d0, d0, acc0);
+    acc1 = _mm256_fmadd_ps(d1, d1, acc1);
+  }
+  float sum = hsum_f32(_mm256_add_ps(acc0, acc1));
+  for (; i < dims; ++i) {
+    const float d = step[i] * (float(a[i]) - float(b[i]));
+    sum += d * d;
+  }
+  return sum;
+}
+TQ_HYPERHULL_AVX2 inline int32_t nibble_dot_avx2(const int8_t* weights, size_t blocks, const uint8_t* codes) {
+  return hsum_i32(nibble_lanes(weights, blocks, codes));
+}
+TQ_HYPERHULL_AVX2 inline void accum_i8_sq32(__m256i diff8, const float* st, __m256& acc0, __m256& acc1) {
+  const __m128i lo16 = _mm256_castsi256_si128(diff8);
+  const __m128i hi16 = _mm256_extracti128_si256(diff8, 1);
+  const __m256 f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo16)), _mm256_loadu_ps(st));
+  const __m256 f1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo16, 8))),
+                                  _mm256_loadu_ps(st + 8));
+  const __m256 f2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi16)), _mm256_loadu_ps(st + 16));
+  const __m256 f3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi16, 8))),
+                                  _mm256_loadu_ps(st + 24));
+  acc0 = _mm256_fmadd_ps(f0, f0, acc0);
+  acc1 = _mm256_fmadd_ps(f1, f1, acc1);
+  acc0 = _mm256_fmadd_ps(f2, f2, acc0);
+  acc1 = _mm256_fmadd_ps(f3, f3, acc1);
+}
+TQ_HYPERHULL_AVX2 inline float l2_nibble_pair_avx2(const float* step, size_t blocks, const uint8_t* a,
+                                                   const uint8_t* b) {
+  const __m256i mask = _mm256_set1_epi8(15);
+  __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+  for (size_t blk = 0; blk < blocks; ++blk) {
+    const __m256i pa = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + blk * (block_dims / 2)));
+    const __m256i pb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + blk * (block_dims / 2)));
+    const __m256i d_lo = _mm256_sub_epi8(_mm256_and_si256(pa, mask), _mm256_and_si256(pb, mask));
+    const __m256i d_hi = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(pa, 4), mask),
+                                         _mm256_and_si256(_mm256_srli_epi16(pb, 4), mask));
+    const float* s = step + blk * block_dims;
+    accum_i8_sq32(d_lo, s, acc0, acc1);
+    accum_i8_sq32(d_hi, s + block_dims / 2, acc0, acc1);
+  }
+  return hsum_f32(_mm256_add_ps(acc0, acc1));
+}
 TQ_HYPERHULL_AVX2 inline float l2_fp16_avx2(const float* query, const uint16_t* row, size_t dims) {
   __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
   size_t i = 0;
@@ -272,10 +375,11 @@ inline bool avx2_available() {
 inline const Kernels& kernels(TieredQKernel choice) {
   using namespace kernel_detail;
   static const Kernels scalar{plane_rows_scalar, suffix_rows_scalar, plane_scores_scalar, l2_sq8_scalar,
+                              dot_u8_i16_scalar, l2_sq8_pair_scalar, nibble_dot_scalar, l2_nibble_pair_scalar,
                               l2_fp16_scalar, l2_f32_scalar};
 #ifdef TQ_HYPERHULL_X86
-  static const Kernels avx2{plane_rows_avx2, suffix_rows_avx2, plane_scores_avx2, l2_sq8_avx2, l2_fp16_avx2,
-                            l2_f32_avx2};
+  static const Kernels avx2{plane_rows_avx2, suffix_rows_avx2, plane_scores_avx2, l2_sq8_avx2, dot_u8_i16_avx2,
+                            l2_sq8_pair_avx2, nibble_dot_avx2, l2_nibble_pair_avx2, l2_fp16_avx2, l2_f32_avx2};
   if (choice == TieredQKernel::avx2) {
     if (!avx2_available()) throw std::invalid_argument("IVFHyperHullIndex: this CPU lacks AVX2, FMA or F16C");
     return avx2;

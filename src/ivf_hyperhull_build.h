@@ -33,9 +33,11 @@ ResidualMoments residual_moments(const IVFHyperHullIndex::State& s, const float*
 // The same from per-cell sums, without z.
 ResidualMoments residual_moments(const IVFHyperHullIndex::State& s, const CellSums& sums,
                                  const std::vector<uint32_t>& position, const std::vector<float>& decoded);
-void set_sketch_grid(IVFHyperHullIndex::State& s, const ResidualMoments& moments);
+void set_sketch_grid(IVFHyperHullIndex::State& s, const ResidualMoments& moments, bool full_sketch = true);
+// Optional 4-bit PCA navigation grid (when dimensions > pca_dims and graph_k > 0), from z's per-dim sum and sum2.
+void set_nav_grid(IVFHyperHullIndex::State& s, const std::vector<double>& sum, const std::vector<double>& sum2);
 // Sketch codes and score terms of records [first, first + count). z holds those records' projections in record order
-// (record_order) or all rows in input order; outside2 is by input row.
+// (record_order) or all rows in input order; outside2 is by input row. Also encodes nav_q4 when allocated.
 void encode_sketches(IVFHyperHullIndex::State& s, size_t first, size_t count, const float* z, bool record_order,
                      const float* outside2, const std::vector<float>& decoded);
 // SQ8 (per-dimension min/max) or FP16 rows in record order.

@@ -335,13 +335,34 @@ std::unique_ptr<State> build_state(const IVFHyperHullConfig& config, const float
   const auto position = layout_cells(*s, part, coarse, decoded);
   group_records(*s, part, position);
   part = {};
-  set_sketch_grid(*s, exact ? residual_moments(*s, held->f32(), decoded) : residual_moments(*s, sums, position, decoded));
+  set_sketch_grid(*s, exact ? residual_moments(*s, held->f32(), decoded) : residual_moments(*s, sums, position, decoded),
+                  config.graph_k == 0);
+  if (config.graph_k > 0 && s->dimensions() > s->pca_dims) {
+    const size_t pca = s->pca_dims;
+    std::vector<double> z_sum(pca, 0.0), z_sum2(pca, 0.0);
+    if (exact) {
+      const float* z = held->f32();
+      for (size_t r = 0; r < count; ++r)
+        for (size_t d = 0; d < pca; ++d) {
+          const double v = z[r * pca + d];
+          z_sum[d] += v;
+          z_sum2[d] += v * v;
+        }
+    } else {
+      for (size_t f = 0; f < s->fines(); ++f)
+        for (size_t d = 0; d < pca; ++d) z_sum[d] += sums.cell_sum[f * pca + d];
+      for (size_t l = 0; l < s->lists; ++l)
+        for (size_t d = 0; d < pca; ++d) z_sum2[d] += sums.list_sq[l * pca + d];
+    }
+    set_nav_grid(*s, z_sum, z_sum2);
+  }
   sums = {};
   if (exact)
     encode_sketches(*s, 0, count, held->f32(), false, outside2.data(), decoded);
   else
     encode_sketches_gathered(*s, projector, held, outside2, decoded);
   decoded = {};
+  if (config.graph_k > 0) s->record_cell = {};  // only needed while encoding sketches or full-suffix IVF
   encode_final(*s, rows);
   s->stats.encode_s = seconds_since(start);
   if (config.graph_k > 0) {
@@ -374,13 +395,14 @@ uint32_t IVFHyperHullConfig::resolved_pca_dims() const {
 }
 
 IVFHyperHullSearch IVFHyperHullConfig::automatic_graph_search(uint32_t lists) {
-  // DBpedia/SIFT/GloVe graph builds of the prototype: 32/64/24/180 at 256 lists, 48-64/96-128/32-40/250-350 at 1024
+  // Compact MSB-only self-search supplying ~48-64 candidates per record for RNG pruning (32/64/48/0 at 1024 lists).
   IVFHyperHullSearch p;
-  p.shortlist = std::max<uint32_t>(4, uint32_t(std::lround(2.0 * std::sqrt(double(lists)))));
+  p.shortlist = std::min<uint32_t>(lists, std::max<uint32_t>(16, uint32_t(std::lround(1.0 * std::sqrt(double(lists))))));
   p.fine_cells = 2 * p.shortlist;
-  p.rerank = 16 + p.shortlist / 4;
-  p.refine = uint32_t(std::lround(5.5 * p.shortlist));
+  p.rerank = 48;
+  p.refine = 0;
   p.hops = 0;
+  p.ef = 0;
   return p;
 }
 

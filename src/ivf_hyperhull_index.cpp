@@ -16,7 +16,7 @@ namespace {
 namespace tqd = tieredq_detail;
 using State = IVFHyperHullIndex::State;
 constexpr char magic[8] = {'T', 'Q', 'H', 'H', 'I', 'V', 'F', '1'};
-constexpr uint32_t format_version = 1;
+constexpr uint32_t format_version = 2;
 
 template <class V> size_t bytes_of(const V& values) { return values.size() * sizeof(typename V::value_type); }
 
@@ -46,7 +46,14 @@ void check_index(const State& s) {
       !std::is_sorted(s.record_offsets.begin(), s.record_offsets.end()))
     tqd::bad("IVFHyperHullIndex: invalid cell offsets");
   for (size_t rec = 0; rec < n; ++rec)
-    if (s.ids[rec] >= n || s.record_cell[rec] >= fines) tqd::bad("IVFHyperHullIndex: invalid record");
+    if (s.ids[rec] >= n) tqd::bad("IVFHyperHullIndex: invalid record");
+  for (const uint32_t cell : s.record_cell)
+    if (cell >= fines) tqd::bad("IVFHyperHullIndex: invalid record cell");
+  if (s.graph_k > 0) {
+    if (s.graph_offsets.size() != n + 1 || s.graph_offsets.front() != 0 || s.graph_offsets.back() != s.graph.size() ||
+        !std::is_sorted(s.graph_offsets.begin(), s.graph_offsets.end()))
+      tqd::bad("IVFHyperHullIndex: invalid graph offsets");
+  }
   for (const uint32_t neighbour : s.graph)
     if (neighbour >= n) tqd::bad("IVFHyperHullIndex: invalid graph edge");
 }
@@ -71,12 +78,35 @@ IVFHyperHullSearch IVFHyperHullIndex::search_params(double effort) const {
   if (!(effort > 0) || !std::isfinite(effort)) throw std::invalid_argument("IVFHyperHullIndex: effort must be positive");
   auto scaled = [](double value) { return uint32_t(std::max(1.0, std::round(value))); };
   IVFHyperHullSearch p;
-  p.shortlist = std::min(scaled(2.0 * std::sqrt(double(state_->lists)) * effort), uint32_t(state_->lists));
-  p.fine_cells = scaled(2.5 * p.shortlist);
+  if (state_->graph_k > 0) {
+    // Scale-invariant MSB seed (~1.5 sqrt(rows) * effort^0.25 records) plus a linearly growing best-first beam `ef`.
+    const double root_e = std::sqrt(effort);
+    const double seed_scale = std::clamp(std::sqrt(root_e), 0.75, 1.5);
+    const double avg_cell = std::max(1.0, double(state_->rows) / double(state_->fines()));
+    const uint32_t target_cells = scaled(1.5 * std::sqrt(double(state_->rows)) * seed_scale / avg_cell);
+    p.shortlist = std::min(scaled(0.5 * double(target_cells)), uint32_t(state_->lists));
+    p.fine_cells = std::min(target_cells, uint32_t(p.shortlist * state_->fine_per_coarse));
+    p.refine = 0;
+    if (state_->has_nav()) {
+      const double dim_ratio = std::max(1.0, double(state_->dimensions()) / double(3 * state_->pca_dims));
+      p.rerank = scaled(24.0 * root_e * dim_ratio);
+    } else {
+      p.rerank = scaled(16.0 * root_e);
+    }
+    p.hops = 0;
+    p.ef = scaled(32.0 * effort);
+    return p;
+  }
+  // Pure IVF path (graph_k == 0): up to effort 2 lists and cells grow together; above it fine_cells grows linearly.
+  constexpr double balanced_effort = 2.0;
+  const double list_scale = 2.0 * std::sqrt(double(state_->lists));
+  const double list_effort = effort <= balanced_effort ? effort : std::sqrt(balanced_effort * effort);
+  p.shortlist = std::min(scaled(list_scale * list_effort), uint32_t(state_->lists));
+  p.fine_cells = std::min(scaled(2.5 * list_scale * effort), uint32_t(p.shortlist * state_->fine_per_coarse));
   p.refine = scaled(140.0 * effort);
   p.rerank = scaled(20.0 * std::sqrt(effort));
-  p.hops = state_->graph_k ? 1 : 0;
-  p.expand_k = std::min<uint32_t>(p.expand_k, std::max<uint32_t>(state_->graph_k, 1));
+  p.hops = 0;
+  p.ef = 0;
   return p;
 }
 
@@ -125,7 +155,9 @@ size_t IVFHyperHullIndex::storage_bytes() const {
          bytes_of(s.sketch_step) + bytes_of(s.fine_hi) + bytes_of(s.fine_suffix) + bytes_of(s.fine_bias) +
          bytes_of(s.fine_hi_bias) + bytes_of(s.record_offsets) + bytes_of(s.sketch_hi) + bytes_of(s.sketch_suffix) +
          bytes_of(s.sketch_hi_terms) + bytes_of(s.sketch_full_terms) + bytes_of(s.record_cell) + bytes_of(s.ids) +
-         bytes_of(s.sq8) + bytes_of(s.sq8_lo) + bytes_of(s.sq8_step) + bytes_of(s.fp16) + bytes_of(s.graph);
+         bytes_of(s.sq8) + bytes_of(s.sq8_lo) + bytes_of(s.sq8_step) + bytes_of(s.sq8_norm2) + bytes_of(s.fp16) +
+         bytes_of(s.nav_lo) + bytes_of(s.nav_step) + bytes_of(s.nav_terms) + bytes_of(s.nav_q4) +
+         bytes_of(s.graph_offsets) + bytes_of(s.graph);
 }
 
 std::vector<uint8_t> IVFHyperHullIndex::serialize() const {
@@ -145,10 +177,12 @@ std::vector<uint8_t> IVFHyperHullIndex::serialize() const {
   out.u32(s.graph_k);
   for (const auto* v : {&s.mean, &s.basis, &s.basis_offset, &s.coarse, &s.coarse_norm, &s.fine_lo, &s.fine_step,
                         &s.sketch_lo, &s.sketch_step, &s.fine_bias, &s.fine_hi_bias, &s.sketch_hi_terms,
-                        &s.sketch_full_terms, &s.sq8_lo, &s.sq8_step})
+                        &s.sketch_full_terms, &s.sq8_lo, &s.sq8_step, &s.sq8_norm2, &s.nav_lo, &s.nav_step,
+                        &s.nav_terms})
     write_array(out, *v);
-  for (const auto* v : {&s.fine_hi, &s.fine_suffix, &s.sketch_hi, &s.sketch_suffix, &s.sq8}) write_array(out, *v);
-  for (const auto* v : {&s.record_offsets, &s.record_cell, &s.ids, &s.graph}) write_array(out, *v);
+  for (const auto* v : {&s.fine_hi, &s.fine_suffix, &s.sketch_hi, &s.sketch_suffix, &s.sq8, &s.nav_q4})
+    write_array(out, *v);
+  for (const auto* v : {&s.record_offsets, &s.record_cell, &s.ids, &s.graph_offsets, &s.graph}) write_array(out, *v);
   write_array(out, s.fp16);
   out.u64(tqd::checksum(out.data.data(), out.data.size()));
   return std::move(out.data);
@@ -163,7 +197,8 @@ IVFHyperHullIndex IVFHyperHullIndex::deserialize(const std::vector<uint8_t>& byt
   for (size_t i = 0; i < checksum_bytes; ++i) stored |= uint64_t(bytes[body + i]) << (8 * i);
   if (stored != tqd::checksum(bytes.data(), body)) tqd::bad("IVFHyperHullIndex: checksum mismatch");
   tqd::Reader in{bytes, sizeof(magic)};
-  if (in.u32() != format_version) tqd::bad("IVFHyperHullIndex: unsupported format version");
+  const uint32_t version = in.u32();
+  if (version != 1 && version != format_version) tqd::bad("IVFHyperHullIndex: unsupported format version");
   auto s = std::make_unique<State>();
   IVFHyperHullConfig& c = s->config;
   c.dimensions = in.u32();
@@ -203,20 +238,51 @@ IVFHyperHullIndex IVFHyperHullIndex::deserialize(const std::vector<uint8_t>& byt
   s->sketch_step = read_floats(in, pca);
   s->fine_bias = read_floats(in, fines);
   s->fine_hi_bias = read_floats(in, fines);
+  const bool has_full_sketch = version == 1 || s->graph_k == 0;
   s->sketch_hi_terms = read_floats(in, 2 * n);
-  s->sketch_full_terms = read_floats(in, 2 * n);
+  s->sketch_full_terms = read_floats(in, has_full_sketch ? 2 * n : 0);
   s->sq8_lo = read_floats(in, sq8_dims);
   s->sq8_step = read_floats(in, sq8_dims);
+  const bool has_nav = version >= 2 && s->graph_k > 0 && dims > pca;
+  if (version >= 2) {
+    s->sq8_norm2 = read_floats(in, sq8 ? n : 0);
+    s->nav_lo = read_floats(in, has_nav ? pca : 0);
+    s->nav_step = read_floats(in, has_nav ? pca : 0);
+    s->nav_terms = read_floats(in, has_nav ? 2 * n : 0);
+  }
   s->fine_hi = read_array<hyperhull::LineVector<uint8_t>>(in, fines * hyperhull::plane_bytes);
   s->fine_suffix = read_array<hyperhull::LineVector<uint8_t>>(in, tqd::product(fines, suffix));
   s->sketch_hi = read_array<hyperhull::LineVector<uint8_t>>(in, n * hyperhull::plane_bytes);
-  s->sketch_suffix = read_array<hyperhull::LineVector<uint8_t>>(in, tqd::product(n, suffix));
+  s->sketch_suffix = read_array<hyperhull::LineVector<uint8_t>>(in, has_full_sketch ? tqd::product(n, suffix) : 0);
   s->sq8 = read_array<hyperhull::LineVector<uint8_t>>(in, tqd::product(n, sq8_dims));
+  if (version >= 2) s->nav_q4 = read_array<hyperhull::LineVector<uint8_t>>(in, has_nav ? tqd::product(n, s->nav_bytes()) : 0);
   s->record_offsets = read_array<std::vector<uint32_t>>(in, fines + 1);
-  s->record_cell = read_array<std::vector<uint32_t>>(in, n);
+  s->record_cell = read_array<std::vector<uint32_t>>(in, has_full_sketch ? n : 0);
   s->ids = read_array<std::vector<uint32_t>>(in, n);
-  s->graph = read_array<std::vector<uint32_t>>(in, tqd::product(n, s->graph_k));
+  if (version >= 2) {
+    s->graph_offsets = read_array<std::vector<uint32_t>>(in, s->graph_k > 0 ? n + 1 : 0);
+    const size_t total_edges = s->graph_k > 0 ? s->graph_offsets.back() : 0;
+    s->graph = read_array<std::vector<uint32_t>>(in, total_edges);
+  } else {
+    s->graph = read_array<std::vector<uint32_t>>(in, tqd::product(n, s->graph_k));
+    if (s->graph_k > 0) {
+      s->graph_offsets.resize(n + 1);
+      for (size_t r = 0; r <= n; ++r) s->graph_offsets[r] = uint32_t(r * s->graph_k);
+    }
+  }
   s->fp16 = read_array<hyperhull::LineVector<uint16_t>>(in, sq8 ? 0 : tqd::product(n, dims));
+  if (version == 1 && sq8) {
+    s->sq8_norm2.resize(n);
+#pragma omp parallel for schedule(static)
+    for (size_t rec = 0; rec < n; ++rec) {
+      float norm2 = 0;
+      for (size_t d = 0; d < dims; ++d) {
+        const float v = s->sq8_step[d] * (float(s->sq8[rec * dims + d]) - 128.0f);
+        norm2 += v * v;
+      }
+      s->sq8_norm2[rec] = norm2;
+    }
+  }
   if (in.remaining() != checksum_bytes) tqd::bad("IVFHyperHullIndex: trailing bytes");
   check_index(*s);
   return IVFHyperHullIndex(std::move(s));

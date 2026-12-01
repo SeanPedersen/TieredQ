@@ -36,6 +36,7 @@ struct IVFHyperHullSearch {
   uint32_t expand_from = 16;  // best results whose neighbours are expanded per round
   uint32_t expand_k = 16;     // neighbours per expanded result
   uint32_t expand_exact = 8;  // expanded neighbours scored by the final store per round
+  uint32_t ef = 0;            // best-first graph search beam width (> 0 replaces fixed-hop expand when a graph exists)
   TieredQKernel kernel = TieredQKernel::automatic;  // automatic, scalar or avx2 (AVX2 + FMA + F16C)
 };
 
@@ -47,7 +48,7 @@ struct IVFHyperHullConfig {
                                  // (PCA dims past the input width are zero)
   uint32_t coarse_dims = 64;     // leading PCA dims that rank coarse lists; even, at most pca_dims
   IVFHyperHullFinal final_stage = IVFHyperHullFinal::sq8;
-  uint32_t graph_k = 16;         // neighbours per row; 0 builds no graph (several times faster builds)
+  uint32_t graph_k = 24;         // max RNG graph degree per row; 0 builds no graph (pure IVF, faster builds)
   std::optional<IVFHyperHullSearch> graph_search;  // unset: automatic_graph_search(lists)
   float gamma = 0.5f;            // weight of the energy outside the PCA subspace in sketch scores
   uint32_t pca_sample = 32768;
@@ -79,10 +80,11 @@ class IVFHyperHullIndex {
   IVFHyperHullIndex& operator=(IVFHyperHullIndex&&) noexcept;
   ~IVFHyperHullIndex();
 
-  // Widths at a search effort (1: the default; larger is slower and more accurate): shortlist 2 sqrt(lists) x effort,
-  // fine cells 2.5 x shortlist, refine 140 x effort, rerank 20 x sqrt(effort), one graph hop. Derived from the
-  // DBpedia-1536 / SIFT / GloVe 100K-1M frontiers of the prototype; recall is data dependent, so measure it on
-  // held-out queries.
+  // Widths at a search effort (1: the default; larger is slower and more accurate). With a graph, uses a compact
+  // scale-invariant 2-bit MSB seed (~1.5 sqrt(rows) * effort^0.25 rows) followed by a best-first RNG graph walk
+  // (beam ef = 32 * effort; on dimensions > pca_dims the walk runs on 4-bit PCA nav_q4 codes and reranks the top
+  // `rerank` candidates on the final store). Without a graph (graph_k == 0), uses pure two-level IVF. Derived from
+  // landmark-nomic-768 / DBpedia-1536 / SIFT-1M / GloVe-1.18M frontiers; recall is data dependent.
   IVFHyperHullSearch search_params(double effort = 1.0) const;
   // Results are rows x k, row-major: scores -|q - x|^2 from the final store, best first; slots past the found rows hold
   // id UINT32_MAX and score -inf. Queries are split across OpenMP workers.

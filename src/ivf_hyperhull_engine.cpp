@@ -2,19 +2,16 @@
 // with query-only constants dropped:
 //   fine cell f : |c_f|^2 - 2 <z, c_f>
 //   sketch x    : cell(f_x) + |e_x|^2 + 2 <c_f, e_x> + o_x^2 - 2 <z, e_x> - 2 gamma o_q o_x   (e_x = z_x - c_f)
+//   nav_q4 x    : |z_hat_x|^2 + o_x^2 - 2 <z, z_hat_x> - 2 gamma o_q o_x
 // where o is the norm outside the PCA subspace. The MSB pass scores each code as 4 * msb + 1.5 and moves the energy
 // of the unseen dims into o (bit-plane layout: ivf_hyperhull_state.h).
 #include "ivf_hyperhull_engine.h"
-#include "ivf_hyperhull_projector.h"
 #include "ivf_hyperhull_select.h"
-#include "tieredq_blas_threads.h"
 #include "tieredq_train_linalg.h"
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <limits>
 #include <numeric>
-#include <omp.h>
 
 namespace tq::hyperhull {
 namespace {
@@ -24,6 +21,8 @@ constexpr float msb_step = 4.0f;
 constexpr uint32_t expanded_bit = uint32_t{1} << 31;
 constexpr uint32_t record_mask = expanded_bit - 1;
 constexpr size_t final_ahead = 3;
+constexpr float i16_dot_budget = 2.0e9f;  // keeps sum_d (255 * w_d) strictly inside int32
+constexpr float i16_max_weight = 16383.0f;
 
 // Row-major out (rows x outputs) = a (rows x inner, leading dimension lda) * b^T (b: outputs x inner).
 void gemm_abt(const float* a, size_t rows, size_t inner, size_t lda, const float* b, size_t outputs, float* out) {
@@ -36,26 +35,33 @@ void gemm_abt(const float* a, size_t rows, size_t inner, size_t lda, const float
 }  // namespace
 
 QueryEngine::QueryEngine(const IVFHyperHullIndex::State& state, const IVFHyperHullSearch& params,
-                         const float* input_rows)
+                         const float* input_rows, bool nav_only, bool skip_exact)
     : state_(state), params_(params), kernels_(kernels(params.kernel)), input_rows_(input_rows),
-      tail_blocks_(suffix_blocks(state.pca_dims)), suffix_bytes_(hyperhull::suffix_bytes(state.pca_dims)),
-      pos_score_(state.fines()), pos_epoch_(state.fines(), 0), seen_((state.rows + 63) / 64, 0) {}
+      nav_only_(nav_only && state.has_nav()), skip_exact_(skip_exact), tail_blocks_(suffix_blocks(state.pca_dims)),
+      suffix_bytes_(hyperhull::suffix_bytes(state.pca_dims)), nav_blocks_(state.nav_blocks()),
+      nav_bytes_(state.nav_bytes()), pos_score_(state.fines()), pos_epoch_(state.fines(), 0),
+      seen_((state.rows + 63) / 64, 0) {}
 
 void QueryEngine::route(const float* queries, size_t count) {
   const size_t dims = state_.dimensions(), pca = state_.pca_dims;
   z_.resize(count * pca);
   gemm_abt(queries, count, dims, dims, state_.basis.data(), pca, z_.data());
   resid_.resize(count);
+  const bool has_outside = dims > pca;
   for (size_t j = 0; j < count; ++j) {
     float* z = z_.data() + j * pca;
     float z_norm2 = 0, centered2 = 0;
     for (size_t p = 0; p < pca; ++p) {
       z[p] -= state_.basis_offset[p];
-      z_norm2 += z[p] * z[p];
+      if (has_outside) z_norm2 += z[p] * z[p];
     }
-    const float* q = queries + j * dims;
-    for (size_t d = 0; d < dims; ++d) centered2 += (q[d] - state_.mean[d]) * (q[d] - state_.mean[d]);
-    resid_[j] = std::sqrt(std::max(centered2 - z_norm2, 0.0f));
+    if (has_outside) {
+      const float* q = queries + j * dims;
+      for (size_t d = 0; d < dims; ++d) centered2 += (q[d] - state_.mean[d]) * (q[d] - state_.mean[d]);
+      resid_[j] = std::sqrt(std::max(centered2 - z_norm2, 0.0f));
+    } else {
+      resid_[j] = 0.0f;
+    }
   }
   coarse_scores(count);
 }
@@ -182,9 +188,9 @@ void QueryEngine::scan_sketches(const float* z, float resid) {
     at += count;
   }
   const size_t rerank = params_.rerank;
-  const size_t target = params_.refine > 0 ? std::max<size_t>(params_.refine, rerank) : rerank;
+  const size_t target = (params_.refine > 0 && !s.sketch_suffix.empty()) ? std::max<size_t>(params_.refine, rerank) : rerank;
   select_smallest(scores_.data(), scores_.size(), target, selection_, select_);
-  if (params_.refine == 0 || selection_.size() <= rerank) {
+  if (params_.refine == 0 || s.sketch_suffix.empty() || selection_.size() <= rerank) {
     for (auto& sel : selection_) sel = records_[sel];
     return;
   }
@@ -200,14 +206,106 @@ void QueryEngine::scan_sketches(const float* z, float resid) {
     const float* terms = s.sketch_full_terms.data() + 2 * size_t(rec);
     const int32_t dot = 4 * hi_dots_[selection_[i]] + suffix_dots_[i];
     exact_[i] = terms[0] + sketch_offset_ + pos_score_[s.record_cell[rec]] + sketch_scale_ * float(dot) -
-               resid_weight_ * terms[1];
+                resid_weight_ * terms[1];
   }
   select_smallest(exact_.data(), exact_.size(), rerank, selection_, select_);
   for (auto& sel : selection_) sel = positions_[sel];
 }
 
-void QueryEngine::append_final(const float* query, const uint32_t* records, size_t count) {
+void QueryEngine::prepare_nav(const float* z, float resid) {
   const auto& s = state_;
+  nav_q_ = quantize(z, s.nav_lo.data(), s.nav_step.data());
+  quantized_weights(z, s.nav_step.data(), s.pca_dims, nav_q_.scale, nav_w_);
+  nav_offset_ = -2.0f * nav_q_.offset;
+  nav_scale_ = -2.0f * nav_q_.scale;
+  nav_resid_weight_ = 2.0f * s.config.gamma * resid;
+}
+
+float QueryEngine::score_nav(uint32_t rec) const {
+  const auto& s = state_;
+  const int32_t dot = kernels_.nibble_dot(nav_w_.data(), nav_blocks_, s.nav_q4.data() + size_t(rec) * nav_bytes_);
+  const float* terms = s.nav_terms.data() + 2 * size_t(rec);
+  return terms[0] + nav_offset_ + nav_scale_ * float(dot) - nav_resid_weight_ * terms[1];
+}
+
+void QueryEngine::prepare_final(const float* query) {
+  const auto& s = state_;
+  if (!query || input_rows_ || s.config.final_stage != IVFHyperHullFinal::sq8) return;
+  const size_t dims = s.dimensions();
+  centered_.resize(dims);
+  sq8_w_.resize(dims);
+  // Center the dot product around code 128 so |u|^2 and sq8_norm2 stay near the true vector energy (no cancellation).
+  float norm2 = 0, max_w = 0;
+  for (size_t d = 0; d < dims; ++d) {
+    const float u = query[d] - s.sq8_lo[d];
+    centered_[d] = u;
+    const float uc = u - 128.0f * s.sq8_step[d];
+    norm2 += uc * uc;
+    max_w = std::max(max_w, std::abs(uc * s.sq8_step[d]));
+  }
+  const float limit = std::min(i16_max_weight, i16_dot_budget / (255.0f * float(std::max<size_t>(dims, 1))));
+  sq8_w_scale_ = max_w > 0 ? max_w / limit : 1.0f;
+  const float inv = 1.0f / sq8_w_scale_;
+  int64_t w_sum = 0;
+  for (size_t d = 0; d < dims; ++d) {
+    const float uc = centered_[d] - 128.0f * s.sq8_step[d];
+    const int16_t w = int16_t(std::lrintf(uc * s.sq8_step[d] * inv));
+    sq8_w_[d] = w;
+    w_sum += w;
+  }
+  query_norm2_ = norm2 + 256.0f * sq8_w_scale_ * float(w_sum);
+}
+
+float QueryEngine::score_final_fast(const float* query, uint32_t rec) const {
+  const auto& s = state_;
+  const size_t dims = s.dimensions();
+  if (input_rows_) return kernels_.l2_f32(query, input_rows_ + size_t(s.ids[rec]) * dims, dims);
+  if (s.config.final_stage == IVFHyperHullFinal::fp16)
+    return kernels_.l2_fp16(query, s.fp16.data() + size_t(rec) * dims, dims);
+  const int32_t dot = kernels_.dot_u8_i16(sq8_w_.data(), s.sq8.data() + size_t(rec) * dims, dims);
+  return query_norm2_ + s.sq8_norm2[rec] - 2.0f * sq8_w_scale_ * float(dot);
+}
+
+float QueryEngine::score_final_exact(const float* query, uint32_t rec) const {
+  const auto& s = state_;
+  const size_t dims = s.dimensions();
+  if (input_rows_) return kernels_.l2_f32(query, input_rows_ + size_t(s.ids[rec]) * dims, dims);
+  if (s.config.final_stage == IVFHyperHullFinal::fp16)
+    return kernels_.l2_fp16(query, s.fp16.data() + size_t(rec) * dims, dims);
+  return kernels_.l2_sq8(centered_.data(), s.sq8_step.data(), s.sq8.data() + size_t(rec) * dims, dims);
+}
+
+void QueryEngine::seed_fine_cells(const float* query, bool use_nav) {
+  const auto& s = state_;
+  const size_t dims = s.dimensions();
+  const bool is_sq8 = !use_nav && !input_rows_ && s.config.final_stage == IVFHyperHullFinal::sq8;
+  for (const uint32_t pos : fine_sel_) {
+    const uint32_t first = s.record_offsets[pos], last = s.record_offsets[pos + 1];
+    for (uint32_t rec = first; rec < last; ++rec) {
+      if (rec + final_ahead < last) {
+        if (use_nav)
+          kernel_detail::prefetch_bytes(s.nav_q4.data() + size_t(rec + final_ahead) * nav_bytes_, nav_bytes_);
+        else if (is_sq8)
+          kernel_detail::prefetch_bytes(s.sq8.data() + size_t(rec + final_ahead) * dims, dims);
+      }
+      best_.emplace_back(use_nav ? score_nav(rec) : score_final_fast(query, rec), rec);
+    }
+  }
+}
+
+void QueryEngine::append_final(const float* query, const uint32_t* records, size_t count, bool use_nav) {
+  const auto& s = state_;
+  if (use_nav) {
+    for (size_t i = 0; i < count; ++i) {
+      if (i + final_ahead < count) {
+        const uint32_t pf = records[i + final_ahead];
+        kernel_detail::prefetch_bytes(s.nav_q4.data() + size_t(pf) * nav_bytes_, nav_bytes_);
+        __builtin_prefetch(s.nav_terms.data() + 2 * size_t(pf));
+      }
+      best_.emplace_back(score_nav(records[i]), records[i]);
+    }
+    return;
+  }
   const size_t dims = s.dimensions();
   if (input_rows_) {
     for (size_t i = 0; i < count; ++i)
@@ -224,21 +322,25 @@ void QueryEngine::append_final(const float* query, const uint32_t* records, size
   }
   auto row = [&](size_t i) { return s.sq8.data() + size_t(records[i]) * dims; };
   for (size_t i = 0; i < count; ++i) {
-    if (i + final_ahead < count) kernel_detail::prefetch_bytes(row(i + final_ahead), dims);
-    best_.emplace_back(kernels_.l2_sq8(centered_.data(), s.sq8_step.data(), row(i), dims), records[i]);
+    if (i + final_ahead < count) {
+      kernel_detail::prefetch_bytes(row(i + final_ahead), dims);
+      __builtin_prefetch(&s.sq8_norm2[records[i + final_ahead]]);
+    }
+    best_.emplace_back(score_final_fast(query, records[i]), records[i]);
   }
 }
 
 void QueryEngine::expand(const float* query) {
   const auto& s = state_;
-  const size_t degree = s.graph_k, fan = std::min<size_t>(params_.expand_k, degree);
-  touched_.clear();
+  const size_t fan = params_.expand_k;
+  touched_words_.clear();
   auto first_visit = [&](uint32_t rec) {
-    uint64_t& word = seen_[rec / 64];
-    const uint64_t bit = uint64_t{1} << (rec % 64);
+    const uint32_t w = rec >> 6;
+    uint64_t& word = seen_[w];
+    const uint64_t bit = uint64_t{1} << (rec & 63);
     if (word & bit) return false;
+    if (word == 0) touched_words_.push_back(w);
     word |= bit;
-    touched_.push_back(rec);
     return true;
   };
   for (const auto& b : best_) first_visit(b.second & record_mask);
@@ -248,30 +350,136 @@ void QueryEngine::expand(const float* query) {
     positions_.clear();
     for (size_t i = 0; i < from; ++i) {
       if (best_[i].second & expanded_bit) continue;
-      const uint32_t* neighbours = s.graph.data() + size_t(best_[i].second) * degree;
-      best_[i].second |= expanded_bit;
-      for (size_t j = 0; j < fan; ++j)
-        if (first_visit(neighbours[j])) positions_.push_back(neighbours[j]);
+      const uint32_t rec = best_[i].second;
+      best_[i].second = rec | expanded_bit;
+      const uint32_t begin = s.graph_offsets[rec];
+      const uint32_t end = std::min<uint32_t>(s.graph_offsets[rec + 1], begin + uint32_t(fan));
+      for (uint32_t e = begin; e < end; ++e)
+        if (first_visit(s.graph[e])) positions_.push_back(s.graph[e]);
     }
     if (positions_.empty()) break;
     const size_t count = positions_.size();
-    hi_dots_.resize(count);
-    suffix_dots_.resize(count);
-    kernels_.plane_rows(sketch_w_.data(), s.sketch_hi.data(), plane_bytes, positions_.data(), count, hi_dots_.data());
-    kernels_.suffix_rows(sketch_w_.data(), tail_blocks_, s.sketch_suffix.data(), suffix_bytes_, positions_.data(),
-                         count, suffix_dots_.data());
-    scores_.resize(count);
-    for (size_t i = 0; i < count; ++i) {
-      const uint32_t rec = positions_[i];
-      const float* terms = s.sketch_full_terms.data() + 2 * size_t(rec);
-      scores_[i] = terms[0] + sketch_offset_ + cell_score(s.record_cell[rec]) +
-                   sketch_scale_ * float(4 * hi_dots_[i] + suffix_dots_[i]) - resid_weight_ * terms[1];
+    if (s.sketch_suffix.empty()) {
+      scores_.resize(count);
+      if (s.has_nav()) {
+        for (size_t i = 0; i < count; ++i) scores_[i] = score_nav(positions_[i]);
+      } else {
+        for (size_t i = 0; i < count; ++i) scores_[i] = score_final_fast(query, positions_[i]);
+      }
+    } else {
+      hi_dots_.resize(count);
+      suffix_dots_.resize(count);
+      kernels_.plane_rows(sketch_w_.data(), s.sketch_hi.data(), plane_bytes, positions_.data(), count, hi_dots_.data());
+      kernels_.suffix_rows(sketch_w_.data(), tail_blocks_, s.sketch_suffix.data(), suffix_bytes_, positions_.data(),
+                           count, suffix_dots_.data());
+      scores_.resize(count);
+      for (size_t i = 0; i < count; ++i) {
+        const uint32_t rec = positions_[i];
+        const float* terms = s.sketch_full_terms.data() + 2 * size_t(rec);
+        scores_[i] = terms[0] + sketch_offset_ + cell_score(s.record_cell[rec]) +
+                     sketch_scale_ * float(4 * hi_dots_[i] + suffix_dots_[i]) - resid_weight_ * terms[1];
+      }
     }
     select_smallest(scores_.data(), count, params_.expand_exact, selection_, select_);
     for (auto& sel : selection_) sel = positions_[sel];
-    append_final(query, selection_.data(), selection_.size());
+    append_final(query, selection_.data(), selection_.size(), false);
   }
-  for (const uint32_t rec : touched_) seen_[rec / 64] = 0;
+  for (const uint32_t w : touched_words_) seen_[w] = 0;
+}
+
+void QueryEngine::walk_graph(const float* query, uint32_t ef, bool use_nav) {
+  const auto& s = state_;
+  const size_t dims = s.dimensions();
+  const bool is_sq8 = !use_nav && !input_rows_ && s.config.final_stage == IVFHyperHullFinal::sq8;
+  const bool is_fp16 = !use_nav && !input_rows_ && s.config.final_stage == IVFHyperHullFinal::fp16;
+  const size_t beam = std::max<size_t>(ef, 1);
+
+  touched_words_.clear();
+  auto first_visit = [&](uint32_t rec) {
+    const uint32_t w = rec >> 6;
+    uint64_t& word = seen_[w];
+    const uint64_t bit = uint64_t{1} << (rec & 63);
+    if (word & bit) return false;
+    if (word == 0) touched_words_.push_back(w);
+    word |= bit;
+    return true;
+  };
+
+  // Deduplicate and sort initial seeds into a flat sorted beam (LinearPool).
+  size_t unique_seeds = 0;
+  for (size_t i = 0; i < best_.size(); ++i) {
+    const uint32_t rec = best_[i].second & record_mask;
+    if (first_visit(rec)) best_[unique_seeds++] = {best_[i].first, rec};
+  }
+  best_.resize(unique_seeds);
+  if (best_.size() > beam) {
+    std::partial_sort(best_.begin(), best_.begin() + std::ptrdiff_t(beam), best_.end());
+    best_.resize(beam);
+  } else {
+    std::sort(best_.begin(), best_.end());
+  }
+  best_.reserve(beam + 1);
+
+  const uint32_t* offsets = s.graph_offsets.data();
+  const uint32_t* edges = s.graph.data();
+  const uint8_t* sq8_data = s.sq8.data();
+  const float* sq8_norm2 = s.sq8_norm2.data();
+  const uint16_t* fp16_data = s.fp16.data();
+  const uint8_t* nav_data = s.nav_q4.data();
+  const float* nav_terms = s.nav_terms.data();
+
+  size_t cur = 0;
+  while (cur < best_.size()) {
+    const uint32_t node = best_[cur].second;
+    best_[cur].second = node | expanded_bit;
+    while (cur < best_.size() && (best_[cur].second & expanded_bit)) ++cur;
+
+    const uint32_t begin = offsets[node], end = offsets[node + 1];
+    positions_.clear();
+    for (uint32_t e = begin; e < end; ++e) {
+      const uint32_t nb = edges[e];
+      if (!first_visit(nb)) continue;
+      positions_.push_back(nb);
+      if (use_nav) {
+        kernel_detail::prefetch_bytes(nav_data + size_t(nb) * nav_bytes_, nav_bytes_);
+        __builtin_prefetch(nav_terms + 2 * size_t(nb));
+      } else if (is_sq8) {
+        kernel_detail::prefetch_bytes(sq8_data + size_t(nb) * dims, dims);
+        __builtin_prefetch(sq8_norm2 + nb);
+      } else if (is_fp16) {
+        kernel_detail::prefetch_bytes(fp16_data + size_t(nb) * dims, dims * sizeof(uint16_t));
+      }
+    }
+    if (cur < best_.size()) {
+      const uint32_t next_node = best_[cur].second;
+      __builtin_prefetch(offsets + next_node);
+      __builtin_prefetch(edges + offsets[next_node]);
+    }
+    for (const uint32_t nb : positions_) {
+      const float d = use_nav ? score_nav(nb) : score_final_fast(query, nb);
+      const size_t sz = best_.size();
+      if (sz == beam && d >= best_[sz - 1].first) continue;
+      size_t lo = 0, hi = sz;
+      while (lo < hi) {
+        const size_t mid = (lo + hi) >> 1;
+        if (best_[mid].first < d)
+          lo = mid + 1;
+        else
+          hi = mid;
+      }
+      if (sz < beam) {
+        best_.push_back({0.0f, 0u});
+        if (lo < sz) std::move_backward(best_.begin() + std::ptrdiff_t(lo), best_.begin() + std::ptrdiff_t(sz),
+                                        best_.begin() + std::ptrdiff_t(sz + 1));
+      } else if (lo + 1 < beam) {
+        std::move_backward(best_.begin() + std::ptrdiff_t(lo), best_.begin() + std::ptrdiff_t(beam - 1),
+                           best_.begin() + std::ptrdiff_t(beam));
+      }
+      best_[lo] = {d, nb};
+      if (lo < cur) cur = lo;
+    }
+  }
+  for (const uint32_t w : touched_words_) seen_[w] = 0;
 }
 
 void QueryEngine::finish(size_t slot, const float* query, size_t k, std::vector<Scored>& out) {
@@ -284,119 +492,69 @@ void QueryEngine::finish(size_t slot, const float* query, size_t k, std::vector<
   select_smallest(coarse_.data() + slot * s.lists, s.lists, params_.shortlist, coarse_sel_, select_);
   std::sort(coarse_sel_.begin(), coarse_sel_.end());
   rank_fine_cells(z);
-  scan_sketches(z, resid_[slot]);
 
   best_.clear();
-  if (!input_rows_ && s.config.final_stage == IVFHyperHullFinal::sq8) {
-    centered_.resize(s.dimensions());
-    for (size_t d = 0; d < s.dimensions(); ++d) centered_[d] = query[d] - s.sq8_lo[d];
+  const bool use_walk = params_.ef > 0 && s.graph_k > 0;
+  const bool use_nav = (use_walk || nav_only_ || (params_.hops > 0 && s.sketch_suffix.empty())) && s.has_nav();
+  if (use_nav) prepare_nav(z, resid_[slot]);
+  if (!nav_only_) prepare_final(query);
+
+  const bool direct_seed = use_walk && params_.refine == 0 && params_.fine_cells <= 8 && !input_rows_;
+  if (direct_seed) {
+    seed_fine_cells(query, use_nav);
+  } else {
+    scan_sketches(z, resid_[slot]);
+    append_final(query, selection_.data(), selection_.size(), use_nav);
   }
-  append_final(query, selection_.data(), selection_.size());
-  if (params_.hops > 0 && s.graph_k > 0 && !best_.empty()) expand(query);
+
+  if (use_walk && !best_.empty()) {
+    const uint32_t beam = use_nav ? std::max({params_.ef, params_.rerank, uint32_t(k)})
+                                  : std::max<uint32_t>(params_.ef, uint32_t(k));
+    walk_graph(query, beam, use_nav);
+  } else if (params_.hops > 0 && s.graph_k > 0 && !best_.empty()) {
+    expand(query);
+  }
+
+  if (nav_only_) {
+    const size_t found = std::min(k, best_.size());
+    std::partial_sort(best_.begin(), best_.begin() + std::ptrdiff_t(found), best_.end());
+    out.resize(found);
+    for (size_t i = 0; i < found; ++i) out[i] = {best_[i].first, best_[i].second & record_mask};
+    return;
+  }
+
   const size_t found = std::min(k, best_.size());
-  std::partial_sort(best_.begin(), best_.begin() + std::ptrdiff_t(found), best_.end());
+  if (use_nav && use_walk) {
+    // High-dim nav_q4 walk: rerank the top `rerank` beam candidates on the full-dim final store.
+    const size_t rr = std::min<size_t>(best_.size(), std::max<size_t>(found, params_.rerank));
+    positions_.resize(rr);
+    for (size_t i = 0; i < rr; ++i) positions_[i] = best_[i].second & record_mask;
+    best_.clear();
+    append_final(query, positions_.data(), rr, false);
+    std::partial_sort(best_.begin(), best_.begin() + std::ptrdiff_t(found), best_.end());
+    if (!input_rows_ && s.config.final_stage == IVFHyperHullFinal::sq8) {
+      for (size_t i = 0; i < found; ++i) {
+        const uint32_t rec = best_[i].second & record_mask;
+        best_[i] = {score_final_exact(query, rec), rec};
+      }
+      std::sort(best_.begin(), best_.begin() + std::ptrdiff_t(found));
+    }
+    out.resize(found);
+    for (size_t i = 0; i < found; ++i) out[i] = {best_[i].first, best_[i].second & record_mask};
+    return;
+  }
+
+  // Exact rescore of the top-k when SQ8 fast dot was used, so returned scores match -|q - x|^2.
+  const bool do_exact = !skip_exact_ && !input_rows_ && s.config.final_stage == IVFHyperHullFinal::sq8;
+  if (!use_walk) std::partial_sort(best_.begin(), best_.begin() + std::ptrdiff_t(found), best_.end());
+  if (do_exact) {
+    for (size_t i = 0; i < found; ++i) {
+      const uint32_t rec = best_[i].second & record_mask;
+      best_[i] = {score_final_exact(query, rec), rec};
+    }
+    std::sort(best_.begin(), best_.begin() + std::ptrdiff_t(found));
+  }
   out.resize(found);
   for (size_t i = 0; i < found; ++i) out[i] = {best_[i].first, best_[i].second & record_mask};
-}
-
-namespace {
-// graph = best k of each record's found edges (rows x found_k, no_row = empty; self skipped) plus the reverse edges,
-// ties by record: deterministic and independent of the thread count. A reverse edge is stored as the position of the
-// forward edge in found (Position: uint32_t whenever rows x found_k fits); its source is position / found_k. Each
-// record's edges are written into its own found slots, which are then compacted to rows x k in place.
-template <class Position>
-std::vector<uint32_t> merge_graph(size_t rows, size_t k, std::vector<float> dist, std::vector<uint32_t> found,
-                                  size_t found_k) {
-  auto valid = [&](size_t at, size_t rec) { return found[at] != no_row && found[at] != rec; };
-  std::vector<std::atomic<uint32_t>> degree(rows);
-  for (auto& d : degree) d.store(0, std::memory_order_relaxed);
-#pragma omp parallel for schedule(static)
-  for (size_t r = 0; r < rows; ++r)
-    for (size_t j = 0; j < found_k; ++j)
-      if (valid(r * found_k + j, r)) degree[found[r * found_k + j]].fetch_add(1, std::memory_order_relaxed);
-  std::vector<size_t> reverse_begin(rows + 1, 0);
-  for (size_t r = 0; r < rows; ++r) reverse_begin[r + 1] = reverse_begin[r] + degree[r].load();
-  for (size_t r = 0; r < rows; ++r) degree[r].store(0, std::memory_order_relaxed);
-  std::vector<Position> reverse(reverse_begin[rows]);
-#pragma omp parallel for schedule(static)
-  for (size_t r = 0; r < rows; ++r)
-    for (size_t j = 0; j < found_k; ++j) {
-      const size_t at = r * found_k + j;
-      if (valid(at, r)) reverse[reverse_begin[found[at]] + degree[found[at]].fetch_add(1)] = Position(at);
-    }
-  std::vector<std::atomic<uint32_t>>().swap(degree);
-#pragma omp parallel
-  {
-    std::vector<Scored> candidates;
-#pragma omp for schedule(static)
-    for (size_t r = 0; r < rows; ++r) {
-      candidates.clear();
-      for (size_t j = 0; j < found_k; ++j)
-        if (valid(r * found_k + j, r)) candidates.emplace_back(dist[r * found_k + j], found[r * found_k + j]);
-      for (size_t e = reverse_begin[r]; e < reverse_begin[r + 1]; ++e)
-        candidates.emplace_back(dist[reverse[e]], uint32_t(size_t(reverse[e]) / found_k));
-      std::sort(candidates.begin(), candidates.end());
-      uint32_t* slot = found.data() + r * found_k;  // read above; no other record reads it from here on
-      size_t filled = 0;
-      for (size_t i = 0; i < candidates.size() && filled < k; ++i)
-        if (std::find(slot, slot + filled, candidates[i].second) == slot + filled) slot[filled++] = candidates[i].second;
-      for (; filled < k; ++filled) slot[filled] = uint32_t(r);  // self: always already seen by expansion
-    }
-  }
-  dist = {};
-  reverse = {};
-  for (size_t r = 1; r < rows; ++r)
-    std::copy_n(found.data() + r * found_k, k, found.data() + r * k);  // destination ends before the source
-  found.resize(rows * k);
-  found.shrink_to_fit();
-  return found;
-}
-}  // namespace
-
-void build_graph(IVFHyperHullIndex::State& state, const float* rows, const HeldProjections* held,
-                 const float* outside2, const IVFHyperHullSearch& params) {
-  const size_t n = state.rows, k = state.config.graph_k, found_k = k + 1, pca = state.pca_dims;
-  const size_t dims = state.dimensions(), block = QueryEngine::block_queries;
-  IVFHyperHullSearch self = params;
-  self.hops = 0;
-  std::vector<float> dist(n * found_k, std::numeric_limits<float>::infinity());
-  std::vector<uint32_t> found(n * found_k, no_row);
-  const size_t blocks = (n + block - 1) / block;
-  const tieredq_detail::BlasThreads single_blas(1);
-#pragma omp parallel
-  {
-    QueryEngine engine(state, self, rows);
-    std::vector<float> z_block(held ? block * pca : 0), outside_block(held ? block : 0);
-    std::vector<float> query_block(held ? 0 : block * dims);
-    std::vector<Scored> best;
-#pragma omp for schedule(dynamic, 1)
-    for (size_t b = 0; b < blocks; ++b) {
-      const size_t first = b * block, count = std::min(block, n - first);
-      if (held) {
-        for (size_t j = 0; j < count; ++j) {
-          const size_t row = state.ids[first + j];
-          held->copy_row(row, z_block.data() + j * pca);
-          outside_block[j] = outside2[row];
-        }
-        engine.route_projected(z_block.data(), outside_block.data(), count);
-      } else {
-        for (size_t j = 0; j < count; ++j)
-          std::copy_n(rows + size_t(state.ids[first + j]) * dims, dims, query_block.data() + j * dims);
-        engine.route(query_block.data(), count);
-      }
-      for (size_t j = 0; j < count; ++j) {
-        const size_t rec = first + j;
-        engine.finish(j, rows + size_t(state.ids[rec]) * dims, found_k, best);
-        for (size_t t = 0; t < best.size(); ++t) {
-          dist[rec * found_k + t] = best[t].first;
-          found[rec * found_k + t] = best[t].second;
-        }
-      }
-    }
-  }
-  const bool short_positions = n * found_k <= size_t(std::numeric_limits<uint32_t>::max());
-  state.graph = short_positions ? merge_graph<uint32_t>(n, k, std::move(dist), std::move(found), found_k)
-                                : merge_graph<size_t>(n, k, std::move(dist), std::move(found), found_k);
-  state.graph_k = uint32_t(k);
 }
 }  // namespace tq::hyperhull

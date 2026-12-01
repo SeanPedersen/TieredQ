@@ -194,27 +194,33 @@ On MS MARCO 1M x 1024, SQ8 storage holds the rows in 0.99 GB instead of 3.9 GB a
 for 0.002-0.004 recall@15. NN-descent (pynndescent, rinnd) is still faster: 1.7x at 100K and 3.6-5x at 1M
 ([#56 study](ann-prototypes/knn_graph/README.md)).
 
-#### IVFHyperHullIndex: PCA-space IVF with sketch scoring
+#### IVFHyperHullIndex: PCA-space IVF with RNG graph best-first search
 
 `IVFHyperHullIndex.build(rows, *, coarse_lists=None, fine_per_coarse=32, pca_dims=None, coarse_dims=64, final="sq8",
-graph_k=16, gamma=0.5, seed=42, projections=None)` is the production path of
-[`ann-prototypes/hyperhull-ivf`](ann-prototypes/hyperhull-ivf/CLAUDE.md) (#55/#67), and does not use the TieredQ codec:
+graph_k=24, gamma=0.5, seed=42, projections=None)` is the production path of
+[`ann-prototypes/hyperhull-ivf`](ann-prototypes/hyperhull-ivf/CLAUDE.md) (#55/#67/#68), and does not use the TieredQ codec:
 
 - Projects rows onto their top PCA dimensions (`pca_dims` defaults to the input width rounded up to 64, clamped to
   128–256).
 - Partitions them into about sqrt(rows) coarse lists and 32 fine cells per list, both trained with e-means.
-- Stores every row's residual to its fine centroid as 4-bit codes. The 2-bit MSBs of the first 128 PCA dimensions sit
-  in their own 32 B plane, which a query scans first; it completes exact 4-bit scores only for the survivors.
+- Stores a 32 B/row 2-bit MSB residual sketch plane (`sketch_hi`) for fast coarse/fine seeding (when `graph_k=0`,
+  also stores the 4-bit suffix for pure IVF refinement).
+- Builds a deterministic CSR RNG-pruned navigable graph (`graph_k=24` max degree, mean degree ~12–18) from a compact
+  MSB-only self-search plus reverse-edge RNG pruning. When `dimensions > pca_dims` (e.g. 768–1536-d neural embeddings),
+  stores contiguous 128 B 4-bit PCA codes (`nav_q4`) so both graph construction and graph traversal avoid reading full
+  high-dimensional SQ8 rows until final rerank.
 
-`search(queries, k=10, *, effort=1.0)` ranks the shortlisted lists' fine cells and scans their members' sketches. It
-reranks the best candidates with the SQ8 rows (`final="sq8"`, `dimensions` bytes per row) or the FP16 rows
-(`final="fp16"`), then follows one hop of the k-NN graph from the best results. Scores are −squared L2 distances from
-those stored rows; normalize rows and queries for cosine.
+`search(queries, k=10, *, effort=1.0)` seeds a flat sorted beam (`ef`) from the 2-bit MSB scan of the best fine cells,
+runs a batch-prefetched best-first graph walk (on centered `int16` SQ8 dot products for `dimensions <= pca_dims`, or on
+128 B `nav_q4` followed by SQ8/FP16 reranking of the top `rerank` beam results for `dimensions > pca_dims`), and returns
+exact −squared L2 distances from the final store; normalize rows and queries for cosine.
 
 `effort` scales every width; any width passed explicitly overrides its value (`shortlist`, `fine_cells`, `rerank`,
-`refine`, `hops`, `expand_from`, `expand_k`, `expand_exact`). `search_params(effort)` shows the widths an effort uses.
-`graph_k=0` skips the graph: builds are several times faster, but searches are slower at equal recall. The index is
-immutable once built, and `serialize()` / `IVFHyperHullIndex.deserialize(bytes)` save and load it.
+`refine`, `ef`, `hops`, `expand_from`, `expand_k`, `expand_exact`). `search_params(effort)` shows the widths an effort
+uses. With a graph, seeding uses a compact scale-invariant MSB scan (~1.5 √rows · effort^0.25 rows) while `ef = 32 · effort`
+grows linearly. `graph_k=0` skips the graph for pure two-level IVF (faster builds, slower searches at equal recall).
+The index is immutable once built, and `serialize()` / `IVFHyperHullIndex.deserialize(bytes)` save and load it (format
+version 2; version 1 indexes remain readable).
 
 `projections` sets how the build keeps every row's PCA projection (rows × `pca_dims`) between its stages:
 `"fp32"`, `"fp16"` (half the memory, converted back per stage at almost no cost), or `"stream"` (not held: each stage
@@ -228,10 +234,19 @@ above. Build RAM above the input and build time (8 threads, graph on / off, A-B-
 | DBpedia truncated to 512 (default: stream) | | 192 / 179–180 MB, 1.6 / 0.8–0.9 s | 151–155 / 146–147 MB, 1.8 / 1.0 s | |
 | SIFT × 128 (default: stream) | 130 / 103–105 MB, 0.9 / 0.3–0.4 s | | 85 / 66 MB, 1.0 / 0.3–0.5 s | 96–97 MB, 0.6 s |
 
-On DBpedia 100K × 1536 at 256 lists (FP16 final, one core), recall@10 is 0.918 / 0.953 / 0.973 / 0.987 at effort
-0.5 / 1 / 2 / 4. That matches the prototype at the same widths, with instructions per query within 2% of it (415 k at
-recall 0.95, 954 k at 0.99). The build takes 3.7 s on 8 threads and stores 3,316 B per row with FP16 rows, or
-1,780 B with SQ8.
+At full scale against FAISS `IVF1024,PQ{dims/8}x4fs,Refine(SQ8)` (1 pinned core µs + 8-thread QPS, laptop i7-8550U):
+
+- **landmark-nomic-768 (760K × 768):** 3.3–6.2× faster than FAISS: recall@10 0.974 / 0.986 / 0.990 / 0.991 at
+  78 / 86 / 112 / 128 µs (42k / 38k / 29k / 21k QPS) against FAISS 253 / 292 / 699 µs. Builds faster too (23 s,
+  3.61 GB overhead vs FAISS 35–38 s, 4.06 GB overhead) for 1,005 vs 829 B/row.
+- **DBpedia-1536 (305K × 1536):** 1.4–2.2× faster on 1 core and 1.8–2.9× higher 8-thread QPS: 0.957 / 0.974 / 0.979 at
+  124 / 182 / 278 µs (25k / 15k / 11k QPS) against FAISS 274 / 337 / 395 µs (8.5k / 6.7k / 5.9k QPS). Builds 4.4× faster
+  (20 s vs FAISS 88 s) for 1,802 vs 1,666 B/row.
+- **SIFT-1M (1M × 128):** 1.3–1.7× faster on 1 core and 1.5–1.6× higher 8-thread QPS across 0.95–0.987: 0.964 / 0.981 /
+  0.985 / 0.987 at 91 / 140 / 200 / 233 µs (35k / 23k / 17k / 13k QPS) against FAISS 127 / 195 / 249 / 402 µs
+  (23k / 15k / 10k / 9k QPS), with lower build RAM (552 vs 569 MB) and 244 vs 169 B/row (22 s vs 8.8 s build).
+- **GloVe-1.18M (1.18M × 100):** faster than FAISS up to recall 0.86 (0.82 at 129 µs / 29k QPS vs 148 µs / 14k QPS),
+  behind at 0.89–0.91 (361 / 511 µs vs 267 / 336 µs; 230 vs 134 B/row; 30 s vs 15 s build).
 
 #### Low-RAM recipe (large sets)
 

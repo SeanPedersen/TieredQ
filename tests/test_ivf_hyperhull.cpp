@@ -90,7 +90,7 @@ void check_recall_and_scores(IVFHyperHullProjections projections, IVFHyperHullFi
   config.projections = projections;
   const auto index = IVFHyperHullIndex::build(config, data.data(), rows);
   require(index.size() == rows && index.lists() == IVFHyperHullConfig::automatic_lists(rows), "index shape");
-  require(index.config().pca_dims == 256 && index.graph_k() == 16, "resolved config");
+  require(index.config().pca_dims == 256 && index.graph_k() == 24, "resolved config");
   require(index.config().projections == projections, "build path recorded");
   const auto result = run(index, query, index.search_params(4.0));
   require(recall(result.ids, truth) >= 0.95, "recall@10 at effort 4");
@@ -141,9 +141,40 @@ void low_dims_without_graph() {
   config.dimensions = dims;
   config.graph_k = 0;
   const auto index = IVFHyperHullIndex::build(config, data.data(), rows);
-  require(index.config().pca_dims == 128 && index.graph_k() == 0 && index.search_params().hops == 0, "no graph");
+  require(index.config().pca_dims == 128 && index.graph_k() == 0 && index.search_params().hops == 0 &&
+              index.search_params().ef == 0,
+          "no graph");
   require(recall(run(index, query, index.search_params(4.0)).ids, brute_force(data, query, dims)) >= 0.9,
           "recall@10 without graph, 100 dims");
+}
+
+void high_dims_nav_walk() {
+  constexpr size_t dims = 320, rows = 3000, queries = 60;
+  // Decaying-spectrum clustered embeddings (like neural embeddings) where PCA-256 holds most energy.
+  auto all = clustered_rows(rows + queries, dims, 11);
+  for (size_t i = 0; i < rows + queries; ++i)
+    for (size_t d = 0; d < dims; ++d) all[i * dims + d] /= std::sqrt(1.0f + float(d) / 16.0f);
+  const std::vector<float> data(all.begin(), all.begin() + std::ptrdiff_t(rows * dims));
+  const std::vector<float> query(all.begin() + std::ptrdiff_t(rows * dims), all.end());
+  const auto truth = brute_force(data, query, dims);
+  IVFHyperHullConfig config;
+  config.dimensions = dims;  // > pca_dims (256), triggers nav_q4 walk + SQ8 rerank
+  const auto index = IVFHyperHullIndex::build(config, data.data(), rows);
+  require(index.config().pca_dims == 256 && index.graph_k() == 24 && index.search_params().ef > 0, "nav_q4 config");
+  const auto fast = run(index, query, index.search_params(4.0));
+  require(recall(fast.ids, truth) >= 0.95, "high-dim nav_q4 recall@10");
+  auto scalar_p = index.search_params(4.0);
+  scalar_p.kernel = TieredQKernel::scalar;
+  const auto scalar = run(index, query, scalar_p);
+  size_t same = 0;
+  for (size_t i = 0; i < scalar.ids.size(); ++i) same += scalar.ids[i] == fast.ids[i];
+  require(same >= scalar.ids.size() * 98 / 100, "high-dim nav_q4 scalar/avx2 agree");
+  const auto bytes = index.serialize();
+  const auto loaded = IVFHyperHullIndex::deserialize(bytes);
+  require(loaded.serialize() == bytes && loaded.storage_bytes() == index.storage_bytes(), "high-dim round trip");
+  const auto reloaded = run(loaded, query, index.search_params(2.0));
+  const auto orig = run(index, query, index.search_params(2.0));
+  require(reloaded.ids == orig.ids && reloaded.scores == orig.scores, "high-dim loaded answers alike");
 }
 
 void serialization_and_determinism() {
@@ -210,6 +241,7 @@ int main() {
     recall_and_scores();
     kernels_agree();
     low_dims_without_graph();
+    high_dims_nav_walk();
     serialization_and_determinism();
     padding_and_validation();
   } catch (const std::exception& error) {

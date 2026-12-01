@@ -34,7 +34,7 @@ find_package(LAPACK REQUIRED)
 set(TIEREDQ_BLA_VENDOR "${BLA_VENDOR}")
 message(STATUS "TieredQ LAPACK: ${BLA_VENDOR} ${LAPACK_LIBRARIES}")
 add_library(tieredq STATIC src/tieredq.cpp src/tieredq_index.cpp src/tieredq_index_io.cpp src/tieredq_ivf.cpp src/tieredq_ivf_router.cpp src/tieredq_ivf_flat.cpp src/tieredq_elias_fano.cpp src/tieredq_refinement.cpp src/tieredq_ivf_rows.cpp src/tieredq_nested.cpp src/tieredq_nested_build.cpp src/tieredq_nested_flat.cpp src/tieredq_blocks.cpp
-  src/ivf_hyperhull_build.cpp src/ivf_hyperhull_encode.cpp src/ivf_hyperhull_engine.cpp src/ivf_hyperhull_index.cpp)
+  src/ivf_hyperhull_build.cpp src/ivf_hyperhull_encode.cpp src/ivf_hyperhull_engine.cpp src/ivf_hyperhull_graph.cpp src/ivf_hyperhull_index.cpp)
 add_library(TieredQ::TieredQ ALIAS tieredq)
 set_target_properties(tieredq PROPERTIES POSITION_INDEPENDENT_CODE ON EXPORT_NAME TieredQ)
 target_compile_features(tieredq PUBLIC cxx_std_20)

@@ -57,15 +57,22 @@ struct IVFHyperHullIndex::State {
   std::vector<uint32_t> record_cell, ids;
   // Final store by record.
   hyperhull::LineVector<uint8_t> sq8;
-  std::vector<float> sq8_lo, sq8_step;
+  std::vector<float> sq8_lo, sq8_step, sq8_norm2;
   hyperhull::LineVector<uint16_t> fp16;
-  // Neighbour graph by record (graph_k records each).
-  std::vector<uint32_t> graph;
+  // High-dim graph navigation store (when dimensions > pca_dims and graph_k > 0): contiguous 4-bit PCA-space
+  // nibble codes (pca_dims / 2 bytes per record) and [|z_hat|^2 + outside2, sqrt(outside2)] terms.
+  std::vector<float> nav_lo, nav_step, nav_terms;
+  hyperhull::LineVector<uint8_t> nav_q4;
+  // Neighbour graph by record (CSR: graph[graph_offsets[r] .. graph_offsets[r + 1]], degree <= graph_k).
+  std::vector<uint32_t> graph_offsets, graph;
   uint32_t graph_k = 0;
   IVFHyperHullBuildStats stats;
 
   size_t fines() const { return lists * fine_per_coarse; }
   size_t dimensions() const { return config.dimensions; }
+  bool has_nav() const { return !nav_q4.empty(); }
+  size_t nav_bytes() const { return pca_dims / 2; }
+  size_t nav_blocks() const { return pca_dims / hyperhull::block_dims; }
 };
 
 namespace hyperhull {

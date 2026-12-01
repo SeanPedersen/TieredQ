@@ -228,44 +228,94 @@ ResidualMoments residual_moments(const State& s, const CellSums& sums, const std
   return out;
 }
 
-void set_sketch_grid(State& s, const ResidualMoments& moments) {
+void set_sketch_grid(State& s, const ResidualMoments& moments, bool full_sketch) {
   gaussian_grid(moments.sum, moments.sum2, double(s.rows), sketch_span, s.sketch_lo, s.sketch_step);
   const size_t n = s.rows;
   s.sketch_hi.resize(n * plane_bytes);
-  s.sketch_suffix.resize(n * suffix_bytes(s.pca_dims));
   s.sketch_hi_terms.resize(2 * n);
-  s.sketch_full_terms.resize(2 * n);
+  if (full_sketch) {
+    s.sketch_suffix.resize(n * suffix_bytes(s.pca_dims));
+    s.sketch_full_terms.resize(2 * n);
+  }
+}
+
+void set_nav_grid(State& s, const std::vector<double>& sum, const std::vector<double>& sum2) {
+  gaussian_grid(sum, sum2, double(s.rows), fine_span, s.nav_lo, s.nav_step);
+  const size_t n = s.rows;
+  s.nav_q4.resize(n * s.nav_bytes());
+  s.nav_terms.resize(2 * n);
 }
 
 void encode_sketches(State& s, size_t first, size_t count, const float* z, bool record_order, const float* outside2,
                      const std::vector<float>& decoded) {
   const size_t pca = s.pca_dims, suffix = suffix_bytes(pca);
+  const bool full_sketch = !s.sketch_suffix.empty();
+  const bool do_nav = s.has_nav();
+  const size_t n_blocks = s.nav_blocks(), n_bytes = s.nav_bytes();
 #pragma omp parallel
   {
-    std::vector<uint8_t> codes(pca);
+    std::vector<uint8_t> codes(pca), nav_codes(do_nav ? pca : 0);
 #pragma omp for schedule(static)
     for (size_t rec = first; rec < first + count; ++rec) {
       const size_t row = s.ids[rec];
       const float* zr = z + (record_order ? rec - first : row) * pca;
       const float* c = decoded.data() + size_t(s.record_cell[rec]) * pca;
-      float norm2 = 0, cross = 0, hi_term = 0, tail2 = 0;
-      for (size_t d = 0; d < pca; ++d) {
-        codes[d] = code4(zr[d] - c[d], s.sketch_lo[d], s.sketch_step[d]);
-        const float e = s.sketch_lo[d] + s.sketch_step[d] * float(codes[d]);
-        norm2 += e * e;
-        cross += c[d] * e;
-        if (d >= plane_dims) tail2 += e * e;
+      const float outside = outside2[row];
+      float hi_term = 0, tail2 = 0;
+      if (full_sketch) {
+        float norm2 = 0, cross = 0;
+        for (size_t d = 0; d < pca; ++d) {
+          codes[d] = code4(zr[d] - c[d], s.sketch_lo[d], s.sketch_step[d]);
+          const float e = s.sketch_lo[d] + s.sketch_step[d] * float(codes[d]);
+          norm2 += e * e;
+          cross += c[d] * e;
+          if (d >= plane_dims) tail2 += e * e;
+        }
+        for (size_t d = 0; d < plane_dims; ++d) {
+          const float v = s.sketch_lo[d] + s.sketch_step[d] * (1.5f + 4.0f * float(codes[d] >> 2));
+          hi_term += v * v + 2.0f * c[d] * v;
+        }
+        pack_bitplane(codes.data(), pca, s.sketch_hi.data() + rec * plane_bytes, s.sketch_suffix.data() + rec * suffix);
+        s.sketch_full_terms[2 * rec] = norm2 + 2.0f * cross + outside;
+        s.sketch_full_terms[2 * rec + 1] = std::sqrt(outside);
+      } else {
+        // MSB-only sketch for graph-mode seeding: encode 2-bit MSBs of plane_dims and residual tail energy.
+        for (size_t d = 0; d < plane_dims; ++d) {
+          const uint8_t c4 = code4(zr[d] - c[d], s.sketch_lo[d], s.sketch_step[d]);
+          codes[d] = c4;
+          const float v = s.sketch_lo[d] + s.sketch_step[d] * (1.5f + 4.0f * float(c4 >> 2));
+          hi_term += v * v + 2.0f * c[d] * v;
+        }
+        for (size_t d = plane_dims; d < pca; ++d) {
+          const float e = zr[d] - c[d];
+          tail2 += e * e;
+        }
+        uint8_t* hi_dst = s.sketch_hi.data() + rec * plane_bytes;
+        for (size_t j = 0; j < plane_bytes; ++j) {
+          uint8_t msb = 0;
+          for (size_t part = 0; part < 4; ++part) msb |= uint8_t((codes[part * plane_bytes + j] >> 2) << (2 * part));
+          hi_dst[j] = msb;
+        }
       }
-      for (size_t d = 0; d < plane_dims; ++d) {
-        const float v = s.sketch_lo[d] + s.sketch_step[d] * (1.5f + 4.0f * float(codes[d] >> 2));
-        hi_term += v * v + 2.0f * c[d] * v;
-      }
-      pack_bitplane(codes.data(), pca, s.sketch_hi.data() + rec * plane_bytes, s.sketch_suffix.data() + rec * suffix);
-      const float outside = outside2[row], hi_outside = outside + tail2;
-      s.sketch_full_terms[2 * rec] = norm2 + 2.0f * cross + outside;
-      s.sketch_full_terms[2 * rec + 1] = std::sqrt(outside);
+      const float hi_outside = outside + tail2;
       s.sketch_hi_terms[2 * rec] = hi_term + hi_outside;
       s.sketch_hi_terms[2 * rec + 1] = std::sqrt(hi_outside);
+      if (do_nav) {
+        float nav_norm2 = 0;
+        for (size_t d = 0; d < pca; ++d) {
+          nav_codes[d] = code4(zr[d], s.nav_lo[d], s.nav_step[d]);
+          const float v = s.nav_lo[d] + s.nav_step[d] * float(nav_codes[d]);
+          nav_norm2 += v * v;
+        }
+        uint8_t* dst = s.nav_q4.data() + rec * n_bytes;
+        for (size_t b = 0; b < n_blocks; ++b)
+          for (size_t j = 0; j < block_dims / 2; ++j) {
+            const size_t d = b * block_dims + j;
+            dst[b * (block_dims / 2) + j] = uint8_t(nav_codes[d] | (nav_codes[d + block_dims / 2] << 4));
+          }
+        s.nav_terms[2 * rec] = nav_norm2 + outside;
+        s.nav_terms[2 * rec + 1] = std::sqrt(outside);
+      }
     }
   }
 }
@@ -286,11 +336,18 @@ void encode_final(State& s, const float* rows) {
   s.sq8_step.resize(dims);
   for (size_t d = 0; d < dims; ++d) s.sq8_step[d] = (hi[d] - lo[d]) / sq8_levels;
   s.sq8.resize(n * dims);
+  s.sq8_norm2.resize(n);
 #pragma omp parallel for schedule(static)
-  for (size_t rec = 0; rec < n; ++rec)
+  for (size_t rec = 0; rec < n; ++rec) {
+    float norm2 = 0;
     for (size_t d = 0; d < dims; ++d) {
       const float step = s.sq8_step[d], x = rows[size_t(s.ids[rec]) * dims + d];
-      s.sq8[rec * dims + d] = step > 0 ? uint8_t(std::clamp(std::rint((x - lo[d]) / step), 0.0f, sq8_levels)) : 0;
+      const uint8_t code = step > 0 ? uint8_t(std::clamp(std::rint((x - lo[d]) / step), 0.0f, sq8_levels)) : 0;
+      s.sq8[rec * dims + d] = code;
+      const float v = step * (float(code) - 128.0f);
+      norm2 += v * v;
     }
+    s.sq8_norm2[rec] = norm2;
+  }
 }
 }  // namespace tq::hyperhull
