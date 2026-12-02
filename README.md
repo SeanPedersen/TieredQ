@@ -1,6 +1,6 @@
 # TieredQ: Variance-Aware Bit Allocation
 
-TieredQ is a vector quantization algorithm that dynamically allocates bits per PCA dimension for high recall at low memory footprints. It centers and rotates vectors into a PCA basis, then greedily allocates 0–8 (or up to 12) bits per principal component to minimize quantization error — matching recall per bit at ~36–52% less RAM and disk than RaBitQ and TurboQuant at 1–4 bits/dim.
+TieredQ is a vector quantization algorithm that dynamically allocates bits per PCA dimension for high recall at low memory footprints. It centers and rotates vectors into a PCA basis, then greedily allocates 0–8 (or up to 12) bits per principal component to minimize quantization error - matching recall per bit at ~36–52% less RAM and disk than RaBitQ and TurboQuant at 1–4 bits/dim. Includes C++20/Python ANN indexes that beat FAISS IVF-PQ+SQ8 on both build time and QPS at equal recall.
 
 Core algorithm:
 1. PCA rotation
@@ -24,20 +24,37 @@ uv add tieredq
 
 ## Choosing an Index
 
-| Index | Best for | Serving RAM | Relative speed |
+| Index | Best for | Serving RAM (vs raw SQ8) | Relative speed |
 | --- | --- | --- | --- |
-| `IVFHyperHullIndex(final="sq8")` | Highest in-RAM QPS and lowest single-query latency (beats FAISS IVF-PQ+SQ8) | ~1.3× SQ8 | Fastest (~60k QPS on 760k × 768) |
-| `IVFHyperHullIndex(final="tieredq")` | High-QPS in-RAM search at **1.6–4× less RAM** than SQ8/FP16 | ~0.4–0.6× SQ8 | ~70–80% of SQ8 batched (~42–45k QPS) |
-| `TieredQNestedIVFIndex` | **Lowest RAM** (1-bit prefix IVF in RAM + 4/8-bit suffix tier on NVMe SSD) | ~0.12× SQ8 in RAM | 1–6k QPS (in-RAM tier) / 1–3 ms (NVMe) |
-| `TieredQIVFIndex` | Simple pure-IVF compressed scan (no graph overhead, optional 2-level router) | ~0.2–0.4× SQ8 | 1–6k QPS |
+| `IVFHyperHullIndex(final="sq8")` | Highest in-RAM QPS & lowest single-query latency (`graph_k=0` for 3.8× faster build than FAISS) | ~1.2–1.3× | Fastest (~49–60k QPS on 760k × 768) |
+| `IVFHyperHullIndex(final="tieredq")` | High-QPS in-RAM search at **1.6–4× less RAM** than SQ8/FP16 HyperHull | ~0.6–0.8× | ~70–80% of SQ8 batched (~42–45k QPS) |
+| `TieredQNestedIVFIndex` | **Lowest RAM** (1-bit prefix IVF in RAM + 4/8-bit suffix tier on NVMe SSD) | ~0.16× in RAM *(w/ SSD)* | 1–6k QPS (in-RAM tier) / 1–3 ms (NVMe) |
+| `TieredQIVFIndex` | Simple pure-IVF compressed scan (no graph overhead, optional 2-level router) | ~0.3–0.4× | 1–6k QPS |
 | `TieredQIndex` | Exhaustive flat scan / small datasets / codec-only use | Compressed rows | Exact over quantized codes |
 | `TieredQIVFFlatIndex` | Exact FP32/SQ8 IVF search and all-rows `knn_graph()` (UMAP / t-SNE) | 1× SQ8 or FP32 | Batch GEMM |
+
+### Landmark-Nomic-768 (`760k × 768`, 8-thread i7-8550U, unit-normalized)
+
+| Index | RAM | B/vec | Build | R@10 | 8T Batch QPS | 1T Single-Query |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `IVFHyperHull` (`fp16`, `eff=1.0`) | 1,283 MB | 1,769 | 22.8s | 98.2% | 55.4k | 0.24 ms |
+| `IVFHyperHull` (`sq8`, `eff=1.0 / 2.0`) | 729 MB | 1,005 | 23.6s | 97.6% / 98.7% | 60.0k / 46.8k | 0.23 / 0.25 ms |
+| `IVFHyperHull` (`sq8, graph_k=0`, `eff=1.0 / 2.0`) | 676 MB | 931 | 8.8s | 97.8% / 98.9% | 48.9k / 29.5k | 0.21 / 0.26 ms |
+| `IVFHyperHull` (`tq-4b-cos`, `eff=1.0 / 2.0`) | 456 MB | 628 | 33.4s | 97.1% / 98.1% | 41.8k / 35.8k | 0.43 / 0.44 ms |
+| `IVFHyperHull` (`tq-3b-cos`, `eff=1.0 / 2.0`) | 386 MB | 532 | 33.5s | 96.4% / 97.3% | 42.8k / 36.2k | 0.41 / 0.43 ms |
+| `IVFHyperHull` (`tq-2b-cos`, `eff=1.0`) | 316 MB | 435 | 32.8s | 94.2% | 44.8k | 0.41 ms |
+| `TieredQNestedIVF` (`1b→4b-cos`, `np=32`) | 293 MB *(90 MB w/ SSD)* | 404 | 40.3s | 97.4% | 4.9k | 0.98 ms |
+| `TieredQNestedIVF` (`1b→8b-cos`, `np=32`) | 584 MB *(90 MB w/ SSD)* | 805 | 47.6s | 99.2% | 4.7k | 1.03 ms |
+| `TieredQIVF` (`3b-cos`, `np=64`) | 222 MB | 306 | 30.7s | 96.2% | 1.3k | 2.13 ms |
+| FAISS `IVF1024,PQ96x4fs,Refine(SQ8)` (`np=32,kf=32` / `np=64,kf=64`) | 602 MB | 829 | 33.0s | 97.8% / 98.7% | 12.7k / 7.9k | 0.40 / 0.62 ms |
+
+Against FAISS `IVF1024,PQ{d/8}x4fs,Refine(SQ8)` on the same machine, `IVFHyperHullIndex(final="sq8")` achieves **4.7–5.9× higher 8T QPS** (1.7–2.5× lower 1T single-query latency, 3.3–6.2× faster 1-core batched) and **1.4× faster build** (**3.8× faster** with `graph_k=0`) on Landmark-Nomic-768, **1.8–2.9× faster** search on DBpedia-1536 (305k, 4.4× faster build), and **1.5–1.6× faster** search on SIFT-1M.
 
 ## Python
 
 ### `IVFHyperHullIndex` (Fastest In-RAM ANN)
 
-Two-level PCA-space IVF with 2-bit MSB sketch seeding, a CSR RNG navigable graph (`nav_q4` on high-dim embeddings where `dimensions > pca_dims`), and a selectable Stage-2 final store (`"sq8"`, `"fp16"`, or `"tieredq"`). Routing uses L2 — normalize rows and queries for cosine similarity.
+Two-level PCA-space IVF with 2-bit MSB sketch seeding, a CSR RNG navigable graph (4-bit PCA navigation codes when `dimensions > pca_dims`), and a selectable Stage-2 final store (`"sq8"`, `"fp16"`, or `"tieredq"`). Routing uses L2 — normalize rows and queries for cosine similarity.
 
 ```python
 from tieredq import IVFHyperHullIndex
@@ -45,7 +62,7 @@ from tieredq import IVFHyperHullIndex
 # Peak QPS (SQ8 final store, default)
 index = IVFHyperHullIndex.build(vectors, final="sq8")
 
-# Compact high-QPS (TieredQ final store: 2-4x less RAM than SQ8/FP16)
+# Compact high-QPS (TieredQ final store: 1.6-4x less RAM than SQ8/FP16 HyperHull)
 index_tq = IVFHyperHullIndex.build(
     vectors,
     final="tieredq",
@@ -65,27 +82,12 @@ Key `IVFHyperHullIndex.build` options (keyword-only after `rows`):
 | `final` | `"sq8"` | Stage-2 store: `"sq8"` (`d` B/row), `"fp16"` (`2d` B/row), or `"tieredq"` (`final_code_bits / 8 + 5` B/row). |
 | `final_code_bits` | `None` | Bit budget for `final="tieredq"` (`None` → `2 * d`, max `8 * d`). |
 | `final_metric` | `"l2"` | TieredQ final metric: `"l2"` preserves `-|q - x|^2` for any data; `"cosine"`/`"ip"` use `variance^1.5` allocation (no `d+1` lift) for unit-normalized embeddings. |
-| `graph_k` | `24` | Max RNG graph degree per row (`0` builds pure two-level IVF, faster build, slower search). |
+| `graph_k` | `24` | Max RNG graph degree per row (`0` skips graph build: pure two-level IVF, ~2.7× faster build / ~3.8× faster than FAISS, slightly lower high-recall QPS). |
 | `pca_dims` | `None` | PCA subspace width (`None` → `clamp(ceil64(d), 128, 256)`). |
 | `coarse_lists` | `None` | Coarse IVF list count (`None` → power of two nearest `sqrt(N)`). |
 | `projections` | `None` | Build projection cache: `"fp32"`, `"fp16"`, or `"stream"` (`None` picks `"stream"` when `d <= 2 * pca_dims`, else `"fp16"`). |
 
 Search takes `effort=1.0` (scales beam `ef`, seeding cells, and `rerank` automatically; inspect with `index.search_params(effort)` or override any width explicitly).
-
-#### Landmark-Nomic-768 (`760k × 768`, 8-thread i7-8550U, unit-normalized)
-
-| Index | RAM | B/vec | Build | R@10 | 8T Batch QPS | 1T Single-Query |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `IVFHyperHull` (`fp16`, `eff=1.0`) | 1,283 MB | 1,769 | 22.8s | 98.2% | 55.4k | 0.24 ms |
-| `IVFHyperHull` (`sq8`, `eff=1.0 / 2.0`) | 729 MB | 1,005 | 23.6s | 97.6% / 98.7% | 60.0k / 46.8k | 0.23 / 0.25 ms |
-| `IVFHyperHull` (`tq-4b-cos`, `eff=1.0 / 2.0`) | 456 MB | 628 | 33.4s | 97.1% / 98.1% | 41.8k / 35.8k | 0.43 / 0.44 ms |
-| `IVFHyperHull` (`tq-3b-cos`, `eff=1.0 / 2.0`) | 386 MB | 532 | 33.5s | 96.4% / 97.3% | 42.8k / 36.2k | 0.41 / 0.43 ms |
-| `IVFHyperHull` (`tq-2b-cos`, `eff=1.0`) | 316 MB | 435 | 32.8s | 94.2% | 44.8k | 0.41 ms |
-| `TieredQNestedIVF` (`1b→4b-cos`, `np=32`) | 293 MB *(90 MB w/ SSD)* | 404 | 40.3s | 97.4% | 4.9k | 0.98 ms |
-| `TieredQNestedIVF` (`1b→8b-cos`, `np=32`) | 584 MB *(90 MB w/ SSD)* | 805 | 47.6s | 99.2% | 4.7k | 1.03 ms |
-| `TieredQIVF` (`3b-cos`, `np=64`) | 222 MB | 306 | 30.7s | 96.2% | 1.3k | 2.13 ms |
-
-Against FAISS `IVF1024,PQ{d/8}x4fs,Refine(SQ8)` on the same machine, `IVFHyperHullIndex(final="sq8")` is **3.3–6.2× faster** on Landmark-Nomic-768, **1.8–2.9× faster** on DBpedia-1536 (305k, 4.4× faster build), and **1.5–1.6× faster** on SIFT-1M.
 
 ### `TieredQNestedIVFIndex` (Lowest RAM / SSD Refinement)
 
@@ -174,4 +176,4 @@ See [benchmark/README.md](benchmark/README.md) for reproducible CPU codec compar
 
 ---
 
-Disclaimer: everything but the core idea and the README was created using both Opus 5.5 and GPT 6.1 Sol
+Disclaimer: everything but the core idea (TieredQ) was created using coding agents (Neon, Opus, GPT et al).
