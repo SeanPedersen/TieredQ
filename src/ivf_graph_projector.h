@@ -1,19 +1,19 @@
-// IVFHyperHullIndex build projection: z = basis (x - mean) of gathered input rows through a caller-owned centred slab
+// IVFGraphIndex build projection: z = basis (x - mean) of gathered input rows through a caller-owned centred slab
 // and one sgemm per call, plus |x - mean|^2 and the energy outside the PCA subspace; and the held projections of all
 // rows (float32 or float16). The streaming build re-projects the rows each stage needs instead of holding them
-// (ivf_hyperhull_build.cpp).
+// (ivf_graph_build.cpp).
 #pragma once
-#include "ivf_hyperhull_state.h"
+#include "ivf_graph_state.h"
 #include "tieredq_layout.h"
 #include "tieredq_train_linalg.h"
 #include <algorithm>
 #include <cstdint>
 #include <vector>
 
-namespace tq::hyperhull {
+namespace tq::ivf_graph {
 class Projector {
  public:
-  Projector(const IVFHyperHullIndex::State& state, const float* rows) : state_(state), rows_(rows) {}
+  Projector(const IVFGraphIndex::State& state, const float* rows) : state_(state), rows_(rows) {}
 
   size_t slab_floats(size_t count) const { return count * state_.dimensions(); }
 
@@ -58,7 +58,7 @@ class Projector {
     if (norm2) norm2[slot] = sum;
   }
 
-  const IVFHyperHullIndex::State& state_;
+  const IVFGraphIndex::State& state_;
   const float* rows_;
 };
 
@@ -98,4 +98,4 @@ class HeldProjections {
   std::vector<float> f32_;
   std::vector<uint16_t> f16_;
 };
-}  // namespace tq::hyperhull
+}  // namespace tq::ivf_graph

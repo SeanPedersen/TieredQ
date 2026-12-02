@@ -26,8 +26,8 @@ uv add tieredq
 
 | Index | Best for | Serving RAM (vs raw SQ8) | Relative speed |
 | --- | --- | --- | --- |
-| `IVFHyperHullIndex(final="sq8")` | Highest in-RAM QPS & lowest single-query latency (`graph_k=0` for 3.8× faster build than FAISS) | ~1.2–1.3× | Fastest (~49–60k QPS on 760k × 768) |
-| `IVFHyperHullIndex(final="tieredq")` | High-QPS in-RAM search at **1.6–4× less RAM** than SQ8/FP16 HyperHull | ~0.6–0.8× | ~70–80% of SQ8 batched (~42–45k QPS) |
+| `IVFGraphIndex(final="sq8")` | Highest in-RAM QPS & lowest single-query latency (`graph_k=0` for 3.8× faster build than FAISS) | ~1.2–1.3× | Fastest (~49–60k QPS on 760k × 768) |
+| `IVFGraphIndex(final="tieredq")` | High-QPS in-RAM search at **1.6–4× less RAM** than SQ8/FP16 `IVFGraphIndex` | ~0.6–0.8× | ~70–80% of SQ8 batched (~42–45k QPS) |
 | `TieredQNestedIVFIndex` | **Lowest RAM** (1-bit prefix IVF in RAM + 4/8-bit suffix tier on NVMe SSD) | ~0.16× in RAM *(w/ SSD)* | 1–6k QPS (in-RAM tier) / 1–3 ms (NVMe) |
 | `TieredQIVFIndex` | Simple pure-IVF compressed scan (no graph overhead, optional 2-level router) | ~0.3–0.4× | 1–6k QPS |
 | `TieredQIndex` | Exhaustive flat scan / small datasets / codec-only use | Compressed rows | Exact over quantized codes |
@@ -37,33 +37,38 @@ uv add tieredq
 
 | Index | RAM | B/vec | Build | R@10 | 8T Batch QPS | 1T Single-Query |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `IVFHyperHull` (`fp16`, `eff=1.0`) | 1,283 MB | 1,769 | 22.8s | 98.2% | 55.4k | 0.24 ms |
-| `IVFHyperHull` (`sq8`, `eff=1.0 / 2.0`) | 729 MB | 1,005 | 23.6s | 97.6% / 98.7% | 60.0k / 46.8k | 0.23 / 0.25 ms |
-| `IVFHyperHull` (`sq8, graph_k=0`, `eff=1.0 / 2.0`) | 676 MB | 931 | 8.8s | 97.8% / 98.9% | 48.9k / 29.5k | 0.21 / 0.26 ms |
-| `IVFHyperHull` (`tq-4b-cos`, `eff=1.0 / 2.0`) | 456 MB | 628 | 33.4s | 97.1% / 98.1% | 41.8k / 35.8k | 0.43 / 0.44 ms |
-| `IVFHyperHull` (`tq-3b-cos`, `eff=1.0 / 2.0`) | 386 MB | 532 | 33.5s | 96.4% / 97.3% | 42.8k / 36.2k | 0.41 / 0.43 ms |
-| `IVFHyperHull` (`tq-2b-cos`, `eff=1.0`) | 316 MB | 435 | 32.8s | 94.2% | 44.8k | 0.41 ms |
+| `IVFGraph` (`fp16`, `eff=1.0`) | 1,283 MB | 1,769 | 22.8s | 98.2% | 55.4k | 0.24 ms |
+| `IVFGraph` (`sq8`, `eff=1.0 / 2.0`) | 729 MB | 1,005 | 23.6s | 97.6% / 98.7% | 60.0k / 46.8k | 0.23 / 0.25 ms |
+| `IVFGraph` (`sq8, graph_k=0`, `eff=1.0 / 2.0`) | 676 MB | 931 | 8.8s | 97.8% / 98.9% | 48.9k / 29.5k | 0.21 / 0.26 ms |
+| `IVFGraph` (`tq-4b-cos`, `eff=1.0 / 2.0`) | 456 MB | 628 | 33.4s | 97.1% / 98.1% | 41.8k / 35.8k | 0.43 / 0.44 ms |
+| `IVFGraph` (`tq-3b-cos`, `eff=1.0 / 2.0`) | 386 MB | 532 | 33.5s | 96.4% / 97.3% | 42.8k / 36.2k | 0.41 / 0.43 ms |
+| `IVFGraph` (`tq-2b-cos`, `eff=1.0`) | 316 MB | 435 | 32.8s | 94.2% | 44.8k | 0.41 ms |
 | `TieredQNestedIVF` (`1b→4b-cos`, `np=32`) | 293 MB *(90 MB w/ SSD)* | 404 | 40.3s | 97.4% | 4.9k | 0.98 ms |
 | `TieredQNestedIVF` (`1b→8b-cos`, `np=32`) | 584 MB *(90 MB w/ SSD)* | 805 | 47.6s | 99.2% | 4.7k | 1.03 ms |
 | `TieredQIVF` (`3b-cos`, `np=64`) | 222 MB | 306 | 30.7s | 96.2% | 1.3k | 2.13 ms |
 | FAISS `IVF1024,PQ96x4fs,Refine(SQ8)` (`np=32,kf=32` / `np=64,kf=64`) | 602 MB | 829 | 33.0s | 97.8% / 98.7% | 12.7k / 7.9k | 0.40 / 0.62 ms |
 
-Against FAISS `IVF1024,PQ{d/8}x4fs,Refine(SQ8)` on the same machine, `IVFHyperHullIndex(final="sq8")` achieves **4.7–5.9× higher 8T QPS** (1.7–2.5× lower 1T single-query latency, 3.3–6.2× faster 1-core batched) and **1.4× faster build** (**3.8× faster** with `graph_k=0`) on Landmark-Nomic-768, **1.8–2.9× faster** search on DBpedia-1536 (305k, 4.4× faster build), and **1.5–1.6× faster** search on SIFT-1M.
+Against FAISS `IVF1024,PQ{d/8}x4fs,Refine(SQ8)` on the same machine, `IVFGraphIndex(final="sq8")` achieves **4.7–5.9× higher 8T QPS** (1.7–2.5× lower 1T single-query latency, 3.3–6.2× faster 1-core batched) and **1.4× faster build** (**3.8× faster** with `graph_k=0`) on Landmark-Nomic-768, **1.8–2.9× faster** search on DBpedia-1536 (305k, 4.4× faster build), and **1.5–1.6× faster** search on SIFT-1M.
 
 ## Python
 
-### `IVFHyperHullIndex` (Fastest In-RAM ANN)
+### `IVFGraphIndex` (Fastest In-RAM ANN)
 
-Two-level PCA-space IVF with 2-bit MSB sketch seeding, a CSR RNG navigable graph (4-bit PCA navigation codes when `dimensions > pca_dims`), and a selectable Stage-2 final store (`"sq8"`, `"fp16"`, or `"tieredq"`). Routing uses L2 — normalize rows and queries for cosine similarity.
+A two-level PCA-space IVF combined with a CSR RNG navigable graph and a selectable Stage-2 final store (`"sq8"`, `"fp16"`, or `"tieredq"`). Routing uses L2 — normalize rows and queries for cosine similarity.
+
+**How it works:**
+1. **Build:** Learns a top-`pca_dims` (128–256) PCA basis, clusters vectors in PCA space into coarse lists × fine cells via e-means (chain-ordered in memory for cache locality), and quantizes fine centroids and per-vector residuals (`z - c`) into bit-plane 4-bit codes (with outside-PCA energy). Encodes the Stage-2 store (`"sq8"`, `"fp16"`, or `"tieredq"`), then builds a CSR RNG-pruned graph (`graph_k` max degree) via a fast IVF self-search + reverse-edge merge (plus compact 4-bit PCA `nav_q4` navigation codes when `dimensions > pca_dims`).
+2. **Search (with graph, default):** Projects queries into PCA space, ranks coarse lists on the leading `coarse_dims` (64) dims, ranks shortlisted fine cells (2-bit MSB pass → 4-bit suffix), seeds a small candidate pool via 2-bit MSB residual sketches, walks the RNG graph with a best-first beam (`ef`) on `nav_q4` (high-dim) or the Stage-2 store (low-dim), and reranks the top candidates on the Stage-2 final store.
+3. **Pure IVF mode (`graph_k=0`):** Skips the graph and runs a 2-bit MSB sketch pass → 4-bit exact sketch refinement → Stage-2 rerank.
 
 ```python
-from tieredq import IVFHyperHullIndex
+from tieredq import IVFGraphIndex
 
 # Peak QPS (SQ8 final store, default)
-index = IVFHyperHullIndex.build(vectors, final="sq8")
+index = IVFGraphIndex.build(vectors, final="sq8")
 
-# Compact high-QPS (TieredQ final store: 1.6-4x less RAM than SQ8/FP16 HyperHull)
-index_tq = IVFHyperHullIndex.build(
+# Compact high-QPS (TieredQ final store: 1.6-4x less RAM than SQ8/FP16 IVFGraph)
+index_tq = IVFGraphIndex.build(
     vectors,
     final="tieredq",
     final_code_bits=3 * vectors.shape[1],  # default: 2 * d
@@ -72,10 +77,10 @@ index_tq = IVFHyperHullIndex.build(
 
 scores, ids = index_tq.search(queries, k=10, effort=1.0)  # scores: -|q - x|^2
 blob = index_tq.serialize()
-loaded = IVFHyperHullIndex.deserialize(blob)
+loaded = IVFGraphIndex.deserialize(blob)
 ```
 
-Key `IVFHyperHullIndex.build` options (keyword-only after `rows`):
+Key `IVFGraphIndex.build` options (keyword-only after `rows`):
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
@@ -150,21 +155,21 @@ cmake --install build --prefix /desired/prefix
 
 Link `TieredQ::TieredQ` via `find_package(TieredQ CONFIG REQUIRED)` or `FetchContent`. Headers live under `<tieredq/...>`:
 
-- `<tieredq/ivf_hyperhull.h>` — `tq::IVFHyperHullIndex` (`IVFHyperHullFinal::sq8`, `fp16`, `tieredq`)
+- `<tieredq/ivf_graph.h>` — `tq::IVFGraphIndex` (`IVFGraphFinal::sq8`, `fp16`, `tieredq`)
 - `<tieredq/tieredq.h>` — `tq::TieredQ`, `tq::TieredQIndex`, `tq::TieredQIVFIndex`
 - `<tieredq/tieredq_nested.h>` — `tq::TieredQNestedIVFIndex`
 - `<tieredq/tieredq_ivf_flat.h>` — `tq::TieredQIVFFlatIndex`
 
 ```cpp
-#include <tieredq/ivf_hyperhull.h>
+#include <tieredq/ivf_graph.h>
 
-tq::IVFHyperHullConfig cfg;
+tq::IVFGraphConfig cfg;
 cfg.dimensions = d;
-cfg.final_stage = tq::IVFHyperHullFinal::tieredq;
+cfg.final_stage = tq::IVFGraphFinal::tieredq;
 cfg.final_code_bits = 3 * d;
 cfg.final_metric = tq::TieredQMetric::cosine;
 
-auto index = tq::IVFHyperHullIndex::build(cfg, rows, count);
+auto index = tq::IVFGraphIndex::build(cfg, rows, count);
 index.search(queries, nq, /*k=*/10, /*effort=*/1.0, scores, ids);
 ```
 

@@ -1,4 +1,4 @@
-// IVFHyperHullIndex internals: the arrays build() writes and search() reads (see ivf_hyperhull.h for the model).
+// IVFGraphIndex internals: the arrays build() writes and search() reads (see ivf_graph.h for the model).
 //
 // Layout: coarse lists are renumbered into slots and each slot's fine cells into positions pos = slot * m + i along
 // nearest-neighbour chains of their centroids, so cells selected together are read contiguously. Records (one per
@@ -9,7 +9,7 @@
 // then dims 128.. as 4-bit blocks of 64 (byte j of a block: dim j in the low nibble, dim 32 + j in the high one).
 // A code is 4 * msb + lsb.
 #pragma once
-#include "tieredq/ivf_hyperhull.h"
+#include "tieredq/ivf_graph.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -20,7 +20,7 @@
 
 namespace tq {
 namespace tieredq_detail {
-// Internal accessor for IVFHyperHullIndex's TieredQ final stage (no public TieredQ ABI change).
+// Internal accessor for IVFGraphIndex's TieredQ final stage (no public TieredQ ABI change).
 struct TieredQAccess {
   static const std::vector<std::vector<float>>& levels(const TieredQ& c) { return c.levels_; }
   static std::pair<double, double> score_map(const TieredQ& c, const float* query) { return c.score_map(query); }
@@ -42,7 +42,7 @@ struct TieredQAccess {
 };
 }  // namespace tieredq_detail
 
-namespace hyperhull {
+namespace ivf_graph {
 constexpr size_t plane_dims = 128;   // dims of the MSB pass
 constexpr size_t plane_bytes = 32;   // 2 bits x 128 dims
 constexpr size_t block_dims = 64;    // 4-bit block width of the suffix tail
@@ -77,10 +77,10 @@ template <class T> using LineVector = std::vector<T, LineAllocator<T>>;
 
 inline size_t suffix_bytes(size_t pca_dims) { return plane_bytes + (pca_dims - plane_dims) / 2; }
 inline size_t suffix_blocks(size_t pca_dims) { return (pca_dims - plane_dims) / block_dims; }
-}  // namespace hyperhull
+}  // namespace ivf_graph
 
-struct IVFHyperHullIndex::State {
-  IVFHyperHullConfig config;
+struct IVFGraphIndex::State {
+  IVFGraphConfig config;
   size_t rows = 0, lists = 0, fine_per_coarse = 0, pca_dims = 0, coarse_dims = 0;
   // Routing model: z = basis x - basis_offset (basis: pca_dims x dimensions, row-major; basis_offset = basis mean).
   std::vector<float> mean, basis, basis_offset;
@@ -88,40 +88,40 @@ struct IVFHyperHullIndex::State {
   // Per-dim quantization grids: value = lo + step * code.
   std::vector<float> fine_lo, fine_step, sketch_lo, sketch_step;
   // Fine cells by position: codes, |c|^2 and the MSB-pass |c_hi|^2 (+inf for empty cells).
-  hyperhull::LineVector<uint8_t> fine_hi, fine_suffix;
+  ivf_graph::LineVector<uint8_t> fine_hi, fine_suffix;
   std::vector<float> fine_bias, fine_hi_bias;
   std::vector<uint32_t> record_offsets;  // positions + 1
   // Sketches by record: codes; MSB-pass [bias, outside norm] and full [bias, outside norm] terms; record -> position.
-  hyperhull::LineVector<uint8_t> sketch_hi, sketch_suffix;
+  ivf_graph::LineVector<uint8_t> sketch_hi, sketch_suffix;
   std::vector<float> sketch_hi_terms, sketch_full_terms;
   std::vector<uint32_t> record_cell, ids;
   // Final store by record.
-  hyperhull::LineVector<uint8_t> sq8;
+  ivf_graph::LineVector<uint8_t> sq8;
   std::vector<float> sq8_lo, sq8_step, sq8_norm2;
-  hyperhull::LineVector<uint16_t> fp16;
+  ivf_graph::LineVector<uint16_t> fp16;
   std::optional<TieredQ> tq_codec;
-  hyperhull::LineVector<uint8_t> tq_codes;
-  hyperhull::TqPlan tq_plan;
+  ivf_graph::LineVector<uint8_t> tq_codes;
+  ivf_graph::TqPlan tq_plan;
   // High-dim graph navigation store (when dimensions > pca_dims and graph_k > 0): contiguous 4-bit PCA-space
   // nibble codes (pca_dims / 2 bytes per record) and [|z_hat|^2 + outside2, sqrt(outside2)] terms.
   std::vector<float> nav_lo, nav_step, nav_terms;
-  hyperhull::LineVector<uint8_t> nav_q4;
+  ivf_graph::LineVector<uint8_t> nav_q4;
   // Neighbour graph by record (CSR: graph[graph_offsets[r] .. graph_offsets[r + 1]], degree <= graph_k).
   std::vector<uint32_t> graph_offsets, graph;
   uint32_t graph_k = 0;
-  IVFHyperHullBuildStats stats;
+  IVFGraphBuildStats stats;
 
   size_t fines() const { return lists * fine_per_coarse; }
   size_t dimensions() const { return config.dimensions; }
   bool has_nav() const { return !nav_q4.empty(); }
   size_t nav_bytes() const { return pca_dims / 2; }
-  size_t nav_blocks() const { return pca_dims / hyperhull::block_dims; }
+  size_t nav_blocks() const { return pca_dims / ivf_graph::block_dims; }
 };
 
-namespace hyperhull {
+namespace ivf_graph {
 // Builds derived TieredQ serving state (releases encoder cache, warms GEMM basis, flattens L1 codebooks).
-void prepare_tq_serving(IVFHyperHullIndex::State& s);
-// Trains and encodes an index over rows (ivf_hyperhull_build.cpp).
-std::unique_ptr<IVFHyperHullIndex::State> build_state(const IVFHyperHullConfig& config, const float* rows, size_t count);
-}  // namespace hyperhull
+void prepare_tq_serving(IVFGraphIndex::State& s);
+// Trains and encodes an index over rows (ivf_graph_build.cpp).
+std::unique_ptr<IVFGraphIndex::State> build_state(const IVFGraphConfig& config, const float* rows, size_t count);
+}  // namespace ivf_graph
 }  // namespace tq

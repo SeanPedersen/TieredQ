@@ -1,10 +1,10 @@
-// IVFHyperHullIndex navigable RNG graph builder: fast MSB-only IVF self-search (returning C candidates per record
+// IVFGraphIndex navigable RNG graph builder: fast MSB-only IVF self-search (returning C candidates per record
 // scored on record-ordered SQ8 or high-dim 128-B nav_q4) with immediate forward RNG pruning, followed by
 // deterministic reverse-edge merging and RNG pruning into CSR (graph_offsets, graph). Bit-for-bit deterministic
 // independent of OpenMP thread count, and avoids allocating an N x C candidate matrix.
-#include "ivf_hyperhull_engine.h"
-#include "ivf_hyperhull_kernels.h"
-#include "ivf_hyperhull_projector.h"
+#include "ivf_graph_engine.h"
+#include "ivf_graph_kernels.h"
+#include "ivf_graph_projector.h"
 #include "tieredq_blas_threads.h"
 #include "tieredq_layout.h"
 #include <algorithm>
@@ -16,7 +16,7 @@
 #include <omp.h>
 #include <vector>
 
-namespace tq::hyperhull {
+namespace tq::ivf_graph {
 namespace {
 constexpr float i16_dot_budget = 2.0e9f;
 constexpr float i16_max_weight = 16383.0f;
@@ -29,10 +29,10 @@ constexpr float rng_alpha2 = 1.0f;  // exact HNSW/RNG heuristic: compact mean de
 //   low-dim TieredQ   : raw FP32 input rows (preserving full RNG graph quality)
 class RecordScorer {
  public:
-  RecordScorer(const IVFHyperHullIndex::State& s, const Kernels& k, const float* rows)
+  RecordScorer(const IVFGraphIndex::State& s, const Kernels& k, const float* rows)
       : s_(s), k_(k), rows_(rows), dims_(s.dimensions()), use_nav_(s.has_nav()),
-        is_sq8_(!use_nav_ && s.config.final_stage == IVFHyperHullFinal::sq8),
-        is_f32_(!use_nav_ && s.config.final_stage == IVFHyperHullFinal::tieredq),
+        is_sq8_(!use_nav_ && s.config.final_stage == IVFGraphFinal::sq8),
+        is_f32_(!use_nav_ && s.config.final_stage == IVFGraphFinal::tieredq),
         nav_blocks_(s.nav_blocks()), nav_bytes_(s.nav_bytes()), gamma_(s.config.gamma),
         step2_(is_sq8_ ? dims_ : 0), w_(is_sq8_ ? dims_ : 0), q_(is_sq8_ || is_f32_ || use_nav_ ? 0 : dims_) {
     if (is_sq8_)
@@ -90,7 +90,7 @@ class RecordScorer {
     return std::max(0.0f, pca_d2 + oa * oa + ob * ob - 2.0f * gamma_ * oa * ob);
   }
 
-  const IVFHyperHullIndex::State& s_;
+  const IVFGraphIndex::State& s_;
   const Kernels& k_;
   const float* rows_;
   size_t dims_;
@@ -125,8 +125,8 @@ size_t rng_prune(const std::vector<Scored>& cands, size_t max_deg, float alpha2,
 }
 }  // namespace
 
-void build_graph(IVFHyperHullIndex::State& state, const float* rows, const HeldProjections* held,
-                 const float* outside2, const IVFHyperHullSearch& params) {
+void build_graph(IVFGraphIndex::State& state, const float* rows, const HeldProjections* held,
+                 const float* outside2, const IVFGraphSearch& params) {
   const size_t n = state.rows, max_deg = state.config.graph_k;
   if (n <= 1 || max_deg == 0) {
     state.graph_offsets.assign(n + 1, 0);
@@ -137,7 +137,7 @@ void build_graph(IVFHyperHullIndex::State& state, const float* rows, const HeldP
 
   const size_t pca = state.pca_dims, dims = state.dimensions(), block = QueryEngine::block_queries;
   const size_t cand_k = std::min<size_t>(n, std::max<size_t>(48, 2 * max_deg) + 1);
-  IVFHyperHullSearch self = params;
+  IVFGraphSearch self = params;
   self.hops = 0;
   self.ef = 0;
   self.rerank = std::max<uint32_t>(self.rerank, uint32_t(cand_k));
@@ -150,7 +150,7 @@ void build_graph(IVFHyperHullIndex::State& state, const float* rows, const HeldP
   const size_t blocks = (n + block - 1) / block;
   const tieredq_detail::BlasThreads single_blas(1);
   const float* graph_input_rows =
-      (!state.has_nav() && state.config.final_stage == IVFHyperHullFinal::tieredq) ? rows : nullptr;
+      (!state.has_nav() && state.config.final_stage == IVFGraphFinal::tieredq) ? rows : nullptr;
 #pragma omp parallel
   {
     QueryEngine engine(state, self, graph_input_rows, state.has_nav(), true);
@@ -263,4 +263,4 @@ void build_graph(IVFHyperHullIndex::State& state, const float* rows, const HeldP
     std::copy_n(out_flat.data() + r * max_deg, out_deg[r], state.graph.data() + state.graph_offsets[r]);
   state.graph_k = uint32_t(max_deg);
 }
-}  // namespace tq::hyperhull
+}  // namespace tq::ivf_graph

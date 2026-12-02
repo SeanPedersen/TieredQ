@@ -1,14 +1,14 @@
-// IVFHyperHullIndex query engine: routes blocks of queries (projection and coarse scores as two sgemms) and finishes
+// IVFGraphIndex query engine: routes blocks of queries (projection and coarse scores as two sgemms) and finishes
 // each query through the fine-cell, sketch/direct-seed, best-first graph walk (on SQ8 for low-dim or contiguous
-// 128-B 4-bit PCA nav_q4 for high-dim) and final-store rerank stages (ivf_hyperhull.h). One engine per thread.
+// 128-B 4-bit PCA nav_q4 for high-dim) and final-store rerank stages (ivf_graph.h). One engine per thread.
 #pragma once
-#include "ivf_hyperhull_kernels.h"
-#include "ivf_hyperhull_select.h"
-#include "ivf_hyperhull_state.h"
+#include "ivf_graph_kernels.h"
+#include "ivf_graph_select.h"
+#include "ivf_graph_state.h"
 #include <utility>
 #include <vector>
 
-namespace tq::hyperhull {
+namespace tq::ivf_graph {
 using Scored = std::pair<float, uint32_t>;  // squared distance, record
 
 class QueryEngine {
@@ -16,7 +16,7 @@ class QueryEngine {
   static constexpr size_t block_queries = 64;
   // input_rows (count x dimensions in input order) replaces the final store when set; nav_only scores
   // final candidates with nav_q4 (for fast high-dim graph self-search); skip_exact skips exact l2_sq8 rescore.
-  QueryEngine(const IVFHyperHullIndex::State& state, const IVFHyperHullSearch& params,
+  QueryEngine(const IVFGraphIndex::State& state, const IVFGraphSearch& params,
               const float* input_rows = nullptr, bool nav_only = false, bool skip_exact = false);
   // Projects count <= block_queries queries and scores every coarse list for them.
   void route(const float* queries, size_t count);
@@ -44,8 +44,8 @@ class QueryEngine {
   void expand(const float* query);
   void walk_graph(const float* query, uint32_t ef, bool use_nav);
 
-  const IVFHyperHullIndex::State& state_;
-  const IVFHyperHullSearch& params_;
+  const IVFGraphIndex::State& state_;
+  const IVFGraphSearch& params_;
   const Kernels& kernels_;
   const float* input_rows_;
   bool nav_only_, skip_exact_;
@@ -78,6 +78,6 @@ class QueryEngine {
 class HeldProjections;
 // Builds state.graph / state.graph_offsets (CSR RNG-pruned navigable graph, degree <= config.graph_k)
 // from a fast IVF self-search + forward/reverse RNG pruning, deterministic independent of thread count.
-void build_graph(IVFHyperHullIndex::State& state, const float* rows, const HeldProjections* held,
-                 const float* outside2, const IVFHyperHullSearch& params);
-}  // namespace tq::hyperhull
+void build_graph(IVFGraphIndex::State& state, const float* rows, const HeldProjections* held,
+                 const float* outside2, const IVFGraphSearch& params);
+}  // namespace tq::ivf_graph

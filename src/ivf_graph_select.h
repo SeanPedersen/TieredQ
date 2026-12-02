@@ -1,4 +1,4 @@
-// Selection of the n smallest scores (unordered) for IVFHyperHullIndex queries, where candidate lists run to
+// Selection of the n smallest scores (unordered) for IVFGraphIndex queries, where candidate lists run to
 // thousands: a threshold is estimated from every stride-th score with slack, the scores at or below it are gathered in
 // one (AVX2 when available) pass, and the exact n are picked among those ~1.5 n survivors by an MSB radix select on
 // order-preserving int32 keys. Falls back to selecting over everything when the sample threshold was too tight.
@@ -14,7 +14,7 @@
 #include <immintrin.h>
 #endif
 
-namespace tq::hyperhull {
+namespace tq::ivf_graph {
 struct SelectScratch {
   std::vector<int32_t> sample, keys;
   std::vector<uint32_t> positions, bucket;
@@ -176,4 +176,4 @@ inline void select_about(const float* scores, size_t count, size_t n, std::vecto
   out.resize(count + lanes);
   out.resize(positions_at_most(scores, count, threshold, out.data()));
 }
-}  // namespace tq::hyperhull
+}  // namespace tq::ivf_graph

@@ -1,9 +1,9 @@
-// IVFHyperHullIndex: on clustered data it reaches high recall@10 against brute force with SQ8 and FP16 finals, with
+// IVFGraphIndex: on clustered data it reaches high recall@10 against brute force with SQ8 and FP16 finals, with
 // and without a graph, with the projected rows held as fp32 / fp16 or re-projected per stage, and below 128 input dims
 // (zero-padded PCA); scores are minus the final store's squared distances; the scalar and AVX2 kernels agree;
 // serialization round-trips bit for bit and rejects corruption; short results are padded; builds are deterministic
 // on both build paths; invalid configs and search widths are rejected.
-#include "tieredq/ivf_hyperhull.h"
+#include "tieredq/ivf_graph.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -73,53 +73,53 @@ struct Results {
   std::vector<float> scores;
   std::vector<uint32_t> ids;
 };
-Results run(const IVFHyperHullIndex& index, const std::vector<float>& queries, const IVFHyperHullSearch& params) {
+Results run(const IVFGraphIndex& index, const std::vector<float>& queries, const IVFGraphSearch& params) {
   const size_t q = queries.size() / index.dimensions();
   Results r{std::vector<float>(q * k), std::vector<uint32_t>(q * k)};
   index.search(queries.data(), q, k, params, r.scores.data(), r.ids.data());
   return r;
 }
 
-void check_recall_and_scores(IVFHyperHullProjections projections, IVFHyperHullFinal final_stage) {
+void check_recall_and_scores(IVFGraphProjections projections, IVFGraphFinal final_stage) {
   constexpr size_t dims = 200, rows = 4000, queries = 100;
   const auto data = clustered_rows(rows, dims, 1), query = clustered_rows(queries, dims, 2);
   const auto truth = brute_force(data, query, dims);
-  IVFHyperHullConfig config;
+  IVFGraphConfig config;
   config.dimensions = dims;
   config.final_stage = final_stage;
   config.projections = projections;
-  const auto index = IVFHyperHullIndex::build(config, data.data(), rows);
-  require(index.size() == rows && index.lists() == IVFHyperHullConfig::automatic_lists(rows), "index shape");
+  const auto index = IVFGraphIndex::build(config, data.data(), rows);
+  require(index.size() == rows && index.lists() == IVFGraphConfig::automatic_lists(rows), "index shape");
   require(index.config().pca_dims == 256 && index.graph_k() == 24, "resolved config");
   require(index.config().projections == projections, "build path recorded");
   const auto result = run(index, query, index.search_params(4.0));
   require(recall(result.ids, truth) >= 0.95, "recall@10 at effort 4");
   require(recall(run(index, query, index.search_params(1.0)).ids, truth) >= 0.8, "recall@10 at effort 1");
-  const float tolerance = final_stage == IVFHyperHullFinal::sq8 ? 0.05f : 0.002f;
+  const float tolerance = final_stage == IVFGraphFinal::sq8 ? 0.05f : 0.002f;
   for (size_t i = 0; i < queries; ++i)
     for (size_t j = 0; j < k; ++j) {
       const float exact = squared_distance(query.data() + i * dims, data.data() + size_t(result.ids[i * k + j]) * dims, dims);
       require(std::abs(-result.scores[i * k + j] - exact) <= tolerance * exact, "score is minus the squared distance");
       require(j == 0 || result.scores[i * k + j] <= result.scores[i * k + j - 1], "best first");
     }
-  const size_t row_bytes = final_stage == IVFHyperHullFinal::sq8 ? dims : 2 * dims;
+  const size_t row_bytes = final_stage == IVFGraphFinal::sq8 ? dims : 2 * dims;
   require(index.storage_bytes() > rows * row_bytes && index.storage_bytes() < rows * (row_bytes + 400) + (2u << 20),
           "storage bytes");
 }
 
 void recall_and_scores() {
-  using P = IVFHyperHullProjections;
+  using P = IVFGraphProjections;
   for (const auto projections : {P::fp32, P::fp16, P::stream})
-    for (const auto final_stage : {IVFHyperHullFinal::sq8, IVFHyperHullFinal::fp16})
+    for (const auto final_stage : {IVFGraphFinal::sq8, IVFGraphFinal::fp16})
       check_recall_and_scores(projections, final_stage);
 }
 
 void kernels_agree() {
   constexpr size_t dims = 128, rows = 3000, queries = 50;
   const auto data = clustered_rows(rows, dims, 3), query = clustered_rows(queries, dims, 4);
-  IVFHyperHullConfig config;
+  IVFGraphConfig config;
   config.dimensions = dims;
-  const auto index = IVFHyperHullIndex::build(config, data.data(), rows);
+  const auto index = IVFGraphIndex::build(config, data.data(), rows);
   auto params = index.search_params(2.0);
   params.kernel = TieredQKernel::scalar;
   const auto scalar = run(index, query, params);
@@ -137,10 +137,10 @@ void kernels_agree() {
 void low_dims_without_graph() {
   constexpr size_t dims = 100, rows = 3000, queries = 80;
   const auto data = clustered_rows(rows, dims, 5), query = clustered_rows(queries, dims, 6);
-  IVFHyperHullConfig config;
+  IVFGraphConfig config;
   config.dimensions = dims;
   config.graph_k = 0;
-  const auto index = IVFHyperHullIndex::build(config, data.data(), rows);
+  const auto index = IVFGraphIndex::build(config, data.data(), rows);
   require(index.config().pca_dims == 128 && index.graph_k() == 0 && index.search_params().hops == 0 &&
               index.search_params().ef == 0,
           "no graph");
@@ -157,9 +157,9 @@ void high_dims_nav_walk() {
   const std::vector<float> data(all.begin(), all.begin() + std::ptrdiff_t(rows * dims));
   const std::vector<float> query(all.begin() + std::ptrdiff_t(rows * dims), all.end());
   const auto truth = brute_force(data, query, dims);
-  IVFHyperHullConfig config;
+  IVFGraphConfig config;
   config.dimensions = dims;  // > pca_dims (256), triggers nav_q4 walk + SQ8 rerank
-  const auto index = IVFHyperHullIndex::build(config, data.data(), rows);
+  const auto index = IVFGraphIndex::build(config, data.data(), rows);
   require(index.config().pca_dims == 256 && index.graph_k() == 24 && index.search_params().ef > 0, "nav_q4 config");
   const auto fast = run(index, query, index.search_params(4.0));
   require(recall(fast.ids, truth) >= 0.95, "high-dim nav_q4 recall@10");
@@ -170,7 +170,7 @@ void high_dims_nav_walk() {
   for (size_t i = 0; i < scalar.ids.size(); ++i) same += scalar.ids[i] == fast.ids[i];
   require(same >= scalar.ids.size() * 98 / 100, "high-dim nav_q4 scalar/avx2 agree");
   const auto bytes = index.serialize();
-  const auto loaded = IVFHyperHullIndex::deserialize(bytes);
+  const auto loaded = IVFGraphIndex::deserialize(bytes);
   require(loaded.serialize() == bytes && loaded.storage_bytes() == index.storage_bytes(), "high-dim round trip");
   const auto reloaded = run(loaded, query, index.search_params(2.0));
   const auto orig = run(index, query, index.search_params(2.0));
@@ -180,38 +180,38 @@ void high_dims_nav_walk() {
 void serialization_and_determinism() {
   constexpr size_t dims = 96, rows = 2000, queries = 30;
   const auto data = clustered_rows(rows, dims, 7), query = clustered_rows(queries, dims, 8);
-  IVFHyperHullConfig config;
+  IVFGraphConfig config;
   config.dimensions = dims;
   config.graph_k = 8;
-  config.projections = IVFHyperHullProjections::fp32;
-  const auto held = IVFHyperHullIndex::build(config, data.data(), rows).serialize();
-  require(IVFHyperHullIndex::build(config, data.data(), rows).serialize() == held, "deterministic build");
+  config.projections = IVFGraphProjections::fp32;
+  const auto held = IVFGraphIndex::build(config, data.data(), rows).serialize();
+  require(IVFGraphIndex::build(config, data.data(), rows).serialize() == held, "deterministic build");
   config.projections.reset();
-  require(config.resolved_projections() == IVFHyperHullProjections::stream,
+  require(config.resolved_projections() == IVFGraphProjections::stream,
           "automatic streaming at dimensions <= 2 x pca_dims");
   auto wide = config;
   wide.dimensions = 1536;
-  require(wide.resolved_projections() == IVFHyperHullProjections::fp16, "automatic fp16 above 2 x pca_dims");
-  const auto index = IVFHyperHullIndex::build(config, data.data(), rows);
+  require(wide.resolved_projections() == IVFGraphProjections::fp16, "automatic fp16 above 2 x pca_dims");
+  const auto index = IVFGraphIndex::build(config, data.data(), rows);
   const auto bytes = index.serialize();
-  require(IVFHyperHullIndex::build(config, data.data(), rows).serialize() == bytes, "deterministic streaming build");
-  const auto loaded = IVFHyperHullIndex::deserialize(bytes);
+  require(IVFGraphIndex::build(config, data.data(), rows).serialize() == bytes, "deterministic streaming build");
+  const auto loaded = IVFGraphIndex::deserialize(bytes);
   require(loaded.serialize() == bytes && loaded.storage_bytes() == index.storage_bytes(), "round trip");
   const auto params = index.search_params(2.0);
   const auto a = run(index, query, params), b = run(loaded, query, params);
   require(a.ids == b.ids && a.scores == b.scores, "loaded index answers alike");
   auto corrupt = bytes;
   corrupt[bytes.size() / 2] ^= 1;
-  require(rejects([&] { IVFHyperHullIndex::deserialize(corrupt); }), "corruption rejected");
-  require(rejects([&] { IVFHyperHullIndex::deserialize({bytes.begin(), bytes.end() - 9}); }), "truncation rejected");
+  require(rejects([&] { IVFGraphIndex::deserialize(corrupt); }), "corruption rejected");
+  require(rejects([&] { IVFGraphIndex::deserialize({bytes.begin(), bytes.end() - 9}); }), "truncation rejected");
 }
 
 void padding_and_validation() {
   constexpr size_t dims = 64, rows = 40;
   const auto data = clustered_rows(rows, dims, 9);
-  IVFHyperHullConfig config;
+  IVFGraphConfig config;
   config.dimensions = dims;
-  const auto index = IVFHyperHullIndex::build(config, data.data(), rows);
+  const auto index = IVFGraphIndex::build(config, data.data(), rows);
   constexpr size_t wide = 64;
   std::vector<float> scores(wide);
   std::vector<uint32_t> ids(wide);
@@ -223,13 +223,13 @@ void padding_and_validation() {
   require(std::count(ids.begin(), ids.end(), UINT32_MAX) == wide - rows, "short results padded");
   require(std::isinf(scores.back()) && scores.back() < 0, "padding scores -inf");
 
-  require(rejects([&] { IVFHyperHullIndex::build(IVFHyperHullConfig{}, data.data(), rows); }), "dimensions required");
+  require(rejects([&] { IVFGraphIndex::build(IVFGraphConfig{}, data.data(), rows); }), "dimensions required");
   auto bad = config;
   bad.pca_dims = 100;
-  require(rejects([&] { IVFHyperHullIndex::build(bad, data.data(), rows); }), "pca_dims multiple of 64");
+  require(rejects([&] { IVFGraphIndex::build(bad, data.data(), rows); }), "pca_dims multiple of 64");
   bad = config;
   bad.coarse_lists = rows + 1;
-  require(rejects([&] { IVFHyperHullIndex::build(bad, data.data(), rows); }), "too many lists");
+  require(rejects([&] { IVFGraphIndex::build(bad, data.data(), rows); }), "too many lists");
   params.rerank = 0;
   require(rejects([&] { index.search(data.data(), 1, wide, params, scores.data(), ids.data()); }), "zero rerank");
   require(rejects([&] { index.search_params(0.0); }), "effort must be positive");
@@ -254,14 +254,14 @@ void tieredq_low_dim() {
   const std::vector<float> query(all.begin() + std::ptrdiff_t(rows * dims), all.end());
   const auto truth = brute_force(data, query, dims);
   for (const uint32_t graph_k : {24u, 0u}) {
-    IVFHyperHullConfig config;
+    IVFGraphConfig config;
     config.dimensions = dims;
-    config.final_stage = IVFHyperHullFinal::tieredq;
+    config.final_stage = IVFGraphFinal::tieredq;
     config.final_code_bits = 4 * dims;
     config.final_metric = TieredQMetric::l2;
     config.graph_k = graph_k;
-    const auto index = IVFHyperHullIndex::build(config, data.data(), rows);
-    require(index.config().final_stage == IVFHyperHullFinal::tieredq && index.config().final_code_bits == 4 * dims,
+    const auto index = IVFGraphIndex::build(config, data.data(), rows);
+    require(index.config().final_stage == IVFGraphFinal::tieredq && index.config().final_code_bits == 4 * dims,
             "tieredq low-dim config");
     const auto res = run(index, query, index.search_params(4.0));
     require(recall(res.ids, truth) >= 0.90, "tieredq low-dim L2 recall@10");
@@ -284,11 +284,11 @@ void tieredq_low_dim() {
   const std::vector<float> unit_query(spectral.begin() + std::ptrdiff_t(rows * dims), spectral.end());
   const auto unit_truth = brute_force(unit_data, unit_query, dims);
   for (const auto metric : {TieredQMetric::cosine, TieredQMetric::inner_product}) {
-    IVFHyperHullConfig config;
+    IVFGraphConfig config;
     config.dimensions = dims;
-    config.final_stage = IVFHyperHullFinal::tieredq;
+    config.final_stage = IVFGraphFinal::tieredq;
     config.final_metric = metric;
-    const auto index = IVFHyperHullIndex::build(config, unit_data.data(), rows);
+    const auto index = IVFGraphIndex::build(config, unit_data.data(), rows);
     require(index.config().final_code_bits == 2 * dims && index.config().final_metric == metric,
             "tieredq default code_bits and metric");
     const auto res = run(index, unit_query, index.search_params(4.0));
@@ -314,12 +314,12 @@ void tieredq_high_dim_and_serialization() {
   const auto truth = brute_force(data, query, dims);
 
   for (const auto metric : {TieredQMetric::l2, TieredQMetric::cosine}) {
-    IVFHyperHullConfig config;
+    IVFGraphConfig config;
     config.dimensions = dims;  // > pca_dims (256), triggers nav_q4 walk + TieredQ Stage-2 rerank
-    config.final_stage = IVFHyperHullFinal::tieredq;
+    config.final_stage = IVFGraphFinal::tieredq;
     config.final_code_bits = 2 * dims;
     config.final_metric = metric;
-    const auto index = IVFHyperHullIndex::build(config, data.data(), rows);
+    const auto index = IVFGraphIndex::build(config, data.data(), rows);
     require(index.config().pca_dims == 256 && index.graph_k() == 24, "tieredq high-dim shape");
     const auto params = index.search_params(4.0);
     const auto fast = run(index, query, params);
@@ -327,10 +327,10 @@ void tieredq_high_dim_and_serialization() {
 
     // Serialization v3 round-trip, storage_bytes invariance, exact answer match, and corruption rejection.
     const auto bytes = index.serialize();
-    const auto loaded = IVFHyperHullIndex::deserialize(bytes);
+    const auto loaded = IVFGraphIndex::deserialize(bytes);
     require(loaded.serialize() == bytes && loaded.storage_bytes() == index.storage_bytes(),
             "tieredq v3 round trip and storage_bytes");
-    require(loaded.config().final_stage == IVFHyperHullFinal::tieredq &&
+    require(loaded.config().final_stage == IVFGraphFinal::tieredq &&
                 loaded.config().final_code_bits == 2 * dims && loaded.config().final_metric == metric,
             "tieredq v3 config preserved");
     const auto reloaded = run(loaded, query, params);
@@ -338,19 +338,19 @@ void tieredq_high_dim_and_serialization() {
     require(loaded.storage_bytes() == index.storage_bytes(), "tieredq storage_bytes stable after search");
     auto corrupt = bytes;
     corrupt[bytes.size() - 20] ^= 1;
-    require(rejects([&] { IVFHyperHullIndex::deserialize(corrupt); }), "tieredq corruption rejected");
-    require(rejects([&] { IVFHyperHullIndex::deserialize({bytes.begin(), bytes.end() - 12}); }),
+    require(rejects([&] { IVFGraphIndex::deserialize(corrupt); }), "tieredq corruption rejected");
+    require(rejects([&] { IVFGraphIndex::deserialize({bytes.begin(), bytes.end() - 12}); }),
             "tieredq truncation rejected");
   }
 
   // High-dim without graph (pure IVF + TieredQ rerank).
-  IVFHyperHullConfig no_graph;
+  IVFGraphConfig no_graph;
   no_graph.dimensions = dims;
-  no_graph.final_stage = IVFHyperHullFinal::tieredq;
+  no_graph.final_stage = IVFGraphFinal::tieredq;
   no_graph.final_code_bits = 3 * dims;
   no_graph.final_metric = TieredQMetric::cosine;
   no_graph.graph_k = 0;
-  const auto ivf_only = IVFHyperHullIndex::build(no_graph, data.data(), rows);
+  const auto ivf_only = IVFGraphIndex::build(no_graph, data.data(), rows);
   require(recall(run(ivf_only, query, ivf_only.search_params(4.0)).ids, truth) >= 0.88,
           "tieredq high-dim without graph recall@10");
 }
@@ -362,12 +362,12 @@ void tieredq_kernels_parity_and_validation() {
 
   // Exercise 1, 2, 4, and 6 bits/dim so all AVX2 bit-width paths (<=3, 4, 5, >=6 and tail) match scalar.
   for (const uint32_t bpd : {1u, 2u, 4u, 6u}) {
-    IVFHyperHullConfig config;
+    IVFGraphConfig config;
     config.dimensions = dims;
-    config.final_stage = IVFHyperHullFinal::tieredq;
+    config.final_stage = IVFGraphFinal::tieredq;
     config.final_code_bits = bpd * dims;
     config.final_metric = bpd % 2 ? TieredQMetric::cosine : TieredQMetric::l2;
-    const auto index = IVFHyperHullIndex::build(config, data.data(), rows);
+    const auto index = IVFGraphIndex::build(config, data.data(), rows);
     auto params = index.search_params(2.0);
     params.kernel = TieredQKernel::scalar;
     const auto scalar = run(index, query, params);
@@ -385,23 +385,23 @@ void tieredq_kernels_parity_and_validation() {
   // Small dataset (< 512 rows) clamps codec centroids and works; invalid configs rejected.
   constexpr size_t small_rows = 40;
   const auto small_data = clustered_rows(small_rows, 64, 43);
-  IVFHyperHullConfig small_cfg;
+  IVFGraphConfig small_cfg;
   small_cfg.dimensions = 64;
-  small_cfg.final_stage = IVFHyperHullFinal::tieredq;
-  const auto small_idx = IVFHyperHullIndex::build(small_cfg, small_data.data(), small_rows);
+  small_cfg.final_stage = IVFGraphFinal::tieredq;
+  const auto small_idx = IVFGraphIndex::build(small_cfg, small_data.data(), small_rows);
   require(small_idx.size() == small_rows, "tieredq small build");
 
   auto bad = small_cfg;
   bad.final_code_bits = 8 * bad.dimensions + 1;
-  require(rejects([&] { IVFHyperHullIndex::build(bad, small_data.data(), small_rows); }),
+  require(rejects([&] { IVFGraphIndex::build(bad, small_data.data(), small_rows); }),
           "tieredq final_code_bits > 8*D rejected");
   bad = small_cfg;
-  bad.final_stage = IVFHyperHullFinal(99);
-  require(rejects([&] { IVFHyperHullIndex::build(bad, small_data.data(), small_rows); }), "unknown final_stage rejected");
+  bad.final_stage = IVFGraphFinal(99);
+  require(rejects([&] { IVFGraphIndex::build(bad, small_data.data(), small_rows); }), "unknown final_stage rejected");
   bad = small_cfg;
   bad.final_metric = TieredQMetric(99);
-  require(rejects([&] { IVFHyperHullIndex::build(bad, small_data.data(), small_rows); }), "unknown final_metric rejected");
-  require(rejects([&] { IVFHyperHullIndex::build(small_cfg, small_data.data(), 1); }),
+  require(rejects([&] { IVFGraphIndex::build(bad, small_data.data(), small_rows); }), "unknown final_metric rejected");
+  require(rejects([&] { IVFGraphIndex::build(small_cfg, small_data.data(), 1); }),
           "tieredq needs at least 2 rows");
 }
 }  // namespace
@@ -418,9 +418,9 @@ int main() {
     tieredq_high_dim_and_serialization();
     tieredq_kernels_parity_and_validation();
   } catch (const std::exception& error) {
-    std::cerr << "ivf_hyperhull: " << error.what() << "\n";
+    std::cerr << "ivf_graph: " << error.what() << "\n";
     return 1;
   }
-  std::cout << "ivf_hyperhull: ok\n";
+  std::cout << "ivf_graph: ok\n";
   return 0;
 }

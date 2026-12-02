@@ -1,6 +1,6 @@
-// IVFHyperHullIndex: batched search over OpenMP workers, accessors and the versioned, checksummed byte format.
-#include "ivf_hyperhull_engine.h"
-#include "ivf_hyperhull_state.h"
+// IVFGraphIndex: batched search over OpenMP workers, accessors and the versioned, checksummed byte format.
+#include "ivf_graph_engine.h"
+#include "ivf_graph_state.h"
 #include "tieredq_blas_threads.h"
 #include "tieredq_io.h"
 #include "tieredq_layout.h"
@@ -15,21 +15,21 @@
 namespace tq {
 namespace {
 namespace tqd = tieredq_detail;
-using State = IVFHyperHullIndex::State;
-constexpr char magic[8] = {'T', 'Q', 'H', 'H', 'I', 'V', 'F', '1'};
+using State = IVFGraphIndex::State;
+constexpr char magic[8] = {'T', 'Q', 'I', 'V', 'F', 'G', 'R', '1'};
 constexpr uint32_t format_version = 3;
 
 template <class V> size_t bytes_of(const V& values) { return values.size() * sizeof(typename V::value_type); }
 
 template <class V> void write_array(tqd::Writer& out, const V& values) {
-  static_assert(std::endian::native == std::endian::little, "IVFHyperHullIndex serializes little-endian hosts only");
+  static_assert(std::endian::native == std::endian::little, "IVFGraphIndex serializes little-endian hosts only");
   out.u64(values.size());
   const auto* p = reinterpret_cast<const uint8_t*>(values.data());
   out.data.insert(out.data.end(), p, p + bytes_of(values));
 }
 template <class V = std::vector<uint32_t>> V read_array(tqd::Reader& in, size_t expected) {
   const uint64_t count = in.u64();
-  if (count != expected) tqd::bad("IVFHyperHullIndex: array length mismatch");
+  if (count != expected) tqd::bad("IVFGraphIndex: array length mismatch");
   V values(expected);
   in.bytes(values.data(), tqd::product(expected, sizeof(typename V::value_type)));
   return values;
@@ -37,7 +37,7 @@ template <class V = std::vector<uint32_t>> V read_array(tqd::Reader& in, size_t 
 std::vector<float> read_floats(tqd::Reader& in, size_t expected) {
   auto values = read_array<std::vector<float>>(in, expected);
   for (const float v : values)
-    if (std::isnan(v)) tqd::bad("IVFHyperHullIndex: NaN in index");
+    if (std::isnan(v)) tqd::bad("IVFGraphIndex: NaN in index");
   return values;
 }
 
@@ -45,52 +45,52 @@ void check_index(const State& s) {
   const size_t n = s.rows, fines = s.fines();
   if (s.record_offsets.front() != 0 || s.record_offsets.back() != n ||
       !std::is_sorted(s.record_offsets.begin(), s.record_offsets.end()))
-    tqd::bad("IVFHyperHullIndex: invalid cell offsets");
+    tqd::bad("IVFGraphIndex: invalid cell offsets");
   for (size_t rec = 0; rec < n; ++rec)
-    if (s.ids[rec] >= n) tqd::bad("IVFHyperHullIndex: invalid record");
+    if (s.ids[rec] >= n) tqd::bad("IVFGraphIndex: invalid record");
   for (const uint32_t cell : s.record_cell)
-    if (cell >= fines) tqd::bad("IVFHyperHullIndex: invalid record cell");
+    if (cell >= fines) tqd::bad("IVFGraphIndex: invalid record cell");
   if (s.graph_k > 0) {
     if (s.graph_offsets.size() != n + 1 || s.graph_offsets.front() != 0 || s.graph_offsets.back() != s.graph.size() ||
         !std::is_sorted(s.graph_offsets.begin(), s.graph_offsets.end()))
-      tqd::bad("IVFHyperHullIndex: invalid graph offsets");
+      tqd::bad("IVFGraphIndex: invalid graph offsets");
   }
   for (const uint32_t neighbour : s.graph)
-    if (neighbour >= n) tqd::bad("IVFHyperHullIndex: invalid graph edge");
-  if (s.config.final_stage == IVFHyperHullFinal::tieredq) {
-    if (!s.tq_codec) tqd::bad("IVFHyperHullIndex: missing TieredQ codec");
+    if (neighbour >= n) tqd::bad("IVFGraphIndex: invalid graph edge");
+  if (s.config.final_stage == IVFGraphFinal::tieredq) {
+    if (!s.tq_codec) tqd::bad("IVFGraphIndex: missing TieredQ codec");
     const size_t stride = s.tq_codec->bytes_per_vector(), cb = s.tq_codec->code_bytes();
     const uint32_t centroids = s.tq_codec->config().num_centroids;
-    if (s.tq_codes.size() != tqd::product(n, stride)) tqd::bad("IVFHyperHullIndex: TieredQ codes size mismatch");
+    if (s.tq_codes.size() != tqd::product(n, stride)) tqd::bad("IVFGraphIndex: TieredQ codes size mismatch");
     const tqd::Layout layout{cb};
     for (size_t rec = 0; rec < n; ++rec) {
       const uint8_t* doc = s.tq_codes.data() + rec * stride;
-      if (doc[cb] >= centroids) tqd::bad("IVFHyperHullIndex: invalid TieredQ centroid id");
+      if (doc[cb] >= centroids) tqd::bad("IVFGraphIndex: invalid TieredQ centroid id");
       layout.validate_payload(doc);
     }
   }
 }
 
-void check_search(const IVFHyperHullSearch& p) {
-  if (!p.shortlist || !p.fine_cells || !p.rerank) throw std::invalid_argument("IVFHyperHullSearch: widths must be positive");
+void check_search(const IVFGraphSearch& p) {
+  if (!p.shortlist || !p.fine_cells || !p.rerank) throw std::invalid_argument("IVFGraphSearch: widths must be positive");
   if (p.hops && (!p.expand_from || !p.expand_k || !p.expand_exact))
-    throw std::invalid_argument("IVFHyperHullSearch: graph hops need positive expand widths");
+    throw std::invalid_argument("IVFGraphSearch: graph hops need positive expand widths");
 }
 }  // namespace
 
-IVFHyperHullIndex::IVFHyperHullIndex(std::unique_ptr<State> state) : state_(std::move(state)) {}
-IVFHyperHullIndex::IVFHyperHullIndex(IVFHyperHullIndex&&) noexcept = default;
-IVFHyperHullIndex& IVFHyperHullIndex::operator=(IVFHyperHullIndex&&) noexcept = default;
-IVFHyperHullIndex::~IVFHyperHullIndex() = default;
+IVFGraphIndex::IVFGraphIndex(std::unique_ptr<State> state) : state_(std::move(state)) {}
+IVFGraphIndex::IVFGraphIndex(IVFGraphIndex&&) noexcept = default;
+IVFGraphIndex& IVFGraphIndex::operator=(IVFGraphIndex&&) noexcept = default;
+IVFGraphIndex::~IVFGraphIndex() = default;
 
-IVFHyperHullIndex IVFHyperHullIndex::build(const IVFHyperHullConfig& config, const float* rows, size_t count) {
-  return IVFHyperHullIndex(hyperhull::build_state(config, rows, count));
+IVFGraphIndex IVFGraphIndex::build(const IVFGraphConfig& config, const float* rows, size_t count) {
+  return IVFGraphIndex(ivf_graph::build_state(config, rows, count));
 }
 
-IVFHyperHullSearch IVFHyperHullIndex::search_params(double effort) const {
-  if (!(effort > 0) || !std::isfinite(effort)) throw std::invalid_argument("IVFHyperHullIndex: effort must be positive");
+IVFGraphSearch IVFGraphIndex::search_params(double effort) const {
+  if (!(effort > 0) || !std::isfinite(effort)) throw std::invalid_argument("IVFGraphIndex: effort must be positive");
   auto scaled = [](double value) { return uint32_t(std::max(1.0, std::round(value))); };
-  IVFHyperHullSearch p;
+  IVFGraphSearch p;
   if (state_->graph_k > 0) {
     // Scale-invariant MSB seed (~1.5 sqrt(rows) * effort^0.25 records) plus a linearly growing best-first beam `ef`.
     const double root_e = std::sqrt(effort);
@@ -123,20 +123,20 @@ IVFHyperHullSearch IVFHyperHullIndex::search_params(double effort) const {
   return p;
 }
 
-void IVFHyperHullIndex::search(const float* queries, size_t rows, size_t k, const IVFHyperHullSearch& params,
+void IVFGraphIndex::search(const float* queries, size_t rows, size_t k, const IVFGraphSearch& params,
                                float* scores, uint32_t* ids) const {
   if (rows == 0 || k == 0) return;
-  if (!queries || !scores || !ids) throw std::invalid_argument("IVFHyperHullIndex: null search buffer");
+  if (!queries || !scores || !ids) throw std::invalid_argument("IVFGraphIndex: null search buffer");
   check_search(params);
-  hyperhull::kernels(params.kernel);  // rejects an unsupported kernel before the parallel region
+  ivf_graph::kernels(params.kernel);  // rejects an unsupported kernel before the parallel region
   const State& s = *state_;
-  const size_t dims = s.dimensions(), block = hyperhull::QueryEngine::block_queries;
+  const size_t dims = s.dimensions(), block = ivf_graph::QueryEngine::block_queries;
   const size_t blocks = (rows + block - 1) / block;
   const tqd::BlasThreads single_blas(1);  // projection GEMMs run per worker
 #pragma omp parallel if (blocks > 1)
   {
-    hyperhull::QueryEngine engine(s, params);
-    std::vector<hyperhull::Scored> best;
+    ivf_graph::QueryEngine engine(s, params);
+    std::vector<ivf_graph::Scored> best;
 #pragma omp for schedule(dynamic, 1)
     for (size_t b = 0; b < blocks; ++b) {
       const size_t first = b * block, count = std::min(block, rows - first);
@@ -147,21 +147,21 @@ void IVFHyperHullIndex::search(const float* queries, size_t rows, size_t k, cons
         for (size_t t = 0; t < k; ++t) {
           const bool found = t < best.size();
           scores[i * k + t] = found ? -best[t].first : -std::numeric_limits<float>::infinity();
-          ids[i * k + t] = found ? s.ids[best[t].second] : hyperhull::no_row;
+          ids[i * k + t] = found ? s.ids[best[t].second] : ivf_graph::no_row;
         }
       }
     }
   }
 }
 
-size_t IVFHyperHullIndex::size() const { return state_->rows; }
-uint32_t IVFHyperHullIndex::dimensions() const { return state_->config.dimensions; }
-uint32_t IVFHyperHullIndex::lists() const { return uint32_t(state_->lists); }
-uint32_t IVFHyperHullIndex::graph_k() const { return state_->graph_k; }
-const IVFHyperHullConfig& IVFHyperHullIndex::config() const { return state_->config; }
-IVFHyperHullBuildStats IVFHyperHullIndex::build_stats() const { return state_->stats; }
+size_t IVFGraphIndex::size() const { return state_->rows; }
+uint32_t IVFGraphIndex::dimensions() const { return state_->config.dimensions; }
+uint32_t IVFGraphIndex::lists() const { return uint32_t(state_->lists); }
+uint32_t IVFGraphIndex::graph_k() const { return state_->graph_k; }
+const IVFGraphConfig& IVFGraphIndex::config() const { return state_->config; }
+IVFGraphBuildStats IVFGraphIndex::build_stats() const { return state_->stats; }
 
-size_t IVFHyperHullIndex::storage_bytes() const {
+size_t IVFGraphIndex::storage_bytes() const {
   const State& s = *state_;
   size_t total = bytes_of(s.mean) + bytes_of(s.basis) + bytes_of(s.basis_offset) + bytes_of(s.coarse) +
                  bytes_of(s.coarse_norm) + bytes_of(s.fine_lo) + bytes_of(s.fine_step) + bytes_of(s.sketch_lo) +
@@ -176,9 +176,9 @@ size_t IVFHyperHullIndex::storage_bytes() const {
   return total;
 }
 
-std::vector<uint8_t> IVFHyperHullIndex::serialize() const {
+std::vector<uint8_t> IVFGraphIndex::serialize() const {
   const State& s = *state_;
-  const IVFHyperHullConfig& c = s.config;
+  const IVFGraphConfig& c = s.config;
   tqd::Writer out;
   out.data.assign(magic, magic + sizeof(magic));
   out.u32(format_version);
@@ -202,7 +202,7 @@ std::vector<uint8_t> IVFHyperHullIndex::serialize() const {
     write_array(out, *v);
   for (const auto* v : {&s.record_offsets, &s.record_cell, &s.ids, &s.graph_offsets, &s.graph}) write_array(out, *v);
   write_array(out, s.fp16);
-  if (c.final_stage == IVFHyperHullFinal::tieredq) {
+  if (c.final_stage == IVFGraphFinal::tieredq) {
     const auto codec_bytes = s.tq_codec->serialize();
     write_array(out, codec_bytes);
     write_array(out, s.tq_codes);
@@ -214,25 +214,25 @@ std::vector<uint8_t> IVFHyperHullIndex::serialize() const {
   return std::move(out.data);
 }
 
-IVFHyperHullIndex IVFHyperHullIndex::deserialize(const std::vector<uint8_t>& bytes) {
+IVFGraphIndex IVFGraphIndex::deserialize(const std::vector<uint8_t>& bytes) {
   constexpr size_t checksum_bytes = 8;
   if (bytes.size() < sizeof(magic) + checksum_bytes || std::memcmp(bytes.data(), magic, sizeof(magic)) != 0)
-    tqd::bad("IVFHyperHullIndex: not an IVFHyperHull index");
+    tqd::bad("IVFGraphIndex: not an IVFGraph index");
   const size_t body = bytes.size() - checksum_bytes;
   uint64_t stored = 0;
   for (size_t i = 0; i < checksum_bytes; ++i) stored |= uint64_t(bytes[body + i]) << (8 * i);
-  if (stored != tqd::checksum(bytes.data(), body)) tqd::bad("IVFHyperHullIndex: checksum mismatch");
+  if (stored != tqd::checksum(bytes.data(), body)) tqd::bad("IVFGraphIndex: checksum mismatch");
   tqd::Reader in{bytes, sizeof(magic)};
   const uint32_t version = in.u32();
-  if (version < 1 || version > format_version) tqd::bad("IVFHyperHullIndex: unsupported format version");
+  if (version < 1 || version > format_version) tqd::bad("IVFGraphIndex: unsupported format version");
   auto s = std::make_unique<State>();
-  IVFHyperHullConfig& c = s->config;
+  IVFGraphConfig& c = s->config;
   c.dimensions = in.u32();
   c.coarse_lists = in.u32();
   c.fine_per_coarse = in.u32();
   c.pca_dims = in.u32();
   c.coarse_dims = in.u32();
-  c.final_stage = IVFHyperHullFinal(in.u32());
+  c.final_stage = IVFGraphFinal(in.u32());
   c.graph_k = in.u32();
   c.pca_sample = in.u32();
   c.sample_rows_per_list = in.u32();
@@ -246,7 +246,7 @@ IVFHyperHullIndex IVFHyperHullIndex::deserialize(const std::vector<uint8_t>& byt
   } else {
     c.final_code_bits = 0;
     c.final_metric = TieredQMetric::l2;
-    if (c.final_stage == IVFHyperHullFinal::tieredq) tqd::bad("IVFHyperHullIndex: tieredq requires format version 3");
+    if (c.final_stage == IVFGraphFinal::tieredq) tqd::bad("IVFGraphIndex: tieredq requires format version 3");
   }
   c.validate();
   s->rows = in.u64();
@@ -257,12 +257,12 @@ IVFHyperHullIndex IVFHyperHullIndex::deserialize(const std::vector<uint8_t>& byt
   s->coarse_dims = c.coarse_dims;
   if (s->rows == 0 || s->rows >= (size_t{1} << 31) || s->lists == 0 || s->lists > s->rows ||
       (s->graph_k != 0 && s->graph_k != c.graph_k))
-    tqd::bad("IVFHyperHullIndex: invalid header");
+    tqd::bad("IVFGraphIndex: invalid header");
   const size_t n = s->rows, dims = c.dimensions, pca = s->pca_dims, fines = s->fines();
-  const bool sq8 = c.final_stage == IVFHyperHullFinal::sq8;
-  const bool fp16 = c.final_stage == IVFHyperHullFinal::fp16;
-  const bool is_tq = c.final_stage == IVFHyperHullFinal::tieredq;
-  const size_t sq8_dims = sq8 ? dims : 0, suffix = hyperhull::suffix_bytes(pca);
+  const bool sq8 = c.final_stage == IVFGraphFinal::sq8;
+  const bool fp16 = c.final_stage == IVFGraphFinal::fp16;
+  const bool is_tq = c.final_stage == IVFGraphFinal::tieredq;
+  const size_t sq8_dims = sq8 ? dims : 0, suffix = ivf_graph::suffix_bytes(pca);
   s->mean = read_floats(in, dims);
   s->basis = read_floats(in, tqd::product(pca, dims));
   s->basis_offset = read_floats(in, pca);
@@ -286,12 +286,12 @@ IVFHyperHullIndex IVFHyperHullIndex::deserialize(const std::vector<uint8_t>& byt
     s->nav_step = read_floats(in, has_nav ? pca : 0);
     s->nav_terms = read_floats(in, has_nav ? 2 * n : 0);
   }
-  s->fine_hi = read_array<hyperhull::LineVector<uint8_t>>(in, fines * hyperhull::plane_bytes);
-  s->fine_suffix = read_array<hyperhull::LineVector<uint8_t>>(in, tqd::product(fines, suffix));
-  s->sketch_hi = read_array<hyperhull::LineVector<uint8_t>>(in, n * hyperhull::plane_bytes);
-  s->sketch_suffix = read_array<hyperhull::LineVector<uint8_t>>(in, has_full_sketch ? tqd::product(n, suffix) : 0);
-  s->sq8 = read_array<hyperhull::LineVector<uint8_t>>(in, tqd::product(n, sq8_dims));
-  if (version >= 2) s->nav_q4 = read_array<hyperhull::LineVector<uint8_t>>(in, has_nav ? tqd::product(n, s->nav_bytes()) : 0);
+  s->fine_hi = read_array<ivf_graph::LineVector<uint8_t>>(in, fines * ivf_graph::plane_bytes);
+  s->fine_suffix = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(fines, suffix));
+  s->sketch_hi = read_array<ivf_graph::LineVector<uint8_t>>(in, n * ivf_graph::plane_bytes);
+  s->sketch_suffix = read_array<ivf_graph::LineVector<uint8_t>>(in, has_full_sketch ? tqd::product(n, suffix) : 0);
+  s->sq8 = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(n, sq8_dims));
+  if (version >= 2) s->nav_q4 = read_array<ivf_graph::LineVector<uint8_t>>(in, has_nav ? tqd::product(n, s->nav_bytes()) : 0);
   s->record_offsets = read_array<std::vector<uint32_t>>(in, fines + 1);
   s->record_cell = read_array<std::vector<uint32_t>>(in, has_full_sketch ? n : 0);
   s->ids = read_array<std::vector<uint32_t>>(in, n);
@@ -306,21 +306,21 @@ IVFHyperHullIndex IVFHyperHullIndex::deserialize(const std::vector<uint8_t>& byt
       for (size_t r = 0; r <= n; ++r) s->graph_offsets[r] = uint32_t(r * s->graph_k);
     }
   }
-  s->fp16 = read_array<hyperhull::LineVector<uint16_t>>(in, fp16 ? tqd::product(n, dims) : 0);
+  s->fp16 = read_array<ivf_graph::LineVector<uint16_t>>(in, fp16 ? tqd::product(n, dims) : 0);
   if (version >= 3) {
     if (is_tq) {
       const uint64_t codec_len = in.u64();
-      if (codec_len == 0 || codec_len > in.remaining()) tqd::bad("IVFHyperHullIndex: invalid TieredQ codec length");
+      if (codec_len == 0 || codec_len > in.remaining()) tqd::bad("IVFGraphIndex: invalid TieredQ codec length");
       std::vector<uint8_t> codec_bytes(static_cast<size_t>(codec_len));
       in.bytes(codec_bytes.data(), codec_bytes.size());
       s->tq_codec = TieredQ::deserialize(codec_bytes);
       if (s->tq_codec->config().dimensions != dims || s->tq_codec->config().metric != c.final_metric ||
           s->tq_codec->fast_prefix_bits() != 0)
-        tqd::bad("IVFHyperHullIndex: TieredQ codec mismatch");
-      hyperhull::prepare_tq_serving(*s);
-      s->tq_codes = read_array<hyperhull::LineVector<uint8_t>>(in, tqd::product(n, s->tq_codec->bytes_per_vector()));
+        tqd::bad("IVFGraphIndex: TieredQ codec mismatch");
+      ivf_graph::prepare_tq_serving(*s);
+      s->tq_codes = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(n, s->tq_codec->bytes_per_vector()));
     } else {
-      if (in.u64() != 0 || in.u64() != 0) tqd::bad("IVFHyperHullIndex: unexpected TieredQ payload");
+      if (in.u64() != 0 || in.u64() != 0) tqd::bad("IVFGraphIndex: unexpected TieredQ payload");
     }
   }
   if (version == 1 && sq8) {
@@ -335,8 +335,8 @@ IVFHyperHullIndex IVFHyperHullIndex::deserialize(const std::vector<uint8_t>& byt
       s->sq8_norm2[rec] = norm2;
     }
   }
-  if (in.remaining() != checksum_bytes) tqd::bad("IVFHyperHullIndex: trailing bytes");
+  if (in.remaining() != checksum_bytes) tqd::bad("IVFGraphIndex: trailing bytes");
   check_index(*s);
-  return IVFHyperHullIndex(std::move(s));
+  return IVFGraphIndex(std::move(s));
 }
 }  // namespace tq

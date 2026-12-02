@@ -1,8 +1,8 @@
-// IVFHyperHullIndex scoring kernels: a portable scalar set and an AVX2 + FMA + F16C set with identical integer results
-// (float distances differ only by summation order), picked at run time. Code layouts: ivf_hyperhull_state.h.
+// IVFGraphIndex scoring kernels: a portable scalar set and an AVX2 + FMA + F16C set with identical integer results
+// (float distances differ only by summation order), picked at run time. Code layouts: ivf_graph_state.h.
 // Row kernels read rows at base + (index ? index[i] : i) * stride and prefetch ahead, since candidates are scattered.
 #pragma once
-#include "ivf_hyperhull_state.h"
+#include "ivf_graph_state.h"
 #include "tieredq_layout.h"
 #include <cmath>
 #include <cstddef>
@@ -12,10 +12,10 @@
 #include <vector>
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
-#define TQ_HYPERHULL_X86 1
+#define TQ_IVF_GRAPH_X86 1
 #endif
 
-namespace tq::hyperhull {
+namespace tq::ivf_graph {
 struct Kernels {
   // out[i] = sum_d msb_d * w_d over the 128-dim MSB plane of row i.
   void (*plane_rows)(const int8_t* weights, const uint8_t* base, size_t stride, const uint32_t* index, size_t count,
@@ -159,25 +159,25 @@ inline float tq_score_scalar(const TqPlan& plan, const uint8_t* doc, const Tiere
   return q.centroid_scores[cid] + q.correction_weights[cid] * corr + factor * dot;
 }
 
-#ifdef TQ_HYPERHULL_X86
-#define TQ_HYPERHULL_AVX2 __attribute__((target("avx2,fma,f16c")))
-TQ_HYPERHULL_AVX2 inline int32_t hsum_i32(__m256i v) {
+#ifdef TQ_IVF_GRAPH_X86
+#define TQ_IVF_GRAPH_AVX2 __attribute__((target("avx2,fma,f16c")))
+TQ_IVF_GRAPH_AVX2 inline int32_t hsum_i32(__m256i v) {
   __m128i x = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
   x = _mm_hadd_epi32(x, x);
   return _mm_cvtsi128_si32(_mm_hadd_epi32(x, x));
 }
-TQ_HYPERHULL_AVX2 inline float hsum_f32(__m256 v) {
+TQ_IVF_GRAPH_AVX2 inline float hsum_f32(__m256 v) {
   __m128 x = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
   x = _mm_hadd_ps(x, x);
   return _mm_cvtss_f32(_mm_hadd_ps(x, x));
 }
 // Sums of four rows' int32 lanes, as [a, b, c, d].
-TQ_HYPERHULL_AVX2 inline __m128i hsum4_i32(__m256i a, __m256i b, __m256i c, __m256i d) {
+TQ_IVF_GRAPH_AVX2 inline __m128i hsum4_i32(__m256i a, __m256i b, __m256i c, __m256i d) {
   const __m256i sums = _mm256_hadd_epi32(_mm256_hadd_epi32(a, b), _mm256_hadd_epi32(c, d));
   return _mm_add_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
 }
 // Pairwise int16 products of one 32 B 2-bit plane row (|sum| <= 4 * 2 * 3 * 127 fits int16), widened to int32 lanes.
-TQ_HYPERHULL_AVX2 inline __m256i plane_lanes(const uint8_t* row, __m256i w0, __m256i w1, __m256i w2, __m256i w3) {
+TQ_IVF_GRAPH_AVX2 inline __m256i plane_lanes(const uint8_t* row, __m256i w0, __m256i w1, __m256i w2, __m256i w3) {
   const __m256i mask = _mm256_set1_epi8(3);
   const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row));
   __m256i pairs = _mm256_maddubs_epi16(_mm256_and_si256(x, mask), w0);
@@ -186,7 +186,7 @@ TQ_HYPERHULL_AVX2 inline __m256i plane_lanes(const uint8_t* row, __m256i w0, __m
   pairs = _mm256_add_epi16(pairs, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(x, 6), mask), w3));
   return _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
 }
-TQ_HYPERHULL_AVX2 inline __m256i nibble_lanes(const int8_t* w, size_t blocks, const uint8_t* codes) {
+TQ_IVF_GRAPH_AVX2 inline __m256i nibble_lanes(const int8_t* w, size_t blocks, const uint8_t* codes) {
   const __m256i mask = _mm256_set1_epi8(15), ones = _mm256_set1_epi16(1);
   __m256i acc = _mm256_setzero_si256();
   for (size_t b = 0; b < blocks; ++b) {
@@ -201,11 +201,11 @@ TQ_HYPERHULL_AVX2 inline __m256i nibble_lanes(const int8_t* w, size_t blocks, co
   return acc;
 }
 // LSB plane plus the 4-bit tail of one suffix row, as int32 lanes.
-TQ_HYPERHULL_AVX2 inline __m256i suffix_lanes(const uint8_t* row, __m256i w0, __m256i w1, __m256i w2, __m256i w3,
+TQ_IVF_GRAPH_AVX2 inline __m256i suffix_lanes(const uint8_t* row, __m256i w0, __m256i w1, __m256i w2, __m256i w3,
                                               const int8_t* tail, size_t blocks) {
   return _mm256_add_epi32(plane_lanes(row, w0, w1, w2, w3), nibble_lanes(tail, blocks, row + plane_bytes));
 }
-TQ_HYPERHULL_AVX2 inline void plane_rows_avx2(const int8_t* w, const uint8_t* base, size_t stride,
+TQ_IVF_GRAPH_AVX2 inline void plane_rows_avx2(const int8_t* w, const uint8_t* base, size_t stride,
                                               const uint32_t* index, size_t count, int32_t* out) {
   const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w));
   const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 32));
@@ -222,7 +222,7 @@ TQ_HYPERHULL_AVX2 inline void plane_rows_avx2(const int8_t* w, const uint8_t* ba
   }
   for (; i < count; ++i) out[i] = hsum_i32(plane_lanes(row_at(base, stride, index, i), w0, w1, w2, w3));
 }
-TQ_HYPERHULL_AVX2 inline void suffix_rows_avx2(const int8_t* w, size_t blocks, const uint8_t* base, size_t stride,
+TQ_IVF_GRAPH_AVX2 inline void suffix_rows_avx2(const int8_t* w, size_t blocks, const uint8_t* base, size_t stride,
                                                const uint32_t* index, size_t count, int32_t* out) {
   const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w));
   const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 32));
@@ -240,7 +240,7 @@ TQ_HYPERHULL_AVX2 inline void suffix_rows_avx2(const int8_t* w, size_t blocks, c
   }
   for (; i < count; ++i) out[i] = hsum_i32(suffix_lanes(row_at(base, stride, index, i), w0, w1, w2, w3, tail, blocks));
 }
-TQ_HYPERHULL_AVX2 inline void plane_scores_avx2(const int8_t* w, const uint8_t* rows, size_t count,
+TQ_IVF_GRAPH_AVX2 inline void plane_scores_avx2(const int8_t* w, const uint8_t* rows, size_t count,
                                                 const float* terms, float add, float scale, float resid_weight,
                                                 int32_t* dots, float* scores) {
   const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w));
@@ -267,7 +267,7 @@ TQ_HYPERHULL_AVX2 inline void plane_scores_avx2(const int8_t* w, const uint8_t* 
     scores[i] = terms[2 * i] + add + scale * float(dots[i]) - resid_weight * terms[2 * i + 1];
   }
 }
-TQ_HYPERHULL_AVX2 inline float l2_sq8_avx2(const float* centered, const float* step, const uint8_t* codes,
+TQ_IVF_GRAPH_AVX2 inline float l2_sq8_avx2(const float* centered, const float* step, const uint8_t* codes,
                                            size_t dims) {
   __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
   size_t i = 0;
@@ -287,7 +287,7 @@ TQ_HYPERHULL_AVX2 inline float l2_sq8_avx2(const float* centered, const float* s
   }
   return sum;
 }
-TQ_HYPERHULL_AVX2 inline int32_t dot_u8_i16_avx2(const int16_t* weights, const uint8_t* codes, size_t dims) {
+TQ_IVF_GRAPH_AVX2 inline int32_t dot_u8_i16_avx2(const int16_t* weights, const uint8_t* codes, size_t dims) {
   __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
   size_t i = 0;
   for (; i + 32 <= dims; i += 32) {
@@ -305,7 +305,7 @@ TQ_HYPERHULL_AVX2 inline int32_t dot_u8_i16_avx2(const int16_t* weights, const u
   for (; i < dims; ++i) sum += int32_t(weights[i]) * int32_t(codes[i]);
   return sum;
 }
-TQ_HYPERHULL_AVX2 inline float l2_sq8_pair_avx2(const float* step, const uint8_t* a, const uint8_t* b, size_t dims) {
+TQ_IVF_GRAPH_AVX2 inline float l2_sq8_pair_avx2(const float* step, const uint8_t* a, const uint8_t* b, size_t dims) {
   __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
   size_t i = 0;
   for (; i + 16 <= dims; i += 16) {
@@ -326,10 +326,10 @@ TQ_HYPERHULL_AVX2 inline float l2_sq8_pair_avx2(const float* step, const uint8_t
   }
   return sum;
 }
-TQ_HYPERHULL_AVX2 inline int32_t nibble_dot_avx2(const int8_t* weights, size_t blocks, const uint8_t* codes) {
+TQ_IVF_GRAPH_AVX2 inline int32_t nibble_dot_avx2(const int8_t* weights, size_t blocks, const uint8_t* codes) {
   return hsum_i32(nibble_lanes(weights, blocks, codes));
 }
-TQ_HYPERHULL_AVX2 inline void accum_i8_sq32(__m256i diff8, const float* st, __m256& acc0, __m256& acc1) {
+TQ_IVF_GRAPH_AVX2 inline void accum_i8_sq32(__m256i diff8, const float* st, __m256& acc0, __m256& acc1) {
   const __m128i lo16 = _mm256_castsi256_si128(diff8);
   const __m128i hi16 = _mm256_extracti128_si256(diff8, 1);
   const __m256 f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo16)), _mm256_loadu_ps(st));
@@ -343,7 +343,7 @@ TQ_HYPERHULL_AVX2 inline void accum_i8_sq32(__m256i diff8, const float* st, __m2
   acc0 = _mm256_fmadd_ps(f2, f2, acc0);
   acc1 = _mm256_fmadd_ps(f3, f3, acc1);
 }
-TQ_HYPERHULL_AVX2 inline float l2_nibble_pair_avx2(const float* step, size_t blocks, const uint8_t* a,
+TQ_IVF_GRAPH_AVX2 inline float l2_nibble_pair_avx2(const float* step, size_t blocks, const uint8_t* a,
                                                    const uint8_t* b) {
   const __m256i mask = _mm256_set1_epi8(15);
   __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
@@ -359,7 +359,7 @@ TQ_HYPERHULL_AVX2 inline float l2_nibble_pair_avx2(const float* step, size_t blo
   }
   return hsum_f32(_mm256_add_ps(acc0, acc1));
 }
-TQ_HYPERHULL_AVX2 inline float l2_fp16_avx2(const float* query, const uint16_t* row, size_t dims) {
+TQ_IVF_GRAPH_AVX2 inline float l2_fp16_avx2(const float* query, const uint16_t* row, size_t dims) {
   __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
   size_t i = 0;
   for (; i + 16 <= dims; i += 16) {
@@ -377,7 +377,7 @@ TQ_HYPERHULL_AVX2 inline float l2_fp16_avx2(const float* query, const uint16_t* 
   }
   return sum;
 }
-TQ_HYPERHULL_AVX2 inline float l2_f32_avx2(const float* query, const float* row, size_t dims) {
+TQ_IVF_GRAPH_AVX2 inline float l2_f32_avx2(const float* query, const float* row, size_t dims) {
   __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
   size_t i = 0;
   for (; i + 16 <= dims; i += 16) {
@@ -417,24 +417,24 @@ inline const TqPattern8* tq_patterns8() {
   }();
   return patterns.data();
 }
-TQ_HYPERHULL_AVX2 inline __m256i tq_unpack8_u32_avx2(const uint8_t* ptr, __m256i shuf, __m256i shft, __m256i mask) {
+TQ_IVF_GRAPH_AVX2 inline __m256i tq_unpack8_u32_avx2(const uint8_t* ptr, __m256i shuf, __m256i shft, __m256i mask) {
   uint32_t raw;
   std::memcpy(&raw, ptr, sizeof(raw));
   const __m256i win = _mm256_set1_epi32(int(raw));
   const __m256i word = _mm256_shuffle_epi8(win, shuf);
   return _mm256_and_si256(_mm256_srlv_epi32(word, shft), mask);
 }
-TQ_HYPERHULL_AVX2 inline __m256i tq_unpack8_u64_avx2(const uint8_t* ptr, __m256i shuf, __m256i shft, __m256i mask) {
+TQ_IVF_GRAPH_AVX2 inline __m256i tq_unpack8_u64_avx2(const uint8_t* ptr, __m256i shuf, __m256i shft, __m256i mask) {
   const __m256i win = _mm256_broadcastq_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(ptr)));
   const __m256i word = _mm256_shuffle_epi8(win, shuf);
   return _mm256_and_si256(_mm256_srlv_epi32(word, shft), mask);
 }
-TQ_HYPERHULL_AVX2 inline __m256i tq_unpack8_u128_avx2(const uint8_t* ptr, __m256i shuf, __m256i shft, __m256i mask) {
+TQ_IVF_GRAPH_AVX2 inline __m256i tq_unpack8_u128_avx2(const uint8_t* ptr, __m256i shuf, __m256i shft, __m256i mask) {
   const __m256i win = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)));
   const __m256i word = _mm256_shuffle_epi8(win, shuf);
   return _mm256_and_si256(_mm256_srlv_epi32(word, shft), mask);
 }
-TQ_HYPERHULL_AVX2 inline float tq_score_avx2(const TqPlan& plan, const uint8_t* doc, const TieredQQuery& q) {
+TQ_IVF_GRAPH_AVX2 inline float tq_score_avx2(const TqPlan& plan, const uint8_t* doc, const TieredQQuery& q) {
   const TqPattern8* patterns = tq_patterns8();
   const float* weights = q.weights.data();
   const float* levels = plan.levels.data();
@@ -559,12 +559,12 @@ inline const Kernels& kernels(TieredQKernel choice) {
   static const Kernels scalar{plane_rows_scalar, suffix_rows_scalar, plane_scores_scalar, l2_sq8_scalar,
                               dot_u8_i16_scalar, l2_sq8_pair_scalar, nibble_dot_scalar, l2_nibble_pair_scalar,
                               l2_fp16_scalar, l2_f32_scalar, tq_score_scalar};
-#ifdef TQ_HYPERHULL_X86
+#ifdef TQ_IVF_GRAPH_X86
   static const Kernels avx2{plane_rows_avx2, suffix_rows_avx2, plane_scores_avx2, l2_sq8_avx2, dot_u8_i16_avx2,
                             l2_sq8_pair_avx2, nibble_dot_avx2, l2_nibble_pair_avx2, l2_fp16_avx2, l2_f32_avx2,
                             tq_score_avx2};
   if (choice == TieredQKernel::avx2) {
-    if (!avx2_available()) throw std::invalid_argument("IVFHyperHullIndex: this CPU lacks AVX2, FMA or F16C");
+    if (!avx2_available()) throw std::invalid_argument("IVFGraphIndex: this CPU lacks AVX2, FMA or F16C");
     return avx2;
   }
   if (choice == TieredQKernel::automatic) return avx2_available() ? avx2 : scalar;
@@ -572,6 +572,6 @@ inline const Kernels& kernels(TieredQKernel choice) {
   if (choice == TieredQKernel::automatic) return scalar;
 #endif
   if (choice == TieredQKernel::scalar) return scalar;
-  throw std::invalid_argument("IVFHyperHullIndex: kernel must be automatic, scalar or avx2");
+  throw std::invalid_argument("IVFGraphIndex: kernel must be automatic, scalar or avx2");
 }
-}  // namespace tq::hyperhull
+}  // namespace tq::ivf_graph

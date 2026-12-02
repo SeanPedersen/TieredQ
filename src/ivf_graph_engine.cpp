@@ -1,19 +1,19 @@
-// IVFHyperHullIndex query engine (ivf_hyperhull_engine.h). Scores are squared-distance estimates (smaller is better)
+// IVFGraphIndex query engine (ivf_graph_engine.h). Scores are squared-distance estimates (smaller is better)
 // with query-only constants dropped:
 //   fine cell f : |c_f|^2 - 2 <z, c_f>
 //   sketch x    : cell(f_x) + |e_x|^2 + 2 <c_f, e_x> + o_x^2 - 2 <z, e_x> - 2 gamma o_q o_x   (e_x = z_x - c_f)
 //   nav_q4 x    : |z_hat_x|^2 + o_x^2 - 2 <z, z_hat_x> - 2 gamma o_q o_x
 // where o is the norm outside the PCA subspace. The MSB pass scores each code as 4 * msb + 1.5 and moves the energy
-// of the unseen dims into o (bit-plane layout: ivf_hyperhull_state.h).
-#include "ivf_hyperhull_engine.h"
-#include "ivf_hyperhull_select.h"
+// of the unseen dims into o (bit-plane layout: ivf_graph_state.h).
+#include "ivf_graph_engine.h"
+#include "ivf_graph_select.h"
 #include "tieredq_train_linalg.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numeric>
 
-namespace tq::hyperhull {
+namespace tq::ivf_graph {
 namespace {
 constexpr float int8_max = 127.0f;
 constexpr float msb_center = 1.5f;  // mean of the two unseen LSBs
@@ -34,11 +34,11 @@ void gemm_abt(const float* a, size_t rows, size_t inner, size_t lda, const float
 }
 }  // namespace
 
-QueryEngine::QueryEngine(const IVFHyperHullIndex::State& state, const IVFHyperHullSearch& params,
+QueryEngine::QueryEngine(const IVFGraphIndex::State& state, const IVFGraphSearch& params,
                          const float* input_rows, bool nav_only, bool skip_exact)
     : state_(state), params_(params), kernels_(kernels(params.kernel)), input_rows_(input_rows),
       nav_only_(nav_only && state.has_nav()), skip_exact_(skip_exact), tail_blocks_(suffix_blocks(state.pca_dims)),
-      suffix_bytes_(hyperhull::suffix_bytes(state.pca_dims)), nav_blocks_(state.nav_blocks()),
+      suffix_bytes_(ivf_graph::suffix_bytes(state.pca_dims)), nav_blocks_(state.nav_blocks()),
       nav_bytes_(state.nav_bytes()), tq_stride_(state.tq_plan.row_bytes), pos_score_(state.fines()),
       pos_epoch_(state.fines(), 0), seen_((state.rows + 63) / 64, 0) {}
 
@@ -64,7 +64,7 @@ void QueryEngine::route(const float* queries, size_t count) {
     }
   }
   coarse_scores(count);
-  if (!input_rows_ && !nav_only_ && state_.config.final_stage == IVFHyperHullFinal::tieredq) {
+  if (!input_rows_ && !nav_only_ && state_.config.final_stage == IVFGraphFinal::tieredq) {
     // Small cosine/ip batches are memory-bandwidth bound on the FP32 GEMM basis; FP16 panels cut traffic 2x.
     if (count <= 4 && state_.config.final_metric != TieredQMetric::l2)
       tq_queries_ = state_.tq_codec->query_weights(queries, count);
@@ -241,7 +241,7 @@ float QueryEngine::score_nav(uint32_t rec) const {
 void QueryEngine::prepare_final(size_t slot, const float* query) {
   const auto& s = state_;
   if (!query || input_rows_) return;
-  if (s.config.final_stage == IVFHyperHullFinal::tieredq) {
+  if (s.config.final_stage == IVFGraphFinal::tieredq) {
     if (slot < tq_queries_.size()) {
       tq_query_ = &tq_queries_[slot];
     } else {
@@ -258,7 +258,7 @@ void QueryEngine::prepare_final(size_t slot, const float* query) {
     }
     return;
   }
-  if (s.config.final_stage != IVFHyperHullFinal::sq8) return;
+  if (s.config.final_stage != IVFGraphFinal::sq8) return;
   const size_t dims = s.dimensions();
   centered_.resize(dims);
   sq8_w_.resize(dims);
@@ -288,11 +288,11 @@ float QueryEngine::score_final_fast(const float* query, uint32_t rec) const {
   const auto& s = state_;
   const size_t dims = s.dimensions();
   if (input_rows_) return kernels_.l2_f32(query, input_rows_ + size_t(s.ids[rec]) * dims, dims);
-  if (s.config.final_stage == IVFHyperHullFinal::tieredq) {
+  if (s.config.final_stage == IVFGraphFinal::tieredq) {
     const float raw = kernels_.tq_score(s.tq_plan, s.tq_codes.data() + size_t(rec) * tq_stride_, *tq_query_);
     return tq_dist_offset_ - tq_dist_scale_ * raw;
   }
-  if (s.config.final_stage == IVFHyperHullFinal::fp16)
+  if (s.config.final_stage == IVFGraphFinal::fp16)
     return kernels_.l2_fp16(query, s.fp16.data() + size_t(rec) * dims, dims);
   const int32_t dot = kernels_.dot_u8_i16(sq8_w_.data(), s.sq8.data() + size_t(rec) * dims, dims);
   return query_norm2_ + s.sq8_norm2[rec] - 2.0f * sq8_w_scale_ * float(dot);
@@ -302,11 +302,11 @@ float QueryEngine::score_final_exact(const float* query, uint32_t rec) const {
   const auto& s = state_;
   const size_t dims = s.dimensions();
   if (input_rows_) return kernels_.l2_f32(query, input_rows_ + size_t(s.ids[rec]) * dims, dims);
-  if (s.config.final_stage == IVFHyperHullFinal::tieredq) {
+  if (s.config.final_stage == IVFGraphFinal::tieredq) {
     const float raw = kernels_.tq_score(s.tq_plan, s.tq_codes.data() + size_t(rec) * tq_stride_, *tq_query_);
     return tq_dist_offset_ - tq_dist_scale_ * raw;
   }
-  if (s.config.final_stage == IVFHyperHullFinal::fp16)
+  if (s.config.final_stage == IVFGraphFinal::fp16)
     return kernels_.l2_fp16(query, s.fp16.data() + size_t(rec) * dims, dims);
   return kernels_.l2_sq8(centered_.data(), s.sq8_step.data(), s.sq8.data() + size_t(rec) * dims, dims);
 }
@@ -314,8 +314,8 @@ float QueryEngine::score_final_exact(const float* query, uint32_t rec) const {
 void QueryEngine::seed_fine_cells(const float* query, bool use_nav) {
   const auto& s = state_;
   const size_t dims = s.dimensions();
-  const bool is_sq8 = !use_nav && !input_rows_ && s.config.final_stage == IVFHyperHullFinal::sq8;
-  const bool is_tq = !use_nav && !input_rows_ && s.config.final_stage == IVFHyperHullFinal::tieredq;
+  const bool is_sq8 = !use_nav && !input_rows_ && s.config.final_stage == IVFGraphFinal::sq8;
+  const bool is_tq = !use_nav && !input_rows_ && s.config.final_stage == IVFGraphFinal::tieredq;
   for (const uint32_t pos : fine_sel_) {
     const uint32_t first = s.record_offsets[pos], last = s.record_offsets[pos + 1];
     for (uint32_t rec = first; rec < last; ++rec) {
@@ -351,7 +351,7 @@ void QueryEngine::append_final(const float* query, const uint32_t* records, size
       best_.emplace_back(kernels_.l2_f32(query, input_rows_ + size_t(s.ids[records[i]]) * dims, dims), records[i]);
     return;
   }
-  if (s.config.final_stage == IVFHyperHullFinal::tieredq) {
+  if (s.config.final_stage == IVFGraphFinal::tieredq) {
     const uint8_t* base = s.tq_codes.data();
     for (size_t i = 0; i < count; ++i) {
       if (i + final_ahead < count)
@@ -360,7 +360,7 @@ void QueryEngine::append_final(const float* query, const uint32_t* records, size
     }
     return;
   }
-  if (s.config.final_stage == IVFHyperHullFinal::fp16) {
+  if (s.config.final_stage == IVFGraphFinal::fp16) {
     auto row = [&](size_t i) { return s.fp16.data() + size_t(records[i]) * dims; };
     for (size_t i = 0; i < count; ++i) {
       if (i + final_ahead < count) kernel_detail::prefetch_bytes(row(i + final_ahead), dims * sizeof(uint16_t));
@@ -438,9 +438,9 @@ void QueryEngine::expand(const float* query) {
 void QueryEngine::walk_graph(const float* query, uint32_t ef, bool use_nav) {
   const auto& s = state_;
   const size_t dims = s.dimensions();
-  const bool is_sq8 = !use_nav && !input_rows_ && s.config.final_stage == IVFHyperHullFinal::sq8;
-  const bool is_fp16 = !use_nav && !input_rows_ && s.config.final_stage == IVFHyperHullFinal::fp16;
-  const bool is_tq = !use_nav && !input_rows_ && s.config.final_stage == IVFHyperHullFinal::tieredq;
+  const bool is_sq8 = !use_nav && !input_rows_ && s.config.final_stage == IVFGraphFinal::sq8;
+  const bool is_fp16 = !use_nav && !input_rows_ && s.config.final_stage == IVFGraphFinal::fp16;
+  const bool is_tq = !use_nav && !input_rows_ && s.config.final_stage == IVFGraphFinal::tieredq;
   const size_t beam = std::max<size_t>(ef, 1);
 
   touched_words_.clear();
@@ -584,7 +584,7 @@ void QueryEngine::finish(size_t slot, const float* query, size_t k, std::vector<
     best_.clear();
     append_final(query, positions_.data(), rr, false);
     std::partial_sort(best_.begin(), best_.begin() + std::ptrdiff_t(found), best_.end());
-    if (!input_rows_ && s.config.final_stage == IVFHyperHullFinal::sq8) {
+    if (!input_rows_ && s.config.final_stage == IVFGraphFinal::sq8) {
       for (size_t i = 0; i < found; ++i) {
         const uint32_t rec = best_[i].second & record_mask;
         best_[i] = {score_final_exact(query, rec), rec};
@@ -597,7 +597,7 @@ void QueryEngine::finish(size_t slot, const float* query, size_t k, std::vector<
   }
 
   // Exact rescore of the top-k when SQ8 fast dot was used, so returned scores match -|q - x|^2.
-  const bool do_exact = !skip_exact_ && !input_rows_ && s.config.final_stage == IVFHyperHullFinal::sq8;
+  const bool do_exact = !skip_exact_ && !input_rows_ && s.config.final_stage == IVFGraphFinal::sq8;
   if (!use_walk) std::partial_sort(best_.begin(), best_.begin() + std::ptrdiff_t(found), best_.end());
   if (do_exact) {
     for (size_t i = 0; i < found; ++i) {
@@ -609,4 +609,4 @@ void QueryEngine::finish(size_t slot, const float* query, size_t k, std::vector<
   out.resize(found);
   for (size_t i = 0; i < found; ++i) out[i] = {best_[i].first, best_[i].second & record_mask};
 }
-}  // namespace tq::hyperhull
+}  // namespace tq::ivf_graph

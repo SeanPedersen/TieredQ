@@ -1,8 +1,8 @@
-"""Tests for IVFHyperHullIndex, including the TieredQ final refinement stage."""
+"""Tests for IVFGraphIndex, including the TieredQ final refinement stage."""
 import numpy as np
 import pytest
 
-from tieredq import IVFHyperHullIndex
+from tieredq import IVFGraphIndex
 
 
 def clustered_split(n_rows: int, n_queries: int, dims: int, seed: int, normalize: bool = False):
@@ -30,12 +30,12 @@ def recall_at_k(ids: np.ndarray, truth: np.ndarray) -> float:
 
 
 @pytest.mark.parametrize("final_metric,normalize", [("l2", False), ("cosine", True), ("ip", True)])
-def test_ivf_hyperhull_tieredq_recall_and_properties(final_metric, normalize):
+def test_ivf_graph_tieredq_recall_and_properties(final_metric, normalize):
     dims, n_rows, n_queries, k = 192, 2500, 40, 10
     rows, queries = clustered_split(n_rows, n_queries, dims, seed=10, normalize=normalize)
     truth = brute_force_top_k(rows, queries, k)
 
-    index = IVFHyperHullIndex.build(
+    index = IVFGraphIndex.build(
         rows,
         final="tieredq",
         final_code_bits=3 * dims,
@@ -54,7 +54,7 @@ def test_ivf_hyperhull_tieredq_recall_and_properties(final_metric, normalize):
     assert recall_at_k(ids, truth) >= 0.85
 
     # Per-row code storage scales directly with final_code_bits (zero block padding).
-    compact = IVFHyperHullIndex.build(
+    compact = IVFGraphIndex.build(
         rows,
         final="tieredq",
         final_code_bits=dims,
@@ -66,18 +66,18 @@ def test_ivf_hyperhull_tieredq_recall_and_properties(final_metric, normalize):
     assert index.storage_bytes - compact.storage_bytes >= expected_code_delta
 
 
-def test_ivf_hyperhull_tieredq_high_dim_and_serialization():
+def test_ivf_graph_tieredq_high_dim_and_serialization():
     dims, n_rows, n_queries, k = 320, 2000, 32, 10
     rows, queries = clustered_split(n_rows, n_queries, dims, seed=20, normalize=True)
     truth = brute_force_top_k(rows, queries, k)
 
-    index = IVFHyperHullIndex.build(rows, final="tieredq", final_metric="cosine", seed=7)
+    index = IVFGraphIndex.build(rows, final="tieredq", final_metric="cosine", seed=7)
     assert index.final_code_bits == 2 * dims  # default when omitted
     scores, ids = index.search(queries, k=k, effort=4.0)
     assert recall_at_k(ids, truth) >= 0.80
 
     blob = index.serialize()
-    loaded = IVFHyperHullIndex.deserialize(blob)
+    loaded = IVFGraphIndex.deserialize(blob)
     assert loaded.final == "tieredq"
     assert loaded.final_code_bits == 2 * dims
     assert loaded.final_metric == "cosine"
@@ -89,11 +89,11 @@ def test_ivf_hyperhull_tieredq_high_dim_and_serialization():
     np.testing.assert_array_equal(loaded_scores, scores)
 
 
-def test_ivf_hyperhull_tieredq_validation():
+def test_ivf_graph_tieredq_validation():
     rows, _ = clustered_split(64, 1, 64, seed=30)
     with pytest.raises(ValueError):
-        IVFHyperHullIndex.build(rows, final="unknown")
+        IVFGraphIndex.build(rows, final="unknown")
     with pytest.raises(ValueError):
-        IVFHyperHullIndex.build(rows, final="tieredq", final_metric="bad")
+        IVFGraphIndex.build(rows, final="tieredq", final_metric="bad")
     with pytest.raises(ValueError):
-        IVFHyperHullIndex.build(rows, final="tieredq", final_code_bits=64 * 8 + 1)
+        IVFGraphIndex.build(rows, final="tieredq", final_code_bits=64 * 8 + 1)

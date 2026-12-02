@@ -1,12 +1,12 @@
-// IVFHyperHullIndex::build: PCA, projection, coarse and fine e-means in PCA space, then the encoding stages
-// (ivf_hyperhull_encode.cpp) and the optional graph (model: ivf_hyperhull.h, layout: ivf_hyperhull_state.h).
+// IVFGraphIndex::build: PCA, projection, coarse and fine e-means in PCA space, then the encoding stages
+// (ivf_graph_encode.cpp) and the optional graph (model: ivf_graph.h, layout: ivf_graph_state.h).
 // With projections fp32 / fp16 it holds the projected rows z (rows x pca_dims) for the whole build; with stream, each
 // stage re-projects the rows it needs: the coarse sample once, the assignment slab by slab, each list
 // inside the fine loop and the records in record order for the sketches. fp16 and stream derive the sketch grid from
 // per-cell sums; all modes keep the energy outside the PCA subspace (one float per row, from float32 projections).
-#include "ivf_hyperhull_build.h"
-#include "ivf_hyperhull_engine.h"
-#include "ivf_hyperhull_projector.h"
+#include "ivf_graph_build.h"
+#include "ivf_graph_engine.h"
+#include "ivf_graph_projector.h"
 #include "tieredq_blas_threads.h"
 #include "tieredq_ivf_assign.h"
 #include "tieredq_layout.h"
@@ -31,10 +31,10 @@ void dsyevr_(const char*, const char*, const char*, const int*, double*, const i
 }
 
 namespace tq {
-namespace hyperhull {
+namespace ivf_graph {
 namespace {
 namespace tqd = tieredq_detail;
-using State = IVFHyperHullIndex::State;
+using State = IVFGraphIndex::State;
 using Clock = std::chrono::steady_clock;
 constexpr size_t project_chunk = 8192;                   // rows per projection slab
 constexpr size_t stream_slab_bytes = size_t{16} << 20;  // centred input rows per streaming projection slab
@@ -86,7 +86,7 @@ void train_pca(State& s, const float* rows, size_t count) {
   std::vector<int> iwork(size_t(std::max(liwork, 1)));
   dsyevr_(&vectors, &by_index, &lower, &di, scatter.data(), &di, &none, &none, &il, &iu, &none, &found, values.data(),
           eigen.data(), &di, support.data(), work.data(), &lwork, iwork.data(), &liwork, &info);
-  if (info != 0 || size_t(found) != kept) throw std::runtime_error("IVFHyperHullIndex: PCA eigensolver failed");
+  if (info != 0 || size_t(found) != kept) throw std::runtime_error("IVFGraphIndex: PCA eigensolver failed");
   s.basis.assign(pca * dims, 0.0f);
   s.basis_offset.assign(pca, 0.0f);
   for (size_t p = 0; p < kept; ++p) {
@@ -288,18 +288,18 @@ void encode_sketches_gathered(State& s, const Projector& projector, const HeldPr
 }
 }  // namespace
 
-std::unique_ptr<State> build_state(const IVFHyperHullConfig& config, const float* rows, size_t count) {
+std::unique_ptr<State> build_state(const IVFGraphConfig& config, const float* rows, size_t count) {
   config.validate();
-  if (!rows || count == 0) throw std::invalid_argument("IVFHyperHullIndex: build needs rows");
-  if (count >= (size_t{1} << 31)) throw std::invalid_argument("IVFHyperHullIndex: at most 2^31 - 1 rows");
-  if (config.final_stage == IVFHyperHullFinal::tieredq && count < 2)
-    throw std::invalid_argument("IVFHyperHullIndex: tieredq final stage needs at least 2 rows");
+  if (!rows || count == 0) throw std::invalid_argument("IVFGraphIndex: build needs rows");
+  if (count >= (size_t{1} << 31)) throw std::invalid_argument("IVFGraphIndex: at most 2^31 - 1 rows");
+  if (config.final_stage == IVFGraphFinal::tieredq && count < 2)
+    throw std::invalid_argument("IVFGraphIndex: tieredq final stage needs at least 2 rows");
   auto s = std::make_unique<State>();
   s->config = config;
-  if (config.final_stage == IVFHyperHullFinal::tieredq) s->config.final_code_bits = config.resolved_final_code_bits();
+  if (config.final_stage == IVFGraphFinal::tieredq) s->config.final_code_bits = config.resolved_final_code_bits();
   s->rows = count;
-  s->lists = config.coarse_lists ? config.coarse_lists : IVFHyperHullConfig::automatic_lists(count);
-  if (s->lists > count) throw std::invalid_argument("IVFHyperHullIndex: coarse_lists exceeds the row count");
+  s->lists = config.coarse_lists ? config.coarse_lists : IVFGraphConfig::automatic_lists(count);
+  if (s->lists > count) throw std::invalid_argument("IVFGraphIndex: coarse_lists exceeds the row count");
   s->config.coarse_lists = uint32_t(s->lists);
   s->fine_per_coarse = config.fine_per_coarse;
   s->pca_dims = config.resolved_pca_dims();
@@ -307,7 +307,7 @@ std::unique_ptr<State> build_state(const IVFHyperHullConfig& config, const float
   s->coarse_dims = config.coarse_dims;
   const auto mode = config.resolved_projections();
   s->config.projections = mode;
-  const bool stream = mode == IVFHyperHullProjections::stream, exact = mode == IVFHyperHullProjections::fp32;
+  const bool stream = mode == IVFGraphProjections::stream, exact = mode == IVFGraphProjections::fp32;
 
   auto start = Clock::now();
   train_pca(*s, rows, count);
@@ -315,7 +315,7 @@ std::unique_ptr<State> build_state(const IVFHyperHullConfig& config, const float
   start = Clock::now();
   const Projector projector(*s, rows);
   std::vector<float> outside2;
-  HeldProjections held_rows(stream ? 0 : count, s->pca_dims, mode == IVFHyperHullProjections::fp16);
+  HeldProjections held_rows(stream ? 0 : count, s->pca_dims, mode == IVFGraphProjections::fp16);
   if (!stream) project_rows(*s, projector, count, held_rows, outside2);
   const HeldProjections* held = stream ? nullptr : &held_rows;
   s->stats.project_s = seconds_since(start);
@@ -370,15 +370,15 @@ std::unique_ptr<State> build_state(const IVFHyperHullConfig& config, const float
   s->stats.encode_s = seconds_since(start);
   if (config.graph_k > 0) {
     start = Clock::now();
-    const auto params = config.graph_search.value_or(IVFHyperHullConfig::automatic_graph_search(uint32_t(s->lists)));
+    const auto params = config.graph_search.value_or(IVFGraphConfig::automatic_graph_search(uint32_t(s->lists)));
     build_graph(*s, rows, held, outside2.data(), params);
     s->stats.graph_s = seconds_since(start);
   }
   return s;
 }
-}  // namespace hyperhull
+}  // namespace ivf_graph
 
-uint32_t IVFHyperHullConfig::automatic_lists(size_t rows) {
+uint32_t IVFGraphConfig::automatic_lists(size_t rows) {
   constexpr uint32_t min_lists = 16;
   const double root = std::sqrt(double(rows));
   uint32_t lists = min_lists;
@@ -386,24 +386,24 @@ uint32_t IVFHyperHullConfig::automatic_lists(size_t rows) {
   return uint32_t(std::min<size_t>(lists, std::max<size_t>(rows, 1)));
 }
 
-IVFHyperHullProjections IVFHyperHullConfig::resolved_projections() const {
+IVFGraphProjections IVFGraphConfig::resolved_projections() const {
   if (projections) return *projections;
-  return dimensions <= 2 * resolved_pca_dims() ? IVFHyperHullProjections::stream : IVFHyperHullProjections::fp16;
+  return dimensions <= 2 * resolved_pca_dims() ? IVFGraphProjections::stream : IVFGraphProjections::fp16;
 }
 
-uint32_t IVFHyperHullConfig::resolved_pca_dims() const {
+uint32_t IVFGraphConfig::resolved_pca_dims() const {
   if (pca_dims) return pca_dims;
-  constexpr uint32_t max_auto = 256, min_dims = uint32_t(hyperhull::plane_dims), align = uint32_t(hyperhull::block_dims);
+  constexpr uint32_t max_auto = 256, min_dims = uint32_t(ivf_graph::plane_dims), align = uint32_t(ivf_graph::block_dims);
   return std::clamp((dimensions + align - 1) / align * align, min_dims, max_auto);
 }
 
-uint32_t IVFHyperHullConfig::resolved_final_code_bits() const {
+uint32_t IVFGraphConfig::resolved_final_code_bits() const {
   return final_code_bits ? final_code_bits : 2 * dimensions;
 }
 
-IVFHyperHullSearch IVFHyperHullConfig::automatic_graph_search(uint32_t lists) {
+IVFGraphSearch IVFGraphConfig::automatic_graph_search(uint32_t lists) {
   // Compact MSB-only self-search supplying ~48-64 candidates per record for RNG pruning (32/64/48/0 at 1024 lists).
-  IVFHyperHullSearch p;
+  IVFGraphSearch p;
   p.shortlist = std::min<uint32_t>(lists, std::max<uint32_t>(16, uint32_t(std::lround(1.0 * std::sqrt(double(lists))))));
   p.fine_cells = 2 * p.shortlist;
   p.rerank = 48;
@@ -413,28 +413,28 @@ IVFHyperHullSearch IVFHyperHullConfig::automatic_graph_search(uint32_t lists) {
   return p;
 }
 
-void IVFHyperHullConfig::validate() const {
-  auto fail = [](const char* message) { throw std::invalid_argument(std::string("IVFHyperHullConfig: ") + message); };
+void IVFGraphConfig::validate() const {
+  auto fail = [](const char* message) { throw std::invalid_argument(std::string("IVFGraphConfig: ") + message); };
   if (dimensions == 0) fail("dimensions must be positive");
   const uint32_t pca = resolved_pca_dims();
-  if (pca < hyperhull::plane_dims || pca % hyperhull::block_dims) fail("pca_dims must be a multiple of 64, >= 128");
+  if (pca < ivf_graph::plane_dims || pca % ivf_graph::block_dims) fail("pca_dims must be a multiple of 64, >= 128");
   if (coarse_dims == 0 || coarse_dims > pca) fail("coarse_dims must be in [1, pca_dims]");
   if (fine_per_coarse == 0) fail("fine_per_coarse must be positive");
   if (!(gamma >= 0.0f) || !std::isfinite(gamma)) fail("gamma must be finite and non-negative");
   if (pca_sample == 0 || sample_rows_per_list == 0) fail("sample sizes must be positive");
   if (!(coarse_epochs > 0) || !(fine_epochs > 0)) fail("epochs must be positive");
-  if (final_stage != IVFHyperHullFinal::sq8 && final_stage != IVFHyperHullFinal::fp16 &&
-      final_stage != IVFHyperHullFinal::tieredq)
+  if (final_stage != IVFGraphFinal::sq8 && final_stage != IVFGraphFinal::fp16 &&
+      final_stage != IVFGraphFinal::tieredq)
     fail("unknown final stage");
   if (final_metric != TieredQMetric::l2 && final_metric != TieredQMetric::cosine &&
       final_metric != TieredQMetric::inner_product)
     fail("unknown final metric");
-  if (final_stage == IVFHyperHullFinal::tieredq) {
+  if (final_stage == IVFGraphFinal::tieredq) {
     const uint64_t bits = final_code_bits ? uint64_t(final_code_bits) : uint64_t(dimensions) * 2;
     if (bits == 0 || bits > uint64_t(dimensions) * 8) fail("final_code_bits must be in [1, 8 * dimensions]");
   }
-  if (projections && *projections != IVFHyperHullProjections::fp32 && *projections != IVFHyperHullProjections::fp16 &&
-      *projections != IVFHyperHullProjections::stream)
+  if (projections && *projections != IVFGraphProjections::fp32 && *projections != IVFGraphProjections::fp16 &&
+      *projections != IVFGraphProjections::stream)
     fail("unknown projections mode");
 }
 }  // namespace tq

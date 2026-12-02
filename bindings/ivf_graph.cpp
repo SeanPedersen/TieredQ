@@ -1,9 +1,9 @@
-// IVFHyperHullIndex: PCA-space two-level IVF searched through quantized cell and member sketches with an SQ8, FP16,
+// IVFGraphIndex: PCA-space two-level IVF searched through quantized cell and member sketches with an SQ8, FP16,
 // or TieredQ final rerank and an optional k-NN graph. Immutable once built, so concurrent searches need no lock;
 // native calls release the GIL.
 #include "arrays.h"
 #include "training.h"
-#include <tieredq/ivf_hyperhull.h>
+#include <tieredq/ivf_graph.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <optional>
@@ -15,21 +15,21 @@ using namespace nb::literals;
 using OptionalWidth = std::optional<uint32_t>;
 
 namespace {
-tq::IVFHyperHullFinal parse_final(const std::string& name) {
-  if (name == "sq8") return tq::IVFHyperHullFinal::sq8;
-  if (name == "fp16") return tq::IVFHyperHullFinal::fp16;
-  if (name == "tieredq") return tq::IVFHyperHullFinal::tieredq;
+tq::IVFGraphFinal parse_final(const std::string& name) {
+  if (name == "sq8") return tq::IVFGraphFinal::sq8;
+  if (name == "fp16") return tq::IVFGraphFinal::fp16;
+  if (name == "tieredq") return tq::IVFGraphFinal::tieredq;
   throw std::invalid_argument("final must be 'sq8', 'fp16' or 'tieredq'");
 }
-const char* final_name(tq::IVFHyperHullFinal stage) {
-  if (stage == tq::IVFHyperHullFinal::fp16) return "fp16";
-  if (stage == tq::IVFHyperHullFinal::tieredq) return "tieredq";
+const char* final_name(tq::IVFGraphFinal stage) {
+  if (stage == tq::IVFGraphFinal::fp16) return "fp16";
+  if (stage == tq::IVFGraphFinal::tieredq) return "tieredq";
   return "sq8";
 }
-tq::IVFHyperHullProjections parse_projections(const std::string& name) {
-  if (name == "fp32") return tq::IVFHyperHullProjections::fp32;
-  if (name == "fp16") return tq::IVFHyperHullProjections::fp16;
-  if (name == "stream") return tq::IVFHyperHullProjections::stream;
+tq::IVFGraphProjections parse_projections(const std::string& name) {
+  if (name == "fp32") return tq::IVFGraphProjections::fp32;
+  if (name == "fp16") return tq::IVFGraphProjections::fp16;
+  if (name == "stream") return tq::IVFGraphProjections::stream;
   throw std::invalid_argument("projections must be 'fp32', 'fp16' or 'stream'");
 }
 tq::TieredQKernel parse_kernel(const std::string& name) {
@@ -38,7 +38,7 @@ tq::TieredQKernel parse_kernel(const std::string& name) {
   if (name == "avx2") return tq::TieredQKernel::avx2;
   throw std::invalid_argument("kernel must be 'automatic', 'scalar' or 'avx2'");
 }
-nb::dict params_dict(const tq::IVFHyperHullSearch& p) {
+nb::dict params_dict(const tq::IVFGraphSearch& p) {
   nb::dict out;
   out["shortlist"] = p.shortlist; out["fine_cells"] = p.fine_cells; out["rerank"] = p.rerank;
   out["refine"] = p.refine; out["hops"] = p.hops; out["expand_from"] = p.expand_from;
@@ -47,16 +47,16 @@ nb::dict params_dict(const tq::IVFHyperHullSearch& p) {
 }
 }  // namespace
 
-class PythonIVFHyperHullIndex {
+class PythonIVFGraphIndex {
  public:
-  explicit PythonIVFHyperHullIndex(tq::IVFHyperHullIndex index) : index_(std::move(index)) {}
+  explicit PythonIVFGraphIndex(tq::IVFGraphIndex index) : index_(std::move(index)) {}
 
-  static PythonIVFHyperHullIndex build(Matrix rows, std::optional<uint32_t> coarse_lists, uint32_t fine_per_coarse,
+  static PythonIVFGraphIndex build(Matrix rows, std::optional<uint32_t> coarse_lists, uint32_t fine_per_coarse,
                                        std::optional<uint32_t> pca_dims, uint32_t coarse_dims,
                                        const std::string& final_stage, std::optional<uint32_t> final_code_bits,
                                        const std::string& final_metric, uint32_t graph_k, float gamma, uint64_t seed,
                                        const std::optional<std::string>& projections) {
-    tq::IVFHyperHullConfig config;
+    tq::IVFGraphConfig config;
     config.dimensions = uint32_t(rows.shape(1));
     config.coarse_lists = coarse_lists.value_or(0);
     config.fine_per_coarse = fine_per_coarse;
@@ -70,16 +70,16 @@ class PythonIVFHyperHullIndex {
     config.seed = seed;
     if (projections) config.projections = parse_projections(*projections);
     nb::gil_scoped_release release;
-    return PythonIVFHyperHullIndex(tq::IVFHyperHullIndex::build(config, rows.data(), rows.shape(0)));
+    return PythonIVFGraphIndex(tq::IVFGraphIndex::build(config, rows.data(), rows.shape(0)));
   }
-  static PythonIVFHyperHullIndex deserialize(nb::bytes data) {
+  static PythonIVFGraphIndex deserialize(nb::bytes data) {
     const auto* begin = static_cast<const uint8_t*>(data.data());
     std::vector<uint8_t> bytes(begin, begin + data.size());
     nb::gil_scoped_release release;
-    return PythonIVFHyperHullIndex(tq::IVFHyperHullIndex::deserialize(bytes));
+    return PythonIVFGraphIndex(tq::IVFGraphIndex::deserialize(bytes));
   }
 
-  tq::IVFHyperHullSearch params(double effort, OptionalWidth shortlist, OptionalWidth fine_cells,
+  tq::IVFGraphSearch params(double effort, OptionalWidth shortlist, OptionalWidth fine_cells,
                                 OptionalWidth rerank, OptionalWidth refine, OptionalWidth hops,
                                 OptionalWidth expand_from, OptionalWidth expand_k, OptionalWidth expand_exact,
                                 OptionalWidth ef, const std::string& kernel) const {
@@ -96,7 +96,7 @@ class PythonIVFHyperHullIndex {
     p.kernel = parse_kernel(kernel);
     return p;
   }
-  nb::tuple search(const FloatArray& queries, size_t k, const tq::IVFHyperHullSearch& params) const {
+  nb::tuple search(const FloatArray& queries, size_t k, const tq::IVFGraphSearch& params) const {
     const auto shape = query_rows(queries, index_.dimensions());
     auto result = empty_result(shape, k);
     {
@@ -120,21 +120,21 @@ class PythonIVFHyperHullIndex {
     out["fine_s"] = s.fine_s; out["encode_s"] = s.encode_s; out["graph_s"] = s.graph_s;
     return out;
   }
-  const tq::IVFHyperHullIndex& index() const { return index_; }
+  const tq::IVFGraphIndex& index() const { return index_; }
 
  private:
-  tq::IVFHyperHullIndex index_;
+  tq::IVFGraphIndex index_;
 };
 
-void bind_ivf_hyperhull(nb::module_& module) {
-  const tq::IVFHyperHullConfig defaults;
-  nb::class_<PythonIVFHyperHullIndex>(module, "IVFHyperHullIndex",
+void bind_ivf_graph(nb::module_& module) {
+  const tq::IVFGraphConfig defaults;
+  nb::class_<PythonIVFGraphIndex>(module, "IVFGraphIndex",
       "Two-level IVF in PCA space (L2): coarse lists ranked on the leading PCA dims, fine cells and member\n"
       "residual sketches scored from 4-bit bit-plane codes (2-bit MSB pass, exact 4-bit for survivors), the best\n"
       "candidates reranked from SQ8 (default), FP16, or TieredQ rows, plus an optional k-NN graph expansion.\n"
       "Normalize rows and queries for cosine. Scores are -squared distances from the final store (with\n"
       "final='tieredq' and final_metric='cosine'|'ip', scores are 2*sim - 2, equal to -|q - x|^2 on unit vectors).")
-      .def_static("build", &PythonIVFHyperHullIndex::build, "rows"_a.noconvert(), nb::kw_only(),
+      .def_static("build", &PythonIVFGraphIndex::build, "rows"_a.noconvert(), nb::kw_only(),
                   "coarse_lists"_a = nb::none(), "fine_per_coarse"_a = defaults.fine_per_coarse,
                   "pca_dims"_a = nb::none(), "coarse_dims"_a = defaults.coarse_dims, "final"_a = "sq8",
                   "final_code_bits"_a = nb::none(), "final_metric"_a = "l2",
@@ -148,13 +148,13 @@ void bind_ivf_hyperhull(nb::module_& module) {
                   "projections: how the build keeps the rows' PCA projections, 'fp32', 'fp16' (half the RAM) or\n"
                   "'stream' (re-projected per stage, lowest RAM); fp16 and stream give a slightly different partition.\n"
                   "None: 'stream' when dimensions <= 2 x pca_dims, else 'fp16'.")
-      .def_static("deserialize", &PythonIVFHyperHullIndex::deserialize, "data"_a,
+      .def_static("deserialize", &PythonIVFGraphIndex::deserialize, "data"_a,
                   "Index from serialize() bytes (checksummed).")
-      .def("serialize", &PythonIVFHyperHullIndex::serialize)
-      .def("search_params", [](const PythonIVFHyperHullIndex& self, double effort) {
+      .def("serialize", &PythonIVFGraphIndex::serialize)
+      .def("search_params", [](const PythonIVFGraphIndex& self, double effort) {
         return params_dict(self.index().search_params(effort));
       }, "effort"_a = 1.0, "Search widths search() uses at this effort.")
-      .def("search", [](const PythonIVFHyperHullIndex& self, const FloatArray& queries, size_t k, double effort,
+      .def("search", [](const PythonIVFGraphIndex& self, const FloatArray& queries, size_t k, double effort,
                         OptionalWidth shortlist, OptionalWidth fine_cells, OptionalWidth rerank, OptionalWidth refine,
                         OptionalWidth hops, OptionalWidth expand_from, OptionalWidth expand_k,
                         OptionalWidth expand_exact, OptionalWidth ef, const std::string& kernel) {
@@ -167,16 +167,16 @@ void bind_ivf_hyperhull(nb::module_& module) {
          "(scores, ids) of the k nearest rows per query (float32, 1-D or rows x dimensions), best first; missing\n"
          "slots hold id 2**32-1 and score -inf. effort scales the default widths (1: about the prototype's\n"
          "balanced point); any width given explicitly overrides its effort value.")
-      .def("__len__", [](const PythonIVFHyperHullIndex& self) { return self.index().size(); })
-      .def_prop_ro("dimensions", [](const PythonIVFHyperHullIndex& self) { return self.index().dimensions(); })
-      .def_prop_ro("lists", [](const PythonIVFHyperHullIndex& self) { return self.index().lists(); })
-      .def_prop_ro("graph_k", [](const PythonIVFHyperHullIndex& self) { return self.index().graph_k(); })
-      .def_prop_ro("pca_dims", [](const PythonIVFHyperHullIndex& self) { return self.index().config().pca_dims; })
-      .def_prop_ro("final", [](const PythonIVFHyperHullIndex& self) { return final_name(self.index().config().final_stage); })
-      .def_prop_ro("final_code_bits", [](const PythonIVFHyperHullIndex& self) { return self.index().config().final_code_bits; })
-      .def_prop_ro("final_metric", [](const PythonIVFHyperHullIndex& self) { return metric_name(self.index().config().final_metric); })
-      .def_prop_ro("storage_bytes", [](const PythonIVFHyperHullIndex& self) { return self.index().storage_bytes(); })
-      .def_prop_ro("build_stats", &PythonIVFHyperHullIndex::build_stats,
+      .def("__len__", [](const PythonIVFGraphIndex& self) { return self.index().size(); })
+      .def_prop_ro("dimensions", [](const PythonIVFGraphIndex& self) { return self.index().dimensions(); })
+      .def_prop_ro("lists", [](const PythonIVFGraphIndex& self) { return self.index().lists(); })
+      .def_prop_ro("graph_k", [](const PythonIVFGraphIndex& self) { return self.index().graph_k(); })
+      .def_prop_ro("pca_dims", [](const PythonIVFGraphIndex& self) { return self.index().config().pca_dims; })
+      .def_prop_ro("final", [](const PythonIVFGraphIndex& self) { return final_name(self.index().config().final_stage); })
+      .def_prop_ro("final_code_bits", [](const PythonIVFGraphIndex& self) { return self.index().config().final_code_bits; })
+      .def_prop_ro("final_metric", [](const PythonIVFGraphIndex& self) { return metric_name(self.index().config().final_metric); })
+      .def_prop_ro("storage_bytes", [](const PythonIVFGraphIndex& self) { return self.index().storage_bytes(); })
+      .def_prop_ro("build_stats", &PythonIVFGraphIndex::build_stats,
                    "Wall seconds per build stage (zeros once deserialized).");
 }
 }  // namespace tieredq_python

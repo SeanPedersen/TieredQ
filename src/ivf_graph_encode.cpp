@@ -1,6 +1,6 @@
-// IVFHyperHullIndex build, encoding stages (ivf_hyperhull_build.h): fine centroid codes and the chain-ordered cell
+// IVFGraphIndex build, encoding stages (ivf_graph_build.h): fine centroid codes and the chain-ordered cell
 // layout, bit-plane residual sketches of the rows with their score terms, and the SQ8 / FP16 / TieredQ final store.
-#include "ivf_hyperhull_build.h"
+#include "ivf_graph_build.h"
 #include "tieredq_encode.h"
 #include "tieredq_layout.h"
 #include "training_rng.h"
@@ -15,10 +15,10 @@ namespace tq::tieredq_detail {
 void TieredQAccess::release_encoder(TieredQ& c) { c.encoder_ = std::make_shared<LazyEncoder>(); }
 }  // namespace tq::tieredq_detail
 
-namespace tq::hyperhull {
+namespace tq::ivf_graph {
 namespace {
 namespace tqd = tieredq_detail;
-using State = IVFHyperHullIndex::State;
+using State = IVFGraphIndex::State;
 constexpr float fine_span = 2.55f;    // Gaussian clip of fine centroid codes, in standard deviations
 constexpr float sketch_span = 2.40f;  // Gaussian clip of residual sketch codes
 constexpr float code_levels = 15.0f;
@@ -41,7 +41,7 @@ uint8_t code4(float value, float lo, float step) {
   return uint8_t(std::clamp(std::rint((value - lo) / step), 0.0f, code_levels));
 }
 
-// Bit-plane split of pca_dims 4-bit codes into the MSB plane and the suffix (ivf_hyperhull_state.h).
+// Bit-plane split of pca_dims 4-bit codes into the MSB plane and the suffix (ivf_graph_state.h).
 void pack_bitplane(const uint8_t* codes, size_t pca, uint8_t* hi, uint8_t* suffix) {
   for (size_t j = 0; j < plane_bytes; ++j) {
     uint8_t msb = 0, lsb = 0;
@@ -352,7 +352,7 @@ void prepare_tq_serving(State& s) {
 
 void encode_final(State& s, const float* rows) {
   const size_t dims = s.dimensions(), n = s.rows;
-  if (s.config.final_stage == IVFHyperHullFinal::tieredq) {
+  if (s.config.final_stage == IVFGraphFinal::tieredq) {
     constexpr size_t tq_sample_limit = 32768;
     constexpr size_t tq_max_centroids = 256;
     constexpr size_t encode_slab_bytes = size_t{32} << 20;
@@ -385,7 +385,7 @@ void encode_final(State& s, const float* rows) {
     prepare_tq_serving(s);
     return;
   }
-  if (s.config.final_stage == IVFHyperHullFinal::fp16) {
+  if (s.config.final_stage == IVFGraphFinal::fp16) {
     s.fp16.resize(n * dims);
 #pragma omp parallel for schedule(static)
     for (size_t rec = 0; rec < n; ++rec)
@@ -413,4 +413,4 @@ void encode_final(State& s, const float* rows) {
     s.sq8_norm2[rec] = norm2;
   }
 }
-}  // namespace tq::hyperhull
+}  // namespace tq::ivf_graph
