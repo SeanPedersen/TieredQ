@@ -142,6 +142,10 @@ Key options: `mode="fast" | "full"`, `metric="ip" | "cosine" | "l2"`, `fine_tier
 
 Exact FP32 or SQ8 (`storage="sq8"`) IVF index with a list-major GEMM engine and `knn_graph(k, nprobe=...)` for building all-rows k-NN graphs (e.g., UMAP/t-SNE).
 
+## Rust
+
+The repository includes [Rust codec bindings](bindings/rust/README.md) for training, encoding, reconstruction, and inner-product scoring on Linux.
+
 ## C++
 
 Requires CMake 3.18+, a C++20 compiler, OpenMP, and BLAS/LAPACK (OpenBLAS or MKL recommended). `liburing` is optional for concurrent SSD tier reads.

@@ -1,0 +1,12 @@
+[package]
+name = "tieredq"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+description = "Rust bindings to the TieredQ vector quantization codec"
+repository = "https://github.com/SeanPedersen/TieredQ"
+publish = false
+
+[build-dependencies]
+cc = "1"
