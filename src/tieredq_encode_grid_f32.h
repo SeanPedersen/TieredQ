@@ -575,62 +575,7 @@ __attribute__((target("avx512f"))) inline void scale_grid_f32_avx512(
 #endif
 
 #if defined(__aarch64__)
-inline void scale_grid_f32_neon(
-    const std::vector<TieredQTier>& tiers, const std::vector<std::vector<float>>& levels,
-    const ScaleGridRowF32& row, float* dots, float* norms, const float* scales, size_t points) {
-  constexpr size_t lanes = 4;
-  for (size_t p = 0; p < points; p += lanes) {
-    const float32x4_t grid = vld1q_f32(scales + p);
-    float32x4_t dot = vdupq_n_f32(0.0f), norm = vdupq_n_f32(0.0f);
-    if (row.varying_1bit && !row.varying_1bit->empty()) {
-      const float32x4_t t0 = vdupq_n_f32(row.books->thresholds_f32[1][0]);
-      const float32x4_t l0 = vdupq_n_f32(levels[1][0]), l1 = vdupq_n_f32(levels[1][1]);
-      for (size_t r : *row.varying_1bit) {
-        const float32x4_t val = vmulq_f32(vdupq_n_f32(row.z[r]), grid);
-        const float32x4_t level = vbslq_f32(vcgtq_f32(val, t0), l1, l0);
-        dot = vfmaq_f32(dot, level, vdupq_n_f32(row.v_sigma[r]));
-        norm = vfmaq_f32(norm, vmulq_f32(level, level), vdupq_n_f32(row.sigma_sq[r]));
-      }
-    }
-    for (const auto& tier : tiers) {
-      if (tier.bits == 1 && row.varying_1bit) continue;
-      const auto& th = row.books->thresholds_f32[tier.bits];
-      const auto& lv_book = levels[tier.bits];
-      const auto& bucket = row.books->buckets[tier.bits];
-      if (tier.bits == 2) {
-        const float32x4_t t0 = vdupq_n_f32(th[0]), t1 = vdupq_n_f32(th[1]), t2 = vdupq_n_f32(th[2]);
-        const float32x4_t l0 = vdupq_n_f32(lv_book[0]), l1 = vdupq_n_f32(lv_book[1]);
-        const float32x4_t l2 = vdupq_n_f32(lv_book[2]), l3 = vdupq_n_f32(lv_book[3]);
-        for (size_t j = 0; j < tier.dimensions; ++j) {
-          const size_t r = tier.start + j;
-          const float32x4_t val = vmulq_f32(vdupq_n_f32(row.z[r]), grid);
-          float32x4_t level = vbslq_f32(vcgtq_f32(val, t0), l1, l0);
-          level = vbslq_f32(vcgtq_f32(val, t1), l2, level);
-          level = vbslq_f32(vcgtq_f32(val, t2), l3, level);
-          dot = vfmaq_f32(dot, level, vdupq_n_f32(row.v_sigma[r]));
-          norm = vfmaq_f32(norm, vmulq_f32(level, level), vdupq_n_f32(row.sigma_sq[r]));
-        }
-        continue;
-      }
-      for (size_t j = 0; j < tier.dimensions; ++j) {
-        const size_t r = tier.start + j;
-        const float32x4_t val = vmulq_f32(vdupq_n_f32(row.z[r]), grid);
-        alignas(16) float vals[4], lvs[4];
-        vst1q_f32(vals, val);
-        for (int lane = 0; lane < 4; ++lane) {
-          const unsigned code = bucket.valid ? bucket.quantize_f32(vals[lane], th.data())
-                                             : quantize_code_f32(vals[lane], th.data(), th.size());
-          lvs[lane] = lv_book[code];
-        }
-        const float32x4_t level = vld1q_f32(lvs);
-        dot = vfmaq_f32(dot, level, vdupq_n_f32(row.v_sigma[r]));
-        norm = vfmaq_f32(norm, vmulq_f32(level, level), vdupq_n_f32(row.sigma_sq[r]));
-      }
-    }
-    vst1q_f32(dots + p, dot);
-    vst1q_f32(norms + p, norm);
-  }
-}
+#include "tieredq_encode_grid_neon.h"
 #endif
 
 // Scores scales[0, points) in FP32; buffers must hold points rounded up to scale_grid_f32_lanes.

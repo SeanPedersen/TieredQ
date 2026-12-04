@@ -1,5 +1,5 @@
-// IVFGraphIndex scoring kernels: a portable scalar set and an AVX2 + FMA + F16C set with identical integer results
-// (float distances differ only by summation order), picked at run time. Code layouts: ivf_graph_state.h.
+// IVFGraphIndex scoring kernels: scalar, AVX2, AVX-512 and NEON implementations selected at run time.
+// Integer results agree exactly; float distances differ by summation order. Code layouts: ivf_graph_state.h.
 // Row kernels read rows at base + (index ? index[i] : i) * stride and prefetch ahead, since candidates are scattered.
 #pragma once
 #include "ivf_graph_state.h"
@@ -13,6 +13,9 @@
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #define TQ_IVF_GRAPH_X86 1
+#endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace tq::ivf_graph {
@@ -551,6 +554,10 @@ inline bool avx2_available() {
                                 __builtin_cpu_supports("f16c");
   return available;
 }
+#include "ivf_graph_kernels_avx512.h"
+#endif
+#if defined(__aarch64__)
+#include "ivf_graph_kernels_neon.h"
 #endif
 }  // namespace kernel_detail
 
@@ -563,15 +570,27 @@ inline const Kernels& kernels(TieredQKernel choice) {
   static const Kernels avx2{plane_rows_avx2, suffix_rows_avx2, plane_scores_avx2, l2_sq8_avx2, dot_u8_i16_avx2,
                             l2_sq8_pair_avx2, nibble_dot_avx2, l2_nibble_pair_avx2, l2_fp16_avx2, l2_f32_avx2,
                             tq_score_avx2};
+  static const Kernels avx512{plane_rows_avx2, suffix_rows_avx2, plane_scores_avx2, l2_sq8_avx512,
+                              dot_u8_i16_avx512, l2_sq8_pair_avx512, nibble_dot_avx2, l2_nibble_pair_avx2,
+                              l2_fp16_avx512, l2_f32_avx512, tq_score_avx2};
+  if (choice == TieredQKernel::avx512) {
+    if (!avx512_available()) throw std::invalid_argument("IVFGraphIndex: this CPU lacks AVX-512F/BW, AVX2, FMA or F16C");
+    return avx512;
+  }
   if (choice == TieredQKernel::avx2) {
     if (!avx2_available()) throw std::invalid_argument("IVFGraphIndex: this CPU lacks AVX2, FMA or F16C");
     return avx2;
   }
-  if (choice == TieredQKernel::automatic) return avx2_available() ? avx2 : scalar;
+  if (choice == TieredQKernel::automatic) return avx512_available() ? avx512 : avx2_available() ? avx2 : scalar;
+#elif defined(__aarch64__)
+  static const Kernels neon{plane_rows_neon, suffix_rows_neon, plane_scores_neon, l2_sq8_neon, dot_u8_i16_neon,
+                            l2_sq8_pair_neon, nibble_dot_neon, l2_nibble_pair_neon, l2_fp16_neon, l2_f32_neon,
+                            tq_score_neon};
+  if (choice == TieredQKernel::automatic || choice == TieredQKernel::neon) return neon;
 #else
   if (choice == TieredQKernel::automatic) return scalar;
 #endif
   if (choice == TieredQKernel::scalar) return scalar;
-  throw std::invalid_argument("IVFGraphIndex: kernel must be automatic, scalar or avx2");
+  throw std::invalid_argument("IVFGraphIndex: kernel must be automatic, scalar, avx2, avx512 or neon");
 }
 }  // namespace tq::ivf_graph

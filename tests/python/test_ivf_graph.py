@@ -1,4 +1,6 @@
 """Tests for IVFGraphIndex, including the TieredQ final refinement stage."""
+import platform
+
 import numpy as np
 import pytest
 
@@ -97,3 +99,14 @@ def test_ivf_graph_tieredq_validation():
         IVFGraphIndex.build(rows, final="tieredq", final_metric="bad")
     with pytest.raises(ValueError):
         IVFGraphIndex.build(rows, final="tieredq", final_code_bits=64 * 8 + 1)
+
+
+def test_neon_kernel_selection():
+    if platform.machine().lower() not in {"arm64", "aarch64"}:
+        pytest.skip("NEON is available on AArch64")
+    rows, queries = clustered_split(1000, 8, 128, seed=82)
+    index = IVFGraphIndex.build(rows)
+    scalar_scores, scalar_ids = index.search(queries, k=10, effort=2.0, kernel="scalar")
+    neon_scores, neon_ids = index.search(queries, k=10, effort=2.0, kernel="neon")
+    np.testing.assert_array_equal(neon_ids, scalar_ids)
+    np.testing.assert_allclose(neon_scores, scalar_scores, rtol=1e-4, atol=1e-4)

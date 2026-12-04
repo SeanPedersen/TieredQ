@@ -12,6 +12,8 @@
 #endif
 
 extern "C" {
+void dgemm_(const char*,const char*,const int*,const int*,const int*,const double*,const double*,const int*,const double*,
+            const int*,const double*,double*,const int*);
 void dsyevd_(const char*,const char*,const int*,double*,const int*,double*,double*,const int*,int*,const int*,int*);
 void ssyevd_(const char*,const char*,const int*,float*,const int*,float*,float*,const int*,int*,const int*,int*);
 void dgeqrf_(const int*,const int*,double*,const int*,double*,double*,const int*,int*);
@@ -32,6 +34,7 @@ class TrainingLinalg {
   decltype(&dsyrk_) syrk=&dsyrk_;
   decltype(&ssyrk_) syrk_f32=&ssyrk_;
   decltype(&sgemm_) gemm=&sgemm_;
+  decltype(&dgemm_) covariance_gemm=&dgemm_;
 
   std::vector<double> covariance(const std::vector<double>& residual,const std::vector<double>& mean,
                                  int dimensions,int rows,StageProfile& profile) const {
@@ -61,6 +64,28 @@ class TrainingLinalg {
       const int n=int(std::min(chunk_rows,rows-r0));
       fill(r0,size_t(n),chunk.data());
       syrk(&lower,&normal,&dimensions,&n,&alpha,chunk.data(),&dimensions,&one,result.data(),&dimensions);
+    }
+    return result;
+  }
+
+  // Each worker accumulates a disjoint lower-triangular tile with single-threaded BLAS.
+  template<class Fill> std::vector<double> covariance_parallel(int dimensions,size_t rows,Fill fill) const {
+    constexpr size_t chunk_rows=1024, tile_dimensions=128;
+    std::vector<double> result(size_t(dimensions)*dimensions,0),chunk(std::min(rows,chunk_rows)*dimensions);
+    const char normal='N',transpose='T'; const double alpha=1.0/double(rows-1),one=1;
+    const size_t tiles=(size_t(dimensions)+tile_dimensions-1)/tile_dimensions;
+    for (size_t r0=0;r0<rows;r0+=chunk_rows) {
+      const int n=int(std::min(chunk_rows,rows-r0));
+      fill(r0,size_t(n),chunk.data());
+#pragma omp parallel for schedule(dynamic)
+      for (size_t task=0;task<tiles*tiles;++task) {
+        const size_t row=(task%tiles)*tile_dimensions,col=(task/tiles)*tile_dimensions;
+        if (row<col) continue;
+        const int height=int(std::min(tile_dimensions,size_t(dimensions)-row));
+        const int width=int(std::min(tile_dimensions,size_t(dimensions)-col));
+        covariance_gemm(&normal,&transpose,&height,&width,&n,&alpha,chunk.data()+row,&dimensions,
+                        chunk.data()+col,&dimensions,&one,result.data()+col*size_t(dimensions)+row,&dimensions);
+      }
     }
     return result;
   }
@@ -118,9 +143,10 @@ class TrainingLinalg {
       result.syrk=symbol<decltype(result.syrk)>(handle,"dsyrk_");
       result.syrk_f32=symbol<decltype(result.syrk_f32)>(handle,"ssyrk_");
       result.gemm=symbol<decltype(result.gemm)>(handle,"sgemm_");
+      result.covariance_gemm=reinterpret_cast<decltype(result.covariance_gemm)>(dlsym(handle,"dgemm_"));
     } catch (...) { dlclose(handle); throw; }
     if (selection=="all") return result;
-    if (selection!="covariance") { result.syrk=&dsyrk_; result.syrk_f32=&ssyrk_; }
+    if (selection!="covariance") { result.syrk=&dsyrk_; result.syrk_f32=&ssyrk_; result.covariance_gemm=&dgemm_; }
     if (selection!="eigen") { result.eigen=&dsyevd_; result.eigen_f32=&ssyevd_; }
     if (selection!="qr") { result.qr=&dgeqrf_; result.generate_q=&dorgqr_; }
     if (selection!="gemm") result.gemm=&sgemm_;

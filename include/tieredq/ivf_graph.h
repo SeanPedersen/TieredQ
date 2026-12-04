@@ -39,7 +39,7 @@ struct IVFGraphSearch {
   uint32_t expand_k = 16;     // neighbours per expanded result
   uint32_t expand_exact = 8;  // expanded neighbours scored by the final store per round
   uint32_t ef = 0;            // best-first graph search beam width (> 0 replaces fixed-hop expand when a graph exists)
-  TieredQKernel kernel = TieredQKernel::automatic;  // automatic, scalar or avx2 (AVX2 + FMA + F16C)
+  TieredQKernel kernel = TieredQKernel::automatic;  // automatic, scalar, avx2, avx512 or neon
 };
 
 struct IVFGraphConfig {
@@ -86,9 +86,10 @@ class IVFGraphIndex {
   ~IVFGraphIndex();
 
   // Widths at a search effort (1: the default; larger is slower and more accurate). With a graph, uses a compact
-  // scale-invariant 2-bit MSB seed (~1.5 sqrt(rows) * effort^0.25 rows) followed by a best-first RNG graph walk
-  // (beam ef = 32 * effort; on dimensions > pca_dims the walk runs on 4-bit PCA nav_q4 codes and reranks the top
-  // `rerank` candidates on the final store). Without a graph (graph_k == 0), uses pure two-level IVF. Derived from
+  // scale-invariant 2-bit MSB seed (~1.5 sqrt(rows) * effort^0.25 rows) followed by a best-first RNG graph walk.
+  // Its beam is normally 32 * effort; sparse cells with SQ8 or FP16 finals use more seeds and a narrower beam.
+  // On dimensions > pca_dims, the walk runs on 4-bit PCA nav_q4 codes and reranks the top `rerank` candidates on
+  // the final store. Without a graph (graph_k == 0), uses pure two-level IVF. Derived from
   // landmark-nomic-768 / DBpedia-1536 / SIFT-1M / GloVe-1.18M frontiers; recall is data dependent.
   IVFGraphSearch search_params(double effort = 1.0) const;
   // Results are rows x k, row-major: scores -|q - x|^2 from the final store, best first; slots past the found rows hold

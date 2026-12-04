@@ -4,6 +4,7 @@
 #include "tieredq_layout.h"
 #include "tieredq_encode.h"
 #include "tieredq_train_linalg.h"
+#include "tieredq_blas_threads.h"
 #include "tieredq_train_kmeans.h"
 #include "tieredq_train_stats.h"
 #include "tieredq_train_covariance.h"
@@ -279,6 +280,28 @@ void encoder_reductions() {
       if (!TieredQ::kernel_available(kernel)) rejects([&]{ordered_matrix(input.data(),rows,panels,actual.data(),kernel);});
   }
 }
+void parallel_covariance() {
+  using namespace tieredq_detail;
+  constexpr size_t dimensions=263, rows=1031;
+  const auto& linalg=TrainingLinalg::get();
+  if (!linalg.syrk || !linalg.covariance_gemm) return;
+  std::vector<double> input(rows*dimensions);
+  for (size_t row=0;row<rows;++row)
+    for (size_t col=0;col<dimensions;++col)
+      input[row*dimensions+col]=std::sin(double(row)*0.013+double(col)*0.071);
+  auto fill=[&](size_t first,size_t count,double* output) {
+    std::copy_n(input.data()+first*dimensions,count*dimensions,output);
+  };
+  const BlasThreads threads(1);
+  const auto reference=linalg.covariance_chunked(int(dimensions),rows,fill);
+  const auto actual=linalg.covariance_parallel(int(dimensions),rows,fill);
+  for (size_t col=0;col<dimensions;++col)
+    for (size_t row=col;row<dimensions;++row) {
+      const size_t index=col*dimensions+row;
+      require(std::abs(reference[index]-actual[index])<=1e-10*std::max(1.0,std::abs(reference[index])),
+              "parallel covariance differs from reference");
+    }
+}
 void grid_kernels() {
   using namespace tieredq_detail;
   // Every width up to the fine tiers' (#26): 9 ranks at 1 bit, 8 at each wider width.
@@ -347,6 +370,27 @@ void grid_kernels() {
       require(std::fabs(norms_f32[i]-ref_norms_f32[i])<=1e-4f*std::max(1.0f,std::fabs(ref_norms_f32[i])),"f32 grid norm parity");
     }
   }
+#if defined(__aarch64__)
+  for (unsigned bits : {3u, 4u}) {
+    const std::vector<TieredQTier> single_tier{{0,1,bits,0,0}};
+    const ScaleGridCodebooks books(levels,single_tier);
+    const float z=1.0f,weight=1.0f,square=1.0f;
+    const ScaleGridRowF32 row{&z,&weight,&square,&books,nullptr};
+    std::array<float,scale_grid_f32_lanes> scales{},scalar_dots{},scalar_norms{},neon_dots{},neon_norms{};
+    for (float threshold : books.thresholds_f32[bits]) {
+      scales[0]=std::nextafter(threshold,-INFINITY);
+      scales[1]=threshold;
+      scales[2]=std::nextafter(threshold,INFINITY);
+      scales[3]=scales[2];
+      scale_grid_terms_f32(single_tier,levels,row,scalar_dots.data(),scalar_norms.data(),TieredQKernel::scalar,scales.data(),3);
+      scale_grid_terms_f32(single_tier,levels,row,neon_dots.data(),neon_norms.data(),TieredQKernel::neon,scales.data(),3);
+      for (size_t i=0;i<3;++i) {
+        require(scalar_dots[i]==neon_dots[i],"NEON small-tier threshold dot");
+        require(scalar_norms[i]==neon_norms[i],"NEON small-tier threshold norm");
+      }
+    }
+  }
+#endif
 }
 void half_tests() {
   using namespace tieredq_detail;
@@ -559,7 +603,7 @@ void binary16_basis_equivalence() {
 }
 void tieredq_encoder_tests();
 void tieredq_model_tests(const std::string& prefix) {
-  half_tests(); encoder_boundaries(); encoder_reductions(); grid_kernels(); tieredq_encoder_tests();
+  half_tests(); encoder_boundaries(); encoder_reductions(); grid_kernels(); parallel_covariance(); tieredq_encoder_tests();
   parity(prefix+".model",7,1); parity(prefix+".model",16,4); parity(prefix+".model",65,2);
   for (unsigned bits:{3u,5u,6u,7u,8u}) parity(prefix+".model",16,bits);
   grouped_scan(); wide_dims_cap(); lazy_encoder(); binary16_basis_equivalence();

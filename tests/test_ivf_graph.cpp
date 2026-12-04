@@ -1,15 +1,17 @@
 // IVFGraphIndex: on clustered data it reaches high recall@10 against brute force with SQ8 and FP16 finals, with
 // and without a graph, with the projected rows held as fp32 / fp16 or re-projected per stage, and below 128 input dims
-// (zero-padded PCA); scores are minus the final store's squared distances; the scalar and AVX2 kernels agree;
+// (zero-padded PCA); scores are minus the final store's squared distances; the scalar and native kernels agree;
 // serialization round-trips bit for bit and rejects corruption; short results are padded; builds are deterministic
 // on both build paths; invalid configs and search widths are rejected.
 #include "tieredq/ivf_graph.h"
+#include "../src/ivf_graph_kernels.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -114,6 +116,67 @@ void recall_and_scores() {
       check_recall_and_scores(projections, final_stage);
 }
 
+bool graph_kernel_available(TieredQKernel kernel) {
+  try {
+    tq::ivf_graph::kernels(kernel);
+    return true;
+  } catch (const std::invalid_argument&) {
+    return false;
+  }
+}
+
+void kernel_primitives_agree() {
+  using namespace tq::ivf_graph;
+  std::mt19937 random(17);
+  constexpr size_t max_dims = 257, blocks = 2, count = 9;
+  constexpr size_t suffix_bytes = plane_bytes + blocks * block_dims / 2;
+  std::vector<int8_t> weights(plane_dims + blocks * block_dims);
+  std::vector<int16_t> wide_weights(max_dims);
+  std::vector<uint8_t> codes(max_dims), other(max_dims), rows(count * suffix_bytes);
+  std::vector<float> query(max_dims), step(max_dims), other_float(max_dims), terms(2 * count);
+  for (auto& value : weights) value = int8_t(int(random() % 255) - 127);
+  for (auto& value : wide_weights) value = int16_t(int(random() % 2049) - 1024);
+  for (auto* values : {&codes, &other, &rows}) for (auto& value : *values) value = uint8_t(random());
+  for (auto* values : {&query, &step, &other_float, &terms})
+    for (auto& value : *values) value = float(int(random() % 2001) - 1000) / 1000.0f;
+  std::vector<uint16_t> half(max_dims);
+  for (size_t i = 0; i < max_dims; ++i) half[i] = tieredq_detail::half_encode(other_float[i]);
+  std::vector<uint32_t> indices{8, 1, 7, 2, 6, 3, 5, 4, 0};
+  const auto& reference = kernels(TieredQKernel::scalar);
+  for (auto choice : {TieredQKernel::automatic, TieredQKernel::avx2, TieredQKernel::avx512, TieredQKernel::neon}) {
+    if (!graph_kernel_available(choice)) continue;
+    const auto& actual = kernels(choice);
+    std::vector<int32_t> expected(count), got(count);
+    reference.plane_rows(weights.data(), rows.data(), suffix_bytes, indices.data(), count, expected.data());
+    actual.plane_rows(weights.data(), rows.data(), suffix_bytes, indices.data(), count, got.data());
+    require(expected == got, "plane kernel differs from scalar");
+    std::vector<float> expected_scores(count), actual_scores(count);
+    reference.plane_scores(weights.data(), rows.data(), count, terms.data(), 0.3f, 0.7f, 0.2f,
+                           expected.data(), expected_scores.data());
+    actual.plane_scores(weights.data(), rows.data(), count, terms.data(), 0.3f, 0.7f, 0.2f,
+                        got.data(), actual_scores.data());
+    require(expected == got, "plane score dots differ");
+    for (size_t i = 0; i < count; ++i)
+      require(std::abs(expected_scores[i] - actual_scores[i]) < 1e-3f, "plane scores differ");
+    reference.suffix_rows(weights.data(), blocks, rows.data(), suffix_bytes, indices.data(), count, expected.data());
+    actual.suffix_rows(weights.data(), blocks, rows.data(), suffix_bytes, indices.data(), count, got.data());
+    require(expected == got, "suffix kernel differs from scalar");
+    require(reference.nibble_dot(weights.data(), blocks, codes.data()) == actual.nibble_dot(weights.data(), blocks, codes.data()),
+            "nibble kernel differs from scalar");
+    auto near = [](float a, float b) { return std::abs(a - b) <= 1e-4f * std::max(1.0f, std::abs(a)); };
+    require(near(reference.l2_nibble_pair(step.data(), blocks, codes.data(), other.data()),
+                 actual.l2_nibble_pair(step.data(), blocks, codes.data(), other.data())), "nibble distance differs");
+    for (size_t dims : {size_t(1), size_t(7), size_t(16), size_t(31), size_t(32), size_t(127), max_dims}) {
+      require(reference.dot_u8_i16(wide_weights.data(), codes.data(), dims) == actual.dot_u8_i16(wide_weights.data(), codes.data(), dims),
+              "integer dot differs");
+      require(near(reference.l2_sq8(query.data(), step.data(), codes.data(), dims), actual.l2_sq8(query.data(), step.data(), codes.data(), dims)), "sq8 distance differs");
+      require(near(reference.l2_sq8_pair(step.data(), codes.data(), other.data(), dims), actual.l2_sq8_pair(step.data(), codes.data(), other.data(), dims)), "sq8 pair differs");
+      require(near(reference.l2_fp16(query.data(), half.data(), dims), actual.l2_fp16(query.data(), half.data(), dims)), "fp16 distance differs");
+      require(near(reference.l2_f32(query.data(), other_float.data(), dims), actual.l2_f32(query.data(), other_float.data(), dims)), "float distance differs");
+    }
+  }
+}
+
 void kernels_agree() {
   constexpr size_t dims = 128, rows = 3000, queries = 50;
   const auto data = clustered_rows(rows, dims, 3), query = clustered_rows(queries, dims, 4);
@@ -123,15 +186,18 @@ void kernels_agree() {
   auto params = index.search_params(2.0);
   params.kernel = TieredQKernel::scalar;
   const auto scalar = run(index, query, params);
-  params.kernel = TieredQKernel::automatic;
-  const auto fast = run(index, query, params);
-  size_t same = 0;
-  for (size_t i = 0; i < scalar.ids.size(); ++i) {
-    same += scalar.ids[i] == fast.ids[i];
-    require(std::abs(scalar.scores[i] - fast.scores[i]) <= 1e-3f * std::max(1.0f, std::abs(scalar.scores[i])),
-            "kernels score alike");
+  for (auto kernel : {TieredQKernel::automatic, TieredQKernel::avx2, TieredQKernel::avx512, TieredQKernel::neon}) {
+    if (!graph_kernel_available(kernel)) continue;
+    params.kernel = kernel;
+    const auto fast = run(index, query, params);
+    size_t same = 0;
+    for (size_t i = 0; i < scalar.ids.size(); ++i) {
+      same += scalar.ids[i] == fast.ids[i];
+      require(std::abs(scalar.scores[i] - fast.scores[i]) <= 1e-3f * std::max(1.0f, std::abs(scalar.scores[i])),
+              "kernels score alike");
+    }
+    require(same >= scalar.ids.size() * 99 / 100, "kernels rank alike");
   }
-  require(same >= scalar.ids.size() * 99 / 100, "kernels rank alike");
 }
 
 void low_dims_without_graph() {
@@ -360,7 +426,7 @@ void tieredq_kernels_parity_and_validation() {
   const auto data = normalize_rows(clustered_rows(rows, dims, 41), dims);
   const auto query = normalize_rows(clustered_rows(queries, dims, 42), dims);
 
-  // Exercise 1, 2, 4, and 6 bits/dim so all AVX2 bit-width paths (<=3, 4, 5, >=6 and tail) match scalar.
+  // Exercise multiple TieredQ code widths and compare each available scoring backend with scalar.
   for (const uint32_t bpd : {1u, 2u, 4u, 6u}) {
     IVFGraphConfig config;
     config.dimensions = dims;
@@ -371,15 +437,18 @@ void tieredq_kernels_parity_and_validation() {
     auto params = index.search_params(2.0);
     params.kernel = TieredQKernel::scalar;
     const auto scalar = run(index, query, params);
-    params.kernel = TieredQKernel::automatic;
-    const auto fast = run(index, query, params);
-    size_t same = 0;
-    for (size_t i = 0; i < scalar.ids.size(); ++i) {
-      same += scalar.ids[i] == fast.ids[i];
-      require(std::abs(scalar.scores[i] - fast.scores[i]) <= 1e-3f * std::max(1.0f, std::abs(scalar.scores[i])),
-              "tieredq scalar/avx2 scores match");
+    for (auto kernel : {TieredQKernel::automatic, TieredQKernel::avx2, TieredQKernel::avx512, TieredQKernel::neon}) {
+      if (!graph_kernel_available(kernel)) continue;
+      params.kernel = kernel;
+      const auto fast = run(index, query, params);
+      size_t same = 0;
+      for (size_t i = 0; i < scalar.ids.size(); ++i) {
+        same += scalar.ids[i] == fast.ids[i];
+        require(std::abs(scalar.scores[i] - fast.scores[i]) <= 1e-3f * std::max(1.0f, std::abs(scalar.scores[i])),
+                "tieredq kernel scores match");
+      }
+      require(same >= scalar.ids.size() * 99 / 100, "tieredq kernel ranks match");
     }
-    require(same >= scalar.ids.size() * 99 / 100, "tieredq scalar/avx2 ranks match");
   }
 
   // Small dataset (< 512 rows) clamps codec centroids and works; invalid configs rejected.
@@ -406,10 +475,16 @@ void tieredq_kernels_parity_and_validation() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
-    recall_and_scores();
+    kernel_primitives_agree();
     kernels_agree();
+    if (argc == 2 && std::string(argv[1]) == "--kernels-only") {
+      tieredq_kernels_parity_and_validation();
+      std::cout << "ivf_graph kernels: ok\n";
+      return 0;
+    }
+    recall_and_scores();
     low_dims_without_graph();
     high_dims_nav_walk();
     serialization_and_determinism();

@@ -10,6 +10,9 @@
 #include <dlfcn.h>
 #endif
 
+extern "C" void sgemm_(const char*,const char*,const int*,const int*,const int*,const float*,const float*,const int*,
+                       const float*,const int*,const float*,float*,const int*);
+
 namespace tq::tieredq_detail {
 // Thread cap for the calling thread's multi-threaded BLAS calls, set per index call from its config (0: unset).
 inline int& blas_thread_cap() {
@@ -58,6 +61,10 @@ class BlasThreads {
   ~BlasThreads() { if (set_) set_(previous_); }
   BlasThreads(const BlasThreads&)=delete;
   BlasThreads& operator=(const BlasThreads&)=delete;
+  static bool can_limit() {
+    const auto& api=openblas();
+    return api.set && api.get;
+  }
  private:
   struct OpenBlasApi { void (*set)(int)=nullptr; int (*get)()=nullptr; };
   // Resolved once: per-query GEMMs construct a BlasThreads on every search call.
@@ -65,8 +72,14 @@ class BlasThreads {
     static const OpenBlasApi api=[] {
       OpenBlasApi found;
 #if defined(__unix__) || defined(__APPLE__)
-      found.set=reinterpret_cast<void(*)(int)>(dlsym(RTLD_DEFAULT,"openblas_set_num_threads"));
-      found.get=reinterpret_cast<int(*)()>(dlsym(RTLD_DEFAULT,"openblas_get_num_threads"));
+      Dl_info info{};
+      void* library=nullptr;
+      if (dladdr(reinterpret_cast<const void*>(&sgemm_),&info) && info.dli_fname)
+        library=dlopen(info.dli_fname,RTLD_LAZY|RTLD_LOCAL);
+      void* scope=library ? library : RTLD_DEFAULT;
+      found.set=reinterpret_cast<void(*)(int)>(dlsym(scope,"openblas_set_num_threads"));
+      found.get=reinterpret_cast<int(*)()>(dlsym(scope,"openblas_get_num_threads"));
+      if (library) dlclose(library);
 #endif
       return found;
     }();

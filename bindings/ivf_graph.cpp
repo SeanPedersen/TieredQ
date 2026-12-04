@@ -36,7 +36,9 @@ tq::TieredQKernel parse_kernel(const std::string& name) {
   if (name == "automatic") return tq::TieredQKernel::automatic;
   if (name == "scalar") return tq::TieredQKernel::scalar;
   if (name == "avx2") return tq::TieredQKernel::avx2;
-  throw std::invalid_argument("kernel must be 'automatic', 'scalar' or 'avx2'");
+  if (name == "avx512") return tq::TieredQKernel::avx512;
+  if (name == "neon") return tq::TieredQKernel::neon;
+  throw std::invalid_argument("kernel must be 'automatic', 'scalar', 'avx2', 'avx512' or 'neon'");
 }
 nb::dict params_dict(const tq::IVFGraphSearch& p) {
   nb::dict out;

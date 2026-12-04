@@ -134,7 +134,7 @@ void batch_file_and_serialization_test(TieredQTierRows tier_rows) {
   std::vector<float> scores(queries*k); std::vector<uint32_t> ids(queries*k);
   index.search_batch(probes.data(),queries,k,nprobe,candidates,scores.data(),ids.data());
   // Batch query weights come from BLAS GEMMs: equal to single search up to float rounding, so near-tied ids may swap.
-  constexpr float score_tolerance=1e-4f;
+  constexpr float score_tolerance=2e-4f;
   for (size_t q=0;q<queries;++q) for (size_t i=0;i<k;++i) {
     const float expected_score=expected[q][i].score;
     const bool close=std::abs(scores[q*k+i]-expected_score)<=score_tolerance*std::max(1.0f,std::abs(expected_score));

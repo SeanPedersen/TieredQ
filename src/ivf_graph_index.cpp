@@ -108,6 +108,14 @@ IVFGraphSearch IVFGraphIndex::search_params(double effort) const {
     }
     p.hops = 0;
     p.ef = scaled(32.0 * effort);
+    // Sparse cells benefit from a broader set of seeds more than from expanding a wider graph beam.
+    constexpr double sparse_cell_rows = 4.0;
+    constexpr double sparse_seed_fraction = 0.75;
+    constexpr uint32_t sparse_beam_divisor = 2;
+    if (!state_->has_nav() && state_->config.final_stage != IVFGraphFinal::tieredq && avg_cell < sparse_cell_rows) {
+      p.rerank = std::max(p.rerank, scaled(sparse_seed_fraction * p.ef));
+      p.ef = std::max(1u, p.ef / sparse_beam_divisor);
+    }
     return p;
   }
   // Pure IVF path (graph_k == 0): up to effort 2 lists and cells grow together; above it fine_cells grows linearly.

@@ -484,8 +484,17 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
     }
   }
   const bool spectral_stats=!std::getenv("TQ_REFERENCE_STATS");
+  bool use_parallel_fp64_pca=false;
+#ifdef TQ_X86
+  // Wide AVX-512 builds with at least eight workers use FP64 PCA for a more accurate basis.
+  constexpr int parallel_fp64_min_dimensions=512;
+  constexpr int parallel_fp64_min_workers=8;
+  use_parallel_fp64_pca=linalg.syrk && linalg.eigen && __builtin_cpu_supports("avx512f") &&
+                        d>=parallel_fp64_min_dimensions && !omp_in_parallel() &&
+                        omp_get_max_threads()>=parallel_fp64_min_workers;
+#endif
   const bool use_fp32_pca=spectral_stats && linalg.syrk_f32 && linalg.eigen_f32 && d>256 && rows>=4096 &&
-                          !std::getenv("TQ_TRAIN_DUMP");
+                          !std::getenv("TQ_TRAIN_DUMP") && !use_parallel_fp64_pca;
   std::vector<double> residual,mean,cov;
   std::vector<float> cov_f32;
   if (k>1) nearest_centroids(active_sample,rows,d,centroids,k,ids.data());
@@ -539,13 +548,20 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
         for (size_t j=0;j<width;++j) mean[begin+j]=sums[j]/double(rows);
       }
       profile.mark("residual");
-      cov=linalg.covariance_chunked(d,rows,[&](size_t r0,size_t cn,double* out) {
+      const bool parallel_covariance=use_parallel_fp64_pca && tieredq_detail::BlasThreads::can_limit() &&
+                                     linalg.covariance_gemm==&dgemm_;
+      const tieredq_detail::BlasThreads blas_threads(parallel_covariance ? 1 : tieredq_detail::query_blas_threads());
+      auto fill=[&](size_t r0,size_t cn,double* out) {
 #pragma omp parallel for schedule(static) if(!omp_in_parallel())
         for (size_t i=0;i<cn;++i) {
           const float* cen=centroids.data()+size_t(ids[r0+i])*size_t(d);
           for (int j=0;j<d;++j) out[i*size_t(d)+size_t(j)]=(double(value(r0+i,size_t(j)))-cen[j])-mean[j];
         }
-      });
+      };
+      if (parallel_covariance)
+        cov=linalg.covariance_parallel(d,rows,fill);
+      else
+        cov=linalg.covariance_chunked(d,rows,fill);
     });
   } else {
     // Spectral stats only need centered rows; recomputing differences per chunk avoids any rows x d copy.
@@ -572,7 +588,17 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   profile.mark("covariance");
   std::vector<double> eigenvalues(d);
   const char lower='L', vectors='V';
+#if defined(__aarch64__)
+  // The float covariance is inexpensive on ARM; a double eigensolve preserves the quality of the PCA basis.
   if (use_fp32_pca) {
+    cov.assign(cov_f32.begin(), cov_f32.end());
+    std::vector<float>().swap(cov_f32);
+  }
+  const bool use_fp32_eigen=false;
+#else
+  const bool use_fp32_eigen=use_fp32_pca;
+#endif
+  if (use_fp32_eigen) {
     std::vector<float> evals_f32(d);
     int lwork=-1,liwork=-1,info=0,iquery=0; float fquery=0;
     const tieredq_detail::BlasThreads blas_threads;
@@ -585,6 +611,7 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   } else {
     tieredq_detail::dump_training_stage("covariance.f64",cov);
     int lwork=-1,liwork=-1,info,iquery; double query;
+    const tieredq_detail::BlasThreads blas_threads(tieredq_detail::query_blas_threads());
     linalg.eigen(&vectors,&lower,&d,cov.data(),&d,eigenvalues.data(),&query,&lwork,&iquery,&liwork,&info);
     if (info) bad("PCA workspace failed"); lwork=int(query); liwork=iquery;
     std::vector<double> work(lwork); std::vector<int> iwork(liwork);
@@ -685,7 +712,7 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   const int m=int(ranks.size());
   std::vector<float> pca_basis(product(d,m));
   std::vector<std::vector<float>> rotations(c.tiers_.size());
-  if (use_fp32_pca) {
+  if (use_fp32_eigen) {
     for (int j=0;j<d;++j) for (int r=0;r<m;++r) pca_basis[size_t(j)*m+r]=cov_f32[size_t(d-1-ranks[r])*d+j];
   } else {
     for (int j=0;j<d;++j) for (int r=0;r<m;++r) pca_basis[size_t(j)*m+r]=float(cov[size_t(d-1-ranks[r])*d+j]);
