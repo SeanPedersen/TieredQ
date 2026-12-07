@@ -13,6 +13,31 @@ Core algorithm:
 
 ![Recall@10 versus serialized bits per original dimension for TieredQ, RaBitQ and Qdrant TQ+ across six datasets](benchmark/results/issue4-current-20261105/recall-storage.png)
 
+### Build time at equal recall
+
+TieredQ's bit budget is tuned to match each reference's Recall@10 at 1, 2 and 4 bits/dim (mean of 3 seeds). Build time = training + encoding + packing (seed 0, 8 codec threads, i9-7980XE). Faster build per pair in **bold**. Source: [`equal-recall.csv`](benchmark/results/issue4-current-20261105/equal-recall.csv) and [`all-timing.csv`](benchmark/results/issue4-current-20261105/all-timing.csv).
+
+| Dataset | Ref bits/dim | R@10 target (RaBitQ / TQ+) | RaBitQ | TieredQ @ RaBitQ R@10 | TQ+ | TieredQ @ TQ+ R@10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SIFT1M | 1 | 0.250 / 0.269 | **0.11s** | 0.83s | 2.69s | **0.87s** |
+| SIFT1M | 2 | 0.548 / 0.561 | 1.54s | **0.92s** | 3.42s | **0.93s** |
+| SIFT1M | 4 | 0.845 / 0.853 | 2.71s | **1.39s** | 4.40s | **1.44s** |
+| GloVe-200 1M | 1 | 0.406 / 0.356 | **0.19s** | 1.84s | 4.20s | **1.63s** |
+| GloVe-200 1M | 2 | 0.653 / 0.623 | 3.40s | **2.16s** | 5.25s | **2.08s** |
+| GloVe-200 1M | 4 | 0.881 / 0.882 | 5.86s | **3.58s** | 6.67s | **3.61s** |
+| Gemini-768 99K | 1 | 0.722 / 0.698 | **0.06s** | 1.14s | 1.64s | **1.11s** |
+| Gemini-768 99K | 2 | 0.855 / 0.840 | **1.13s** | 1.30s | 2.03s | **1.29s** |
+| Gemini-768 99K | 4 | 0.952 / 0.952 | **1.94s** | 2.00s | 2.64s | **1.96s** |
+| OpenAI-1536 100K | 1 | 0.814 / 0.814 | **0.11s** | 1.97s | 3.23s | **1.97s** |
+| OpenAI-1536 100K | 2 | 0.901 / 0.905 | 2.45s | **2.29s** | 4.14s | **2.48s** |
+| OpenAI-1536 100K | 4 | 0.967 / 0.972 | **4.22s** | 4.33s | 5.40s | **4.64s** |
+| OpenAI-1536 1M | 1 | 0.830 / 0.827 | **0.97s** | 8.28s | 30.4s | **8.01s** |
+| OpenAI-1536 1M | 2 | 0.910 / 0.910 | 24.5s | **12.8s** | 39.4s | **12.8s** |
+| OpenAI-1536 1M | 4 | 0.970 / 0.972 | 41.5s | **29.2s** | 50.5s | **30.4s** |
+| MS MARCO-1M | 1 | 0.762 / 0.755 | **0.75s** | 5.61s | 21.1s | **5.59s** |
+| MS MARCO-1M | 2 | 0.873 / 0.872 | 15.7s | **7.74s** | 26.2s | **7.74s** |
+| MS MARCO-1M | 4 | 0.957 / 0.962 | 26.8s | **15.6s** | 33.5s | **16.4s** |
+
 ## Install
 
 Install [TieredQ from PyPI](https://pypi.org/project/tieredq/):
