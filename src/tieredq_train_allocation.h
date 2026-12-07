@@ -96,9 +96,20 @@ inline Allocation additive_wide_allocation(const AllocationModel& model,uint32_t
 }
 // Default power of the variance weights (see TieredQ::train) at code_bits over dimensions model ranks: 1.5 from
 // 1 bit per dimension up (#9), falling linearly to 1 (MSE) at 0.5 bits per dimension and below (#22).
-inline double default_allocation_power(uint32_t code_bits,uint32_t dimensions) {
+// From 1.5 bits per dimension, offset-dominated rows (RowShape, #76) keep MSE weights up to 2 bits per dimension, then
+// flatten them to 0.5 at 4 bits per dimension and above: their queries weight low-variance ranks about as much as
+// high-variance ones. Over 3 seeds on VIBE llama-128-ip / yi-128-ip that gained recall@10 on every seed at 1.5, 2, 3
+// and 4 bits (+3.2 / +0.7 pt at 1.5, +24 / +10 pt at 4); at 1 and 1.25 bits the effect was noise of either sign, so
+// the default below 1.5 bits is unchanged.
+inline double default_allocation_power(uint32_t code_bits,uint32_t dimensions,bool offset_dominated) {
+  const double rate=double(code_bits)/dimensions;
+  constexpr double offset_rule_from=1.5;
+  if (offset_dominated && rate>=offset_rule_from) {
+    constexpr double mse_power=1.0,flat_power=0.5,flatten_from=2.0,flatten_to=4.0;
+    return mse_power-(mse_power-flat_power)*std::clamp((rate-flatten_from)/(flatten_to-flatten_from),0.0,1.0);
+  }
   constexpr double flat_power=1.0,full_power=1.5,flat_below=0.5;
-  return flat_power+std::clamp(double(code_bits)/dimensions-flat_below,0.0,full_power-flat_power);
+  return flat_power+std::clamp(rate-flat_below,0.0,full_power-flat_power);
 }
 // Exact nibble-layout allocation of at most max_width bits per rank under padded storage <= limit_bits (#9), for
 // one distortion table shared by all ranks that is convex in the code width (error[3] is the additive codebook's). With G = 2 * limit_bits / 8 groups,

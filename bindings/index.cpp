@@ -175,7 +175,8 @@ void bind_index(nb::module_& module) {
            "allocation_power"_a = nb::none(), "exact_fast_scores"_a = false, "max_scan_bits"_a = 0, "fine_tiers"_a = true,
            "max_tier_bits"_a = 12, "scale_search_stride"_a = 1,
            "metric is 'ip', 'cosine' or 'l2' (scores are -squared distances); allocation_power overrides the\n"
-           "variance power bit allocation uses (default: 1.5 for ip/cosine, 1 for l2); exact_fast_scores trains\n"
+           "variance power bit allocation uses (default: 1.5 for ip/cosine, 1 to 0.5 from 1.5 bits/dim for ip on\n"
+           "offset rows of varying norm, 1 for l2); exact_fast_scores trains\n"
            "Lloyd-Max books scanned in exact FP32 instead of approximate byte tables: faster batch search at 6-8\n"
            "bits/dim, slower single queries.\n"
            "max_scan_bits caps the bits per coordinate the scan reads (0: automatic, at most 8). fine_tiers lets fast\n"

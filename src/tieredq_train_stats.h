@@ -4,12 +4,55 @@
 #include <array>
 #include <cmath>
 #include <vector>
+#include <omp.h>
 #include <utility>
 #include "tieredq/tieredq.h"
 #include "tieredq_encode_float.h"
 #include "tieredq_train_rows.h"
 
 namespace tq::tieredq_detail {
+// Norm spread and shared offset of the training rows. Rows that vary in norm and sit on a large common offset (raw
+// inner-product sets such as VIBE llama-128-ip and yi-128-ip at 0.84 and 0.78, #76) have queries that need not follow
+// the data, which the inner-product allocation power assumes. Unit-norm rows never qualify, even with a large offset
+// (arXiv-nomic 0.55, Gemini 0.47), and the offset bound keeps a margin above those.
+struct RowShape {
+  double norm_cv=0;         // standard deviation of row norms over their mean
+  double shared_offset=0;   // |E[x]|^2 / E[|x|^2]
+  bool offset_dominated() const {
+    constexpr double min_norm_cv=0.01,min_shared_offset=0.7;
+    return norm_cv>min_norm_cv && shared_offset>min_shared_offset;
+  }
+};
+inline RowShape row_shape(const TrainingRows& sample,size_t rows,size_t dimensions) {
+  if (!rows) return {};
+  std::vector<double> mean(dimensions,0.0);
+  double norm_sum=0,energy_sum=0;
+  sample.visit([&](auto value) {
+#pragma omp parallel if(rows*dimensions>=65536 && !omp_in_parallel())
+    {
+      std::vector<double> local(dimensions,0.0);
+      double local_norms=0,local_energy=0;
+#pragma omp for schedule(static) nowait
+      for (size_t i=0;i<rows;++i) {
+        double square=0;
+        for (size_t j=0;j<dimensions;++j) { const double v=value(i,j); local[j]+=v; square+=v*v; }
+        local_norms+=std::sqrt(square); local_energy+=square;
+      }
+#pragma omp critical(tieredq_row_shape)
+      {
+        for (size_t j=0;j<dimensions;++j) mean[j]+=local[j];
+        norm_sum+=local_norms; energy_sum+=local_energy;
+      }
+    }
+  });
+  const double average_norm=norm_sum/double(rows),energy=energy_sum/double(rows);
+  double offset=0;
+  for (double m:mean) offset+=(m/double(rows))*(m/double(rows));
+  RowShape shape;
+  if (average_norm>0) shape.norm_cv=std::sqrt(std::max(0.0,energy-average_norm*average_norm))/average_norm;
+  if (energy>0) shape.shared_offset=offset/energy;
+  return shape;
+}
 inline std::pair<float,float> projected_distribution(double average,double variance) {
   constexpr float sigma_floor=1e-9f;
   return {float(average),float(std::sqrt(std::max(0.0,variance)))+sigma_floor};

@@ -1,6 +1,8 @@
 // Native metrics: L2 scores estimate negative squared distances and rank like exact L2, cosine is scale invariant,
-// every search path and persistence agree, decode inverts the lift, and the allocation power follows the metric.
+// every search path and persistence agree, decode inverts the lift, and the allocation power follows the metric and,
+// for inner product, the rows' shape.
 #include "tieredq/tieredq.h"
+#include "tieredq_train_stats.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -16,18 +18,19 @@ using namespace tq;
 void require(bool condition,const char* message) { if (!condition) throw std::runtime_error(message); }
 constexpr uint32_t dimensions=24,centroids=8;
 constexpr size_t rows=1500,queries=20,k=10,min_overlap=8;
+constexpr float shared_offset=2.0f,dominant_offset=3.0f; // shares of row energy ~0.73 and ~0.86
 // Offset, anisotropic rows with varied norms, so L2, inner-product and cosine rankings differ.
-std::vector<float> rows_with_norms(size_t count,uint32_t seed) {
+std::vector<float> rows_with_norms(size_t count,uint32_t seed,float offset=shared_offset) {
   std::mt19937 random(seed); std::normal_distribution<float> normal; std::uniform_real_distribution<float> norm(0.2f,3.0f);
   std::vector<float> data(count*dimensions);
   for (size_t i=0;i<count;++i) {
     const float scale=norm(random);
-    for (uint32_t j=0;j<dimensions;++j) data[i*dimensions+j]=2.0f+scale*normal(random)*std::exp(-float(j)/dimensions);
+    for (uint32_t j=0;j<dimensions;++j) data[i*dimensions+j]=offset+scale*normal(random)*std::exp(-float(j)/dimensions);
   }
   return data;
 }
-TieredQ train(TieredQMetric metric,uint32_t bits_per_dim,TieredQIndexMode mode,double power=0) {
-  const auto sample=rows_with_norms(rows,3);
+TieredQ train(TieredQMetric metric,uint32_t bits_per_dim,TieredQIndexMode mode,double power=0,float offset=shared_offset) {
+  const auto sample=rows_with_norms(rows,3,offset);
   auto config=TieredQConfig::target_code_bits(dimensions,dimensions*bits_per_dim);
   config.num_centroids=centroids; config.metric=metric; config.target_mode=mode; config.allocation_power=power;
   return TieredQ::train(config,sample.data(),rows,7);
@@ -171,19 +174,19 @@ void cosine_training_test() {
           "cosine training differs from inner-product training on normalized rows");
 }
 // The default power follows the metric in both modes (1 for L2, 1.5 otherwise from 1 bit per dimension up, lower
-// below it); inner-product models keep format 3.
+// below it) on rows without a shared offset; inner-product models keep format 3.
 void power_and_format_test() {
   require(train(TieredQMetric::l2,2,TieredQIndexMode::fast).model_id()==train(TieredQMetric::l2,2,TieredQIndexMode::fast,1.0).model_id(),
           "L2 fast default is not power 1");
-  require(train(TieredQMetric::inner_product,2,TieredQIndexMode::fast).model_id()==
-          train(TieredQMetric::inner_product,2,TieredQIndexMode::fast,1.5).model_id(),"inner-product fast default is not power 1.5");
-  require(train(TieredQMetric::inner_product,2,TieredQIndexMode::full).model_id()==
-          train(TieredQMetric::inner_product,2,TieredQIndexMode::full,1.5).model_id(),"full inner-product default is not power 1.5");
+  require(train(TieredQMetric::inner_product,2,TieredQIndexMode::fast,0,0).model_id()==
+          train(TieredQMetric::inner_product,2,TieredQIndexMode::fast,1.5,0).model_id(),"inner-product fast default is not power 1.5");
+  require(train(TieredQMetric::inner_product,2,TieredQIndexMode::full,0,0).model_id()==
+          train(TieredQMetric::inner_product,2,TieredQIndexMode::full,1.5,0).model_id(),"full inner-product default is not power 1.5");
   require(train(TieredQMetric::l2,2,TieredQIndexMode::full).model_id()==
           train(TieredQMetric::l2,2,TieredQIndexMode::full,1.0).model_id(),"full L2 default is not power 1");
   // Below 1 bit per dimension the inner-product default falls to 1 at 0.5 bits per dimension (1.25 at 0.75).
   auto sub_bit=[](uint32_t code_bits,double power) {
-    const auto sample=rows_with_norms(rows,3);
+    const auto sample=rows_with_norms(rows,3,0);
     auto config=TieredQConfig::target_code_bits(dimensions,code_bits);
     config.num_centroids=centroids; config.allocation_power=power;
     return TieredQ::train(config,sample.data(),rows,7).model_id();
@@ -200,6 +203,30 @@ void power_and_format_test() {
     require(rejected,"invalid allocation power accepted");
   }
 }
+// Inner-product rows that vary in norm and share a large offset (#76) keep the default below 1.5 bits per dimension,
+// MSE weights from 1.5 to 2 and flatten them to 0.5 at 4; the same rows under cosine are unit-norm and keep 1.5.
+void offset_power_test() {
+  auto shape=[](float offset) {
+    const auto sample=rows_with_norms(rows,3,offset);
+    return tieredq_detail::row_shape(tieredq_detail::TrainingRows{sample.data(),dimensions},rows,dimensions);
+  };
+  require(shape(dominant_offset).offset_dominated(),"offset rows of varying norm are not offset-dominated");
+  require(!shape(0).offset_dominated(),"rows without an offset are offset-dominated");
+  const auto sample=rows_with_norms(rows,3,dominant_offset);
+  const auto unit=tieredq_detail::TrainingRows{sample.data(),dimensions}.normalized(rows);
+  require(!tieredq_detail::row_shape(unit,rows,dimensions).offset_dominated(),"unit-norm rows are offset-dominated");
+  auto inner=[](uint32_t bits_per_dim,double power) {
+    return train(TieredQMetric::inner_product,bits_per_dim,TieredQIndexMode::full,power,dominant_offset).model_id();
+  };
+  require(inner(4,0.5)!=inner(4,1.5),"power does not change the offset-row model");
+  require(inner(1,0)==inner(1,1.5),"offset-row default is not power 1.5 at 1 bit per dimension");
+  require(inner(2,0)==inner(2,1.0),"offset-row default is not power 1 at 2 bits per dimension");
+  require(inner(3,0)==inner(3,0.75),"offset-row default is not power 0.75 at 3 bits per dimension");
+  require(inner(4,0)==inner(4,0.5),"offset-row default is not power 0.5 at 4 bits per dimension");
+  require(train(TieredQMetric::cosine,2,TieredQIndexMode::full,0,dominant_offset).model_id()==
+          train(TieredQMetric::cosine,2,TieredQIndexMode::full,1.5,dominant_offset).model_id(),
+          "cosine default on offset rows is not 1.5");
+}
 } // namespace
 void tieredq_metric_tests() {
   l2_test();
@@ -208,5 +235,6 @@ void tieredq_metric_tests() {
   cosine_training_test();
   sampled_training_test();
   power_and_format_test();
+  offset_power_test();
   std::cout<<"PASS native metrics\n";
 }
