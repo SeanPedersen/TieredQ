@@ -330,7 +330,9 @@ void tieredq_low_dim() {
     require(index.config().final_stage == IVFGraphFinal::tieredq && index.config().final_code_bits == 4 * dims,
             "tieredq low-dim config");
     const auto res = run(index, query, index.search_params(4.0));
-    require(recall(res.ids, truth) >= 0.90, "tieredq low-dim L2 recall@10");
+    // Seeds 21-30 gave 0.884-0.914 on Clang/ARM and 0.892-0.913 on GCC/x86 (std::normal_distribution data differs by
+    // standard library); the bound sits below that spread so the test checks quality, not the seed.
+    require(recall(res.ids, truth) >= 0.87, "tieredq low-dim L2 recall@10");
     for (size_t i = 0; i < queries; ++i)
       for (size_t j = 0; j < k; ++j) {
         const float exact =
@@ -358,7 +360,8 @@ void tieredq_low_dim() {
     require(index.config().final_code_bits == 2 * dims && index.config().final_metric == metric,
             "tieredq default code_bits and metric");
     const auto res = run(index, unit_query, index.search_params(4.0));
-    require(recall(res.ids, unit_truth) >= 0.85, "tieredq low-dim cosine/ip recall@10");
+    // Seeds 21-30 gave 0.839-0.876 on both platforms; the bound sits below that spread.
+    require(recall(res.ids, unit_truth) >= 0.82, "tieredq low-dim cosine/ip recall@10");
     for (size_t i = 0; i < queries; ++i)
       for (size_t j = 0; j < k; ++j) {
         const float exact = squared_distance(unit_query.data() + i * dims,
