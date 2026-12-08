@@ -43,6 +43,12 @@ def assert_same(actual, expected):
         np.testing.assert_array_equal(left, right)
 
 
+def assert_matches_batch_row(single, batch, row):
+    """A one-query search may use different BLAS kernels than the batch (Accelerate does), so scores agree to ~1 ulp."""
+    np.testing.assert_array_equal(single[1], batch[1][row])
+    np.testing.assert_allclose(single[0], batch[0][row], rtol=1e-6)
+
+
 def recall(ids, vectors, queries):
     truth = np.argsort(-(queries @ vectors.T), axis=1)[:, :K]
     return np.mean([len(set(row) & set(true)) / K for row, true in zip(ids, truth)])
@@ -164,7 +170,7 @@ def test_nested_tier_sources_and_round_trips_answer_identically(data, layout, tm
     assert index.has_tier
     expected = index.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES)
     assert expected[0].shape == (QUERIES, K)
-    assert_same(index.search(queries[0], k=K, nprobe=NPROBE, candidates=CANDIDATES), (expected[0][0], expected[1][0]))
+    assert_matches_batch_row(index.search(queries[0], k=K, nprobe=NPROBE, candidates=CANDIDATES), expected, 0)
 
     path = tmp_path / "tier.rows"
     index.write_tier(path, vectors)
@@ -197,7 +203,7 @@ def test_two_step_search_over_an_external_tier_matches_search(data, layout):
     found = ids != PADDING_ID
     fetched[found] = tier[ids[found]]
     assert_same(index.rescore(queries, ids, fetched, k=K), expected)
-    assert_same(index.rescore(queries[0], ids[0], fetched[0], k=K), (expected[0][0], expected[1][0]))
+    assert_matches_batch_row(index.rescore(queries[0], ids[0], fetched[0], k=K), expected, 0)
 
     with pytest.raises(ValueError, match="tier row"):
         index.rescore(queries, ids, fetched[:, :, :-1].copy(), k=K)

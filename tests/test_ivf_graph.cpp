@@ -125,9 +125,10 @@ void check_recall_and_scores(IVFGraphProjections projections, IVFGraphFinal fina
   require(index.config().pca_dims == 256 && index.graph_k() == 24, "resolved config");
   require(index.config().projections == projections, "build path recorded");
   const auto result = run(index, query, index.search_params(4.0));
-  // Data seeds 1-701 (step 100) gave 0.933-0.991 at effort 4 and 0.804-0.929 at effort 1 over all six configs; the
-  // bounds sit below that spread so the test checks quality, not the seed.
-  require_recall(recall(result.ids, truth), 0.92, "recall@10 at effort 4");
+  // Data seeds 1-701 (step 100) gave 0.915-0.991 at effort 4 and 0.804-0.929 at effort 1 over all six configs on an
+  // AVX2 and an AVX-512 host (BLAS kernels shift the partition like a seed); the bounds sit below that spread so the
+  // test checks quality, not the seed or the host.
+  require_recall(recall(result.ids, truth), 0.90, "recall@10 at effort 4");
   require_recall(recall(run(index, query, index.search_params(1.0)).ids, truth), 0.78, "recall@10 at effort 1");
   const float tolerance = final_stage == IVFGraphFinal::sq8 ? 0.05f : 0.002f;
   for (size_t i = 0; i < queries; ++i)
