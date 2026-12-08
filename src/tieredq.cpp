@@ -653,7 +653,7 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   const bool fast_target=config.target_mode==TieredQIndexMode::fast;
   const double power=config.allocation_power>0 ? config.allocation_power
                                                : tieredq_detail::default_allocation_power(config.code_bits,uint32_t(d),
-                                                     tieredq_detail::row_shape(active_sample,rows,size_t(d)).offset_dominated());
+                                                     tieredq_detail::row_shape(active_sample,rows,size_t(d)).varying_norms());
   auto weighted=allocation;
   for (auto& v:weighted.variance) v=std::pow(std::max(0.0,v),power);
   const auto use_fine_tiers=[&](tieredq_detail::Allocation fine,tieredq_detail::FineBooks books) {

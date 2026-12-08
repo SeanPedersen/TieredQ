@@ -50,9 +50,9 @@ struct TieredQConfig {
   TieredQMetric metric = TieredQMetric::inner_product;
   // Training-only: allocate bits on PCA variance^allocation_power. 0 picks the metric's default in either mode:
   // for inner product and cosine, whose queries follow the data, 1.5 from 1 bit per dimension up (#9), falling to 1
-  // at 0.5 bits per dimension and below (#22); from 1.5 bits per dimension for inner product on rows that vary in
-  // norm and share a large offset, whose queries need not follow the data, 1 up to 2 bits per dimension, falling to
-  // 0.5 at 4 (#76); 1 (MSE) for L2, whose lift whitens queries.
+  // at 0.5 bits per dimension and below (#22); 0.5 for inner product on rows that vary in norm, which assumes their
+  // queries do not follow the data, as in asymmetric retrieval (#76; queries that do follow such rows want 1.5); 1 (MSE)
+  // for L2, whose lift whitens queries.
   double allocation_power = 0;
   // Encode-only fast build (not persisted; loaded models encode with 1): the per-row scale search scores every
   // scale_search_stride-th rank of each tier instead of all ranks, then codes all ranks at the chosen scale. 4 built

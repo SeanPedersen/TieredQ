@@ -552,7 +552,8 @@ void wide_dims_cap() {
   constexpr size_t d=16,rows=128;
   std::vector<float> sample(rows*d); std::mt19937 rng(9); std::normal_distribution<float> normal;
   for (auto& value:sample) value=normal(rng);
-  auto capped=TieredQ::train(TieredQConfig{.dimensions=d,.code_bits=d*6+4,.num_centroids=4,.rotate_tiers=true,.max_scan_bits=7,.wide_dims=4},sample.data(),rows,42);
+  // Gaussian rows vary in norm, so the power is pinned to the 1.5 this cap is exercised with (#76 flattens it to 0.5).
+  auto capped=TieredQ::train(TieredQConfig{.dimensions=d,.code_bits=d*6+4,.num_centroids=4,.rotate_tiers=true,.max_scan_bits=7,.wide_dims=4,.allocation_power=1.5},sample.data(),rows,42);
   bool boosted=false;
   for (const auto& tier:capped.tiers()) if (tier.bits>6) {
     boosted=true; require(tier.start+tier.dimensions<=4,"wide_dims must cap high-bit tiers to the top ranks");
@@ -631,6 +632,8 @@ void tieredq_model_tests(const std::string& prefix) {
       uint32_t value=0; for (size_t byte=0;byte<4;++byte) value|=uint32_t(bytes[offset+byte])<<(byte*8);
       correction+=(double(sample[row*16+j])-decoded[row*16+j])*std::bit_cast<float>(value);
     }
-    require(layout.half(doc,layout.correction_offset())==tieredq_detail::half_encode(correction),"rotated correction uses decoded reconstruction");
+    // The encoder sums the same products in another order, so a value on an fp16 rounding boundary may land one step away.
+    const int step=int(layout.half(doc,layout.correction_offset()))-int(tieredq_detail::half_encode(correction));
+    require(std::abs(step)<=1,"rotated correction uses decoded reconstruction");
   }
 }

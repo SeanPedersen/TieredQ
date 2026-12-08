@@ -29,6 +29,8 @@ std::vector<float> clustered_rows(size_t count,uint32_t noise_seed) {
 TieredQ train(const std::vector<float>& sample,TieredQMetric metric,uint32_t code_bits,uint64_t model_seed=seed) {
   auto config=TieredQConfig::target_code_bits(dimensions,code_bits);
   config.num_centroids=centroids; config.metric=metric; config.fine_tiers=false;
+  // Probes follow the data here, so inner product keeps the 1.5 power; rows of varying norm would default to 0.5 (#76).
+  if (metric==TieredQMetric::inner_product) config.allocation_power=1.5;
   return TieredQ::train(config,sample.data(),rows,model_seed);
 }
 float exact(TieredQMetric metric,const float* q,const float* x) {

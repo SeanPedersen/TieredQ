@@ -52,6 +52,8 @@ tq::TieredQ train(const std::vector<float>& data,uint32_t bits_per_dim,bool fine
                   tq::TieredQIndexMode target=tq::TieredQIndexMode::fast,tq::TieredQMetric metric=tq::TieredQMetric::inner_product) {
   tq::TieredQConfig config{dimensions,bits_per_dim*dimensions,centroids};
   config.fine_tiers=fine; config.target_mode=target; config.metric=metric;
+  // Fine tiers need the 1.5 power's wide top ranks; these rows vary in norm and would default to 0.5 (#76).
+  if (metric==tq::TieredQMetric::inner_product) config.allocation_power=1.5;
   return tq::TieredQ::train(config,data.data(),rows);
 }
 uint32_t widest(const tq::TieredQ& codec) {
