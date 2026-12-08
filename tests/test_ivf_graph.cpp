@@ -29,11 +29,35 @@ template <class F> bool rejects(F&& action) {
 }
 constexpr size_t k = 10;
 
+// Box-Muller over mt19937: std::normal_distribution differs between libstdc++ and libc++, which would give each
+// platform different test data (and different recall); mt19937's output is fixed by the standard.
+class PortableNormal {
+ public:
+  float operator()(std::mt19937& random) {
+    if (has_spare_) {
+      has_spare_ = false;
+      return spare_;
+    }
+    constexpr double two_pi = 6.283185307179586;
+    constexpr double inverse_range = 1.0 / 4294967296.0;
+    const double uniform_open = (double(random()) + 0.5) * inverse_range;
+    const double angle = two_pi * double(random()) * inverse_range;
+    const double radius = std::sqrt(-2.0 * std::log(uniform_open));
+    spare_ = float(radius * std::sin(angle));
+    has_spare_ = true;
+    return float(radius * std::cos(angle));
+  }
+
+ private:
+  float spare_ = 0;
+  bool has_spare_ = false;
+};
+
 // Gaussian mixture: centres spread wide, members close, so the coarse/fine partition matters.
 std::vector<float> clustered_rows(size_t count, size_t dims, uint32_t seed) {
   constexpr size_t centres = 40;
   std::mt19937 random(seed);
-  std::normal_distribution<float> normal;
+  PortableNormal normal;
   std::vector<float> centre(centres * dims), data(count * dims);
   for (auto& v : centre) v = 4.0f * normal(random);
   for (size_t i = 0; i < count; ++i) {
@@ -71,6 +95,12 @@ double recall(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& tru
   return double(hits) / double(truth.size());
 }
 
+// Reports the measured recall on failure, so a CI miss shows its margin.
+void require_recall(double measured, double bound, const char* message) {
+  if (measured < bound)
+    throw std::runtime_error(std::string(message) + ": " + std::to_string(measured) + " < " + std::to_string(bound));
+}
+
 struct Results {
   std::vector<float> scores;
   std::vector<uint32_t> ids;
@@ -95,8 +125,10 @@ void check_recall_and_scores(IVFGraphProjections projections, IVFGraphFinal fina
   require(index.config().pca_dims == 256 && index.graph_k() == 24, "resolved config");
   require(index.config().projections == projections, "build path recorded");
   const auto result = run(index, query, index.search_params(4.0));
-  require(recall(result.ids, truth) >= 0.95, "recall@10 at effort 4");
-  require(recall(run(index, query, index.search_params(1.0)).ids, truth) >= 0.8, "recall@10 at effort 1");
+  // Data seeds 1-701 (step 100) gave 0.933-0.991 at effort 4 and 0.804-0.929 at effort 1 over all six configs; the
+  // bounds sit below that spread so the test checks quality, not the seed.
+  require_recall(recall(result.ids, truth), 0.92, "recall@10 at effort 4");
+  require_recall(recall(run(index, query, index.search_params(1.0)).ids, truth), 0.78, "recall@10 at effort 1");
   const float tolerance = final_stage == IVFGraphFinal::sq8 ? 0.05f : 0.002f;
   for (size_t i = 0; i < queries; ++i)
     for (size_t j = 0; j < k; ++j) {
@@ -210,8 +242,9 @@ void low_dims_without_graph() {
   require(index.config().pca_dims == 128 && index.graph_k() == 0 && index.search_params().hops == 0 &&
               index.search_params().ef == 0,
           "no graph");
-  require(recall(run(index, query, index.search_params(4.0)).ids, brute_force(data, query, dims)) >= 0.9,
-          "recall@10 without graph, 100 dims");
+  // Data seeds gave 0.909-0.960; the bound sits below that spread.
+  require_recall(recall(run(index, query, index.search_params(4.0)).ids, brute_force(data, query, dims)), 0.88,
+                 "recall@10 without graph, 100 dims");
 }
 
 void high_dims_nav_walk() {
@@ -228,7 +261,7 @@ void high_dims_nav_walk() {
   const auto index = IVFGraphIndex::build(config, data.data(), rows);
   require(index.config().pca_dims == 256 && index.graph_k() == 24 && index.search_params().ef > 0, "nav_q4 config");
   const auto fast = run(index, query, index.search_params(4.0));
-  require(recall(fast.ids, truth) >= 0.95, "high-dim nav_q4 recall@10");
+  require_recall(recall(fast.ids, truth), 0.95, "high-dim nav_q4 recall@10");
   auto scalar_p = index.search_params(4.0);
   scalar_p.kernel = TieredQKernel::scalar;
   const auto scalar = run(index, query, scalar_p);
@@ -330,9 +363,8 @@ void tieredq_low_dim() {
     require(index.config().final_stage == IVFGraphFinal::tieredq && index.config().final_code_bits == 4 * dims,
             "tieredq low-dim config");
     const auto res = run(index, query, index.search_params(4.0));
-    // Seeds 21-30 gave 0.884-0.914 on Clang/ARM and 0.892-0.913 on GCC/x86 (std::normal_distribution data differs by
-    // standard library); the bound sits below that spread so the test checks quality, not the seed.
-    require(recall(res.ids, truth) >= 0.87, "tieredq low-dim L2 recall@10");
+    // Data seeds gave 0.885-0.913; the bound sits below that spread so the test checks quality, not the seed.
+    require_recall(recall(res.ids, truth), 0.87, "tieredq low-dim L2 recall@10");
     for (size_t i = 0; i < queries; ++i)
       for (size_t j = 0; j < k; ++j) {
         const float exact =
@@ -360,8 +392,8 @@ void tieredq_low_dim() {
     require(index.config().final_code_bits == 2 * dims && index.config().final_metric == metric,
             "tieredq default code_bits and metric");
     const auto res = run(index, unit_query, index.search_params(4.0));
-    // Seeds 21-30 gave 0.839-0.876 on both platforms; the bound sits below that spread.
-    require(recall(res.ids, unit_truth) >= 0.82, "tieredq low-dim cosine/ip recall@10");
+    // Data seeds gave 0.836-0.876; the bound sits below that spread.
+    require_recall(recall(res.ids, unit_truth), 0.82, "tieredq low-dim cosine/ip recall@10");
     for (size_t i = 0; i < queries; ++i)
       for (size_t j = 0; j < k; ++j) {
         const float exact = squared_distance(unit_query.data() + i * dims,
@@ -392,7 +424,7 @@ void tieredq_high_dim_and_serialization() {
     require(index.config().pca_dims == 256 && index.graph_k() == 24, "tieredq high-dim shape");
     const auto params = index.search_params(4.0);
     const auto fast = run(index, query, params);
-    require(recall(fast.ids, truth) >= 0.80, "tieredq high-dim recall@10");
+    require_recall(recall(fast.ids, truth), 0.80, "tieredq high-dim recall@10");
 
     // Serialization v3 round-trip, storage_bytes invariance, exact answer match, and corruption rejection.
     const auto bytes = index.serialize();
@@ -420,8 +452,8 @@ void tieredq_high_dim_and_serialization() {
   no_graph.final_metric = TieredQMetric::cosine;
   no_graph.graph_k = 0;
   const auto ivf_only = IVFGraphIndex::build(no_graph, data.data(), rows);
-  require(recall(run(ivf_only, query, ivf_only.search_params(4.0)).ids, truth) >= 0.88,
-          "tieredq high-dim without graph recall@10");
+  require_recall(recall(run(ivf_only, query, ivf_only.search_params(4.0)).ids, truth), 0.88,
+                 "tieredq high-dim without graph recall@10");
 }
 
 void tieredq_kernels_parity_and_validation() {
