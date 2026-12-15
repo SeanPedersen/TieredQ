@@ -1,0 +1,31 @@
+{
+  "host": {
+    "system": "Linux",
+    "release": "7.3.8-1-cachyos",
+    "version": "#1 SMP PREEMPT_DYNAMIC Mon, 07 Dec 2026 10:17:12 +0000",
+    "machine": "x86_64",
+    "processor": ""
+  },
+  "cpu_affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "workers": 8,
+  "methods": [
+    "ivfgraph",
+    "pipnn",
+    "scann"
+  ],
+  "dataset_sha256": {
+    "base": "f6d03cc4ba7e33db5ab90827c95dd9ae77be61e2e5b4bc54568ff5eac0c44e48",
+    "q": "c17d560c217d5536359a6a8e1ea34f05f3568897f2d50c0ea7bea295e6a87b50",
+    "gt": "ca695f0e7e44bd83ed0b113136e1782d8a8907ee7f70101b9bb15c8b2d97cd27"
+  },
+  "cpu_model": "Intel Core i7-8550U"
+}

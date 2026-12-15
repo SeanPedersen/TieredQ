@@ -1,0 +1,94 @@
+Vary degree = 0
+Ground truth: detected 1000 points with num results 10
+Data: detected 760757 points with dimension 768
+Data: detected 1000 points with dimension 768
+Parlay time: SketchHash construction time: 0.2117
+Size of SketchHash (bytes): 36553200
+Allocate = 0
+Set MSTDeg to: 2 fanout: 30
+Sizeof indexType = 4
+Fanout scheme: 10 3
+Allocating: 979855016 bytes of space for the candidates lists.
+Sizeof T = 8
+Cleared degree
+FANOUT = 30 FANOUT_PER_LEVEL = 0
+number of levels to fanout: 1
+fanout per level: 30
+total fanout: 30
+total fanout allowance: 30
+leader method: random
+Parlay time: first level assign time: 4.1103
+Parlay time: buckets time: 24.3960
+buckets size (bytes): 92200028
+Total buckets: 63101
+Total points: 22797603
+Computed buckets!
+Building leaves:
+Parlay time: build leaf time: 82.3895
+Built cluster 0 of 1
+Leaf count: 63101
+# of comparisons during clustering: 1433363511
+Allocating graph, prune_degree = 64
+Average table size: 28
+Parlay time: Final prune time: 5.1161
+Average distance traversed: 28
+Writing graph to pipnn_fp32.graph
+Writing graph with 760757 points and max degree 64
+PiPNN graph built with 760757 points and parameters Trees = 1
+Graph has average degree 15.1 and maximum degree 64
+Graph built in 112.2 seconds
+Build: 112.2 s, workers: 8
+degree=24 beam=16 R@10=0.9324 QPS=1.746e+04 latency=0.1642ms
+degree=24 beam=24 R@10=0.966 QPS=1.476e+04 latency=0.1912ms
+degree=24 beam=32 R@10=0.9803 QPS=1.222e+04 latency=0.2152ms
+degree=24 beam=48 R@10=0.9917 QPS=9011 latency=0.2741ms
+degree=24 beam=64 R@10=0.9942 QPS=7791 latency=0.3397ms
+degree=24 beam=80 R@10=0.9963 QPS=6445 latency=0.3929ms
+degree=24 beam=100 R@10=0.998 QPS=5778 latency=0.4466ms
+degree=24 beam=128 R@10=0.9987 QPS=5149 latency=0.512ms
+degree=24 beam=160 R@10=0.999 QPS=4588 latency=0.5945ms
+degree=24 beam=200 R@10=0.9991 QPS=4080 latency=0.6743ms
+degree=24 beam=256 R@10=0.9993 QPS=3536 latency=0.7145ms
+degree=24 beam=384 R@10=0.9995 QPS=3034 latency=0.8392ms
+degree=24 beam=512 R@10=0.9995 QPS=2648 latency=0.9499ms
+degree=32 beam=16 R@10=0.9379 QPS=1.596e+04 latency=0.164ms
+degree=32 beam=24 R@10=0.9683 QPS=1.289e+04 latency=0.1982ms
+degree=32 beam=32 R@10=0.9821 QPS=1.13e+04 latency=0.2443ms
+degree=32 beam=48 R@10=0.9923 QPS=8547 latency=0.2954ms
+degree=32 beam=64 R@10=0.9947 QPS=6664 latency=0.3732ms
+degree=32 beam=80 R@10=0.9968 QPS=6001 latency=0.4508ms
+degree=32 beam=100 R@10=0.9983 QPS=5029 latency=0.5232ms
+degree=32 beam=128 R@10=0.999 QPS=4209 latency=0.5687ms
+degree=32 beam=160 R@10=0.9991 QPS=4135 latency=0.6249ms
+degree=32 beam=200 R@10=0.9992 QPS=3710 latency=0.693ms
+degree=32 beam=256 R@10=0.9993 QPS=3258 latency=0.7823ms
+degree=32 beam=384 R@10=0.9995 QPS=2594 latency=0.8928ms
+degree=32 beam=512 R@10=0.9995 QPS=2284 latency=0.9956ms
+degree=48 beam=16 R@10=0.9404 QPS=1.482e+04 latency=0.1643ms
+degree=48 beam=24 R@10=0.9703 QPS=1.233e+04 latency=0.2137ms
+degree=48 beam=32 R@10=0.9829 QPS=1.027e+04 latency=0.2469ms
+degree=48 beam=48 R@10=0.9931 QPS=7523 latency=0.3346ms
+degree=48 beam=64 R@10=0.9953 QPS=6110 latency=0.3939ms
+degree=48 beam=80 R@10=0.9974 QPS=5203 latency=0.4693ms
+degree=48 beam=100 R@10=0.9988 QPS=4703 latency=0.5008ms
+degree=48 beam=128 R@10=0.9995 QPS=4125 latency=0.6199ms
+degree=48 beam=160 R@10=0.9995 QPS=3693 latency=0.7095ms
+degree=48 beam=200 R@10=0.9996 QPS=3187 latency=0.7588ms
+degree=48 beam=256 R@10=0.9997 QPS=3000 latency=0.8597ms
+degree=48 beam=384 R@10=0.9999 QPS=2464 latency=1.006ms
+degree=48 beam=512 R@10=0.9999 QPS=2213 latency=1.077ms
+degree=64 beam=16 R@10=0.9407 QPS=1.401e+04 latency=0.1843ms
+degree=64 beam=24 R@10=0.9709 QPS=1.134e+04 latency=0.217ms
+degree=64 beam=32 R@10=0.9833 QPS=9593 latency=0.2707ms
+degree=64 beam=48 R@10=0.9931 QPS=6994 latency=0.354ms
+degree=64 beam=64 R@10=0.9953 QPS=5883 latency=0.4073ms
+degree=64 beam=80 R@10=0.9974 QPS=5398 latency=0.452ms
+degree=64 beam=100 R@10=0.9988 QPS=4563 latency=0.5939ms
+degree=64 beam=128 R@10=0.9995 QPS=3933 latency=0.6326ms
+degree=64 beam=160 R@10=0.9995 QPS=3494 latency=0.6951ms
+degree=64 beam=200 R@10=0.9996 QPS=3256 latency=0.7819ms
+degree=64 beam=256 R@10=0.9997 QPS=2837 latency=0.9165ms
+degree=64 beam=384 R@10=0.9999 QPS=2413 latency=1.091ms
+degree=64 beam=512 R@10=0.9999 QPS=2167 latency=1.075ms
+Parlay time: 163.5048
+Total build 112.200s, index size 2542361000 bytes (2424.6 MiB, 3341.9 B/vec)

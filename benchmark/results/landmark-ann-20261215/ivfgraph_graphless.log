@@ -1,0 +1,9 @@
+OpenMP workers=8 OpenBLAS workers=8 [OpenBLAS 0.3.29 NO_LAPACKE DYNAMIC_ARCH NO_AFFINITY Haswell MAX_THREADS=128]
+degree=0 Build=23.1101s size=708594000 B (675.768 MiB, 931.433 B/vec)
+pca=0.336127 project=7.01301 coarse=11.063 fine=2.18189 encode=2.51433 graph=0
+degree=0 effort=0.8 R@10=0.9725 QPS=43451.9 latency=0.2779ms
+degree=0 effort=0.8500 R@10=0.9745 QPS=42747.0 latency=0.2780ms
+degree=0 effort=0.9000 R@10=0.9770 QPS=37581.7 latency=0.2958ms
+degree=0 effort=1.0000 R@10=0.9790 QPS=34755.1 latency=0.2967ms
+degree=0 effort=1.7000 R@10=0.9881 QPS=25136.3 latency=0.3534ms
+degree=0 effort=2.0000 R@10=0.9889 QPS=22083.2 latency=0.3797ms

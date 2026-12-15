@@ -1,0 +1,83 @@
+diff --git a/algorithms/PipNN/neighbors.h b/algorithms/PipNN/neighbors.h
+index 877e087..3d91d80 100644
+--- a/algorithms/PipNN/neighbors.h
++++ b/algorithms/PipNN/neighbors.h
+@@ -22,6 +22,8 @@
+
+ #include <algorithm>
+ #include <cmath>
++#include <chrono>
++#include <limits>
+
+ #include "../bench/parse_command_line.h"
+ #include "../utils/NSGDist.h"
+@@ -93,9 +95,52 @@ void ANN(long k, BuildParams &BP, PointRange &Query_Points,
+   Graph_ G_(name, params, G.size(), avg_deg, max_deg, idx_time);
+   G_.print();
+
++
+   if (Query_Points.size() != 0) {
+-    search_and_parse(G_, G, Points, Query_Points, GT, res_file, exp_prefix, k,
+-        BP.verbose, P.getOption("-vary_degree"), presearch);
++    if (parlay::num_workers() != 8) {
++      throw std::runtime_error("expected eight Parlay workers");
++    }
++    std::cout << "Build: " << idx_time << " s, workers: " << parlay::num_workers() << std::endl;
++    using clock = std::chrono::steady_clock;
++    const auto seconds = [](auto start) {
++      return std::chrono::duration<double>(clock::now() - start).count();
++    };
++    stats<indexType> query_stats(Query_Points.size());
++    parlay::sequence<indexType> entry = {0};
++    for (long degree : {24, 32, 48, 64}) {
++      for (long beam : {16, 24, 32, 48, 64, 80, 100, 128, 160, 200, 256, 384, 512}) {
++        QueryParams qp(k, beam, 1.35, G.size(), std::min(degree, G.max_degree()));
++        auto batch = [&] {
++          return qsearchAll<PointRange, PointRange, PointRange, indexType>(
++              Query_Points, Query_Points, Query_Points, G,
++              Points, Points, Points, query_stats, 0, qp);
++        };
++        auto ids = batch();
++        double best = std::numeric_limits<double>::infinity();
++        for (int repeat = 0; repeat < 3; ++repeat) {
++          auto start = clock::now();
++          ids = batch();
++          best = std::min(best, seconds(start));
++        }
++        size_t hits = 0;
++        for (size_t q = 0; q < Query_Points.size(); ++q) {
++          for (long t = 0; t < k; ++t) {
++            hits += std::find(ids[q].begin(), ids[q].end(), GT.coordinates(q, t)) != ids[q].end();
++          }
++        }
++        constexpr size_t single_queries = 200;
++        auto start = clock::now();
++        for (size_t q = 0; q < single_queries; ++q) {
++          beam_search_rerank(Query_Points[q], Query_Points[q], Query_Points[q],
++              G, Points, Points, Points, query_stats, entry, qp);
++        }
++        double latency = seconds(start) * 1000 / single_queries;
++        std::cout << "degree=" << degree << " beam=" << beam
++                  << " R@10=" << double(hits) / (k * Query_Points.size())
++                  << " QPS=" << Query_Points.size() / best
++                  << " latency=" << latency << "ms" << std::endl;
++      }
++    }
+   }
+ }
+
+diff --git a/algorithms/bench/neighborsTime.C b/algorithms/bench/neighborsTime.C
+index 602eab0..06bcca8 100644
+--- a/algorithms/bench/neighborsTime.C
++++ b/algorithms/bench/neighborsTime.C
+@@ -151,7 +151,10 @@ int main(int argc, char* argv[]) {
+         using QT = uint8_t;
+         using QPoint = Euclidian_Point<QT>;
+         using PR = PointRange<QPoint>;
++        const auto start = std::chrono::steady_clock::now();
+         PR Points_(Points);
++        const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start);
++        std::cout << "Quantization (s): " << elapsed.count() << std::endl;
+         PR Query_Points_(Query_Points, Points_.params);
+         timeNeighbors<QPoint, PR, uint>(Query_Points_, k, BP, oFile, GT, rFile, exp_prefix, Points_, P);
+       } else if (quantize == 16) {

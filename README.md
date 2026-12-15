@@ -51,7 +51,7 @@ uv add tieredq
 
 | Index | Best for | Serving RAM (vs raw SQ8) | Relative speed |
 | --- | --- | --- | --- |
-| `IVFGraphIndex(final="sq8")` | Highest in-RAM QPS among TieredQ indexes (`graph_k=0` for a faster build) | ~1.2–1.3× | Fastest (~48–60k QPS at 97.2–97.6% recall on 760k × 768) |
+| `IVFGraphIndex(final="sq8")` | Highest in-RAM QPS among TieredQ indexes (`graph_k=0` for a faster build) | ~1.2–1.3× | Fastest (~46–56k QPS at 97.2–97.6% recall on 760k × 768) |
 | `IVFGraphIndex(final="tieredq")` | High-QPS in-RAM search at **1.6–4× less RAM** than SQ8/FP16 `IVFGraphIndex` | ~0.6–0.8× | ~70–80% of SQ8 batched (~42–45k QPS) |
 | `TieredQNestedIVFIndex` | **Lowest RAM** (1-bit prefix IVF in RAM + 4/8-bit suffix tier on NVMe SSD) | ~0.16× in RAM *(w/ SSD)* | 1–6k QPS (in-RAM tier) / 1–3 ms (NVMe) |
 | `TieredQIVFIndex` | Simple pure-IVF compressed scan (no graph overhead, optional 2-level router) | ~0.3–0.4× | 1–6k QPS |
@@ -64,8 +64,8 @@ Recall@10 uses all 1,000 queries and the supplied exact neighbors. Batch QPS is 
 
 | Index | Index size | B/vec | Build | R@10 | 8T Batch QPS | 1T Single-Query |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `IVFGraph` (`fp16`, `eff=1.0`) | 1,283 MiB | 1,769 | 22.8s | 98.2% | 55.4k | 0.24 ms |
-| `IVFGraph` (`sq8`, `eff=0.85 / 1.0 / 2.0`) | 729 MiB | 1,005 | 30.3s | 97.21% / 97.64% / 98.82% | 60.0k / 47.7k / 34.0k | 0.27 / 0.28 / 0.31 ms |
+| `IVFGraph` (`fp16`, `eff=1.0`) | 1,283 MiB | 1,769 | 35.4s | 98.18% | 45.8k | 0.29 ms |
+| `IVFGraph` (`sq8`, `eff=0.85 / 1.0 / 2.0`) | 729 MiB | 1,005 | 32.5s | 97.12% / 97.63% / 98.85% | 55.7k / 45.7k / 33.2k | 0.26 / 0.28 / 0.32 ms |
 | `IVFGraph` (`tq-4b-cos`, `eff=1.0 / 2.0`) | 456 MiB | 628 | 33.4s | 97.1% / 98.1% | 41.8k / 35.8k | 0.43 / 0.44 ms |
 | `IVFGraph` (`tq-3b-cos`, `eff=1.0 / 2.0`) | 386 MiB | 532 | 33.5s | 96.4% / 97.3% | 42.8k / 36.2k | 0.41 / 0.43 ms |
 | `IVFGraph` (`tq-2b-cos`, `eff=1.0`) | 316 MiB | 435 | 32.8s | 94.2% | 44.8k | 0.41 ms |
@@ -73,18 +73,20 @@ Recall@10 uses all 1,000 queries and the supplied exact neighbors. Batch QPS is 
 | `TieredQNestedIVF` (`1b→8b-cos`, `np=32`) | 584 MiB *(90 MiB w/ SSD)* | 805 | 47.6s | 99.2% | 4.7k | 1.03 ms |
 | `TieredQIVF` (`3b-cos`, `np=64`) | 222 MiB | 306 | 30.7s | 96.2% | 1.3k | 2.13 ms |
 | FAISS `IVF1024,PQ96x4fs,Refine(SQ8)` (`np=32,kf=32` / `np=64,kf=64`) | 602 MiB | 829 | 33.0s | 97.8% / 98.7% | 12.7k / 7.9k | 0.40 / 0.62 ms |
-| [PiPNN](https://github.com/ParAlg/PiPNN) (UINT8, `(degree, beam)=(64, 32) / (24, 48)`) | 753 MiB | 1,038 | 109.3s | 97.11% / 97.55% | 25.0k / 21.7k | 0.20 / 0.22 ms |
-| [PiPNN](https://github.com/ParAlg/PiPNN) (FP32, `beam=32 / 48`) | 2,425 MiB | 3,342 | 115.5s | 98.16% / 99.12% | 11.9k / 9.6k | 0.24 / 0.29 ms |
-| [ScaNN](https://github.com/google-research/google-research/tree/master/scann) (AH + INT8, `leaves=48 / 128`) | 848 MiB | 1,168 | 50.8s | 97.12% / 97.35% | 4.2k / 1.7k | 1.43 / 3.39 ms |
-| `IVFGraph` (`sq8, graph_k=0`, `eff=0.9 / 1.7`) | 676 MiB | 931 | 20.5s | 97.62% / 98.73% | 45.7k / 26.1k | 0.32 / 0.38 ms |
+| [PiPNN](https://github.com/ParAlg/PiPNN) (UINT8, `(degree, beam)=(48, 32) / (24, 48)`) | 753 MiB | 1,038 | 110.2s | 97.15% / 97.55% | 25.3k / 21.8k | 0.19 / 0.24 ms |
+| [PiPNN](https://github.com/ParAlg/PiPNN) (FP32, `beam=32 / 48`) | 2,425 MiB | 3,342 | 112.2s | 98.03% / 99.17% | 12.2k / 9.0k | 0.22 / 0.27 ms |
+| [ScaNN](https://github.com/google-research/google-research/tree/master/scann) (AH + INT8, `leaves=48 / 128`) | 848 MiB | 1,168 | 48.9s | 97.06% / 97.34% | 4.5k / 1.9k | 1.38 / 3.02 ms |
+| `IVFGraph` (`sq8, graph_k=0`, `eff=0.9 / 1.7`) | 676 MiB | 931 | 23.1s | 97.70% / 98.81% | 37.6k / 25.1k | 0.30 / 0.35 ms |
 
-At 97.1–97.2% recall, IVFGraph SQ8 delivered **2.4× PiPNN UINT8's batch QPS** and **14.3× ScaNN INT8's batch QPS**. It built in **30.3s** versus **109.3s** and **50.8s**, respectively. PiPNN had the lowest single-query latency of the three at this recall, **0.20 ms** versus IVFGraph's **0.27 ms**. At around 97.6% recall, IVFGraph SQ8 had **2.2×** the batch QPS of PiPNN UINT8 at **729 MiB** and **753 MiB**, respectively.
+At about 97.1% recall, IVFGraph SQ8 delivered **2.2×** PiPNN UINT8's batch QPS and **12.4×** ScaNN INT8's batch QPS. Build times were **32.5s**, **110.2s**, and **48.9s**, respectively. PiPNN took **0.19 ms** per single query versus IVFGraph's **0.26 ms**. At around 97.6% recall, IVFGraph SQ8 had **2.1×** PiPNN UINT8's batch QPS at **729 MiB** and **753 MiB**, respectively.
 
-With `graph_k=0`, the IVFGraph SQ8 build took **20.5s**, down **32%** from **30.3s** with the graph. The graphless index reached **45.7k QPS at 97.62% recall** using **676 MiB**. At 97.55% recall, PiPNN UINT8 reached **21.7k QPS** using **753 MiB** and took **109.3s** to build.
+With `graph_k=0`, the IVFGraph SQ8 build took **23.1s**, down **29%** from **32.5s** with the graph. The graphless index reached **37.6k QPS at 97.70% recall** using **676 MiB**. At 97.55% recall, PiPNN UINT8 reached **21.8k QPS** using **753 MiB** and took **110.2s** to build.
 
-IVFGraph SQ8 and the two references were run separately in the same benchmark session. IVFGraph and PiPNN use native C++ search. ScaNN uses its Python bindings. The other rows are from earlier runs on the same host. IVFGraph SQ8 uses per-dimension scales in its final rerank store.
+The earlier README recorded an **8.8s** graphless build under its original benchmark conditions. The current row comes from the rerun with the thread settings recorded below. [Earlier benchmark table](https://github.com/SeanPedersen/TieredQ/blob/19f133a/README.md#L61)
 
-PiPNN uses upstream commit `443a328`, squared L2, one clustering tree with fanout `10,3`, a 1,024-point leaf limit, `alpha=1.13`, and a build degree limit of 64. FP32 uses a search degree limit of 24. UINT8 uses PiPNN's built-in dataset-wide scalar quantizer, and the build time includes conversion from FP32. Its size includes the in-memory graph allocation and the vectors required for search.
+The benchmark ran IVFGraph SQ8 and FP16, PiPNN and ScaNN sequentially on the same eight logical CPUs. IVFGraph verified eight OpenMP workers and eight BLAS threads for build stages that call BLAS directly, using the pthread build of OpenBLAS 0.3.29. PiPNN verified eight Parlay workers. ScaNN used eight training and eight parallel search threads. The TieredQ-compressed and FAISS rows are from earlier runs on the same host. [Benchmark scripts](benchmark/experiments/landmark_ann), [run logs](benchmark/results/landmark-ann-20261215)
+
+PiPNN uses upstream commit `443a328`, squared L2, one clustering tree with fanout `10,3`, a 1,024-point leaf limit, `alpha=1.13`, and a build degree limit of 64. FP32 uses a search degree limit of 24. UINT8 uses PiPNN's built-in dataset-wide scalar quantizer. Build time includes base-vector conversion, and search runs on prequantized queries. Its size includes the in-memory graph allocation and the vectors required for search.
 
 ScaNN 1.4.2 uses squared L2, a 1,024-leaf tree trained on 50,000 rows, LUT16 asymmetric hashing with two dimensions per block, and INT8 reranking of 128 candidates. Its size is the sum of its serialized index files. The tested search settings reached up to 97.36% recall.
 
