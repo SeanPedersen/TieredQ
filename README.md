@@ -1,6 +1,6 @@
 # TieredQ: Variance-Aware Bit Allocation
 
-TieredQ is a vector quantization algorithm that dynamically allocates bits per PCA dimension for high recall at low memory footprints. It centers and rotates vectors into a PCA basis, then greedily allocates 0–8 (or up to 12) bits per principal component to minimize quantization error - matching recall per bit at ~36–52% less RAM and disk than RaBitQ and TurboQuant at 1–4 bits/dim. Includes C++20/Python ANN indexes that beat FAISS IVF-PQ+SQ8 on both build time and QPS at equal recall.
+TieredQ is a vector quantization algorithm that dynamically allocates bits per PCA dimension for high recall at low memory footprints. It centers and rotates vectors into a PCA basis, then greedily allocates 0–8 (or up to 12) bits per principal component to minimize quantization error - matching recall per bit at ~36–52% less RAM and disk than RaBitQ and TurboQuant at 1–4 bits/dim. Includes C++20/Python ANN indexes that beat [FAISS](https://github.com/facebookresearch/faiss) IVF-PQ+SQ8, [PiPNN](https://github.com/ParAlg/PiPNN) and [ScaNN](https://github.com/google-research/google-research/tree/master/scann) on both build time and QPS at equal recall.
 
 Core algorithm:
 1. PCA rotation
@@ -66,17 +66,17 @@ Recall@10 uses all 1,000 queries and the supplied exact neighbors. Batch QPS is 
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `IVFGraph` (`fp16`, `eff=1.0`) | 1,283 MiB | 1,769 | 35.4s | 98.18% | 45.8k | 0.29 ms |
 | `IVFGraph` (`sq8`, `eff=0.85 / 1.0 / 2.0`) | 729 MiB | 1,005 | 32.5s | 97.12% / 97.63% / 98.85% | 55.7k / 45.7k / 33.2k | 0.26 / 0.28 / 0.32 ms |
+| `IVFGraph` (`sq8, graph_k=0`, `eff=0.9 / 1.7`) | 676 MiB | 931 | 23.1s | 97.70% / 98.81% | 37.6k / 25.1k | 0.30 / 0.35 ms |
 | `IVFGraph` (`tq-4b-cos`, `eff=1.0 / 2.0`) | 456 MiB | 628 | 33.4s | 97.1% / 98.1% | 41.8k / 35.8k | 0.43 / 0.44 ms |
 | `IVFGraph` (`tq-3b-cos`, `eff=1.0 / 2.0`) | 386 MiB | 532 | 33.5s | 96.4% / 97.3% | 42.8k / 36.2k | 0.41 / 0.43 ms |
 | `IVFGraph` (`tq-2b-cos`, `eff=1.0`) | 316 MiB | 435 | 32.8s | 94.2% | 44.8k | 0.41 ms |
 | `TieredQNestedIVF` (`1b→4b-cos`, `np=32`) | 293 MiB *(90 MiB w/ SSD)* | 404 | 40.3s | 97.4% | 4.9k | 0.98 ms |
 | `TieredQNestedIVF` (`1b→8b-cos`, `np=32`) | 584 MiB *(90 MiB w/ SSD)* | 805 | 47.6s | 99.2% | 4.7k | 1.03 ms |
 | `TieredQIVF` (`3b-cos`, `np=64`) | 222 MiB | 306 | 30.7s | 96.2% | 1.3k | 2.13 ms |
-| FAISS `IVF1024,PQ96x4fs,Refine(SQ8)` (`np=32,kf=32` / `np=64,kf=64`) | 602 MiB | 829 | 33.0s | 97.8% / 98.7% | 12.7k / 7.9k | 0.40 / 0.62 ms |
+| [FAISS](https://github.com/facebookresearch/faiss) `IVF1024,PQ96x4fs,Refine(SQ8)` (`np=32,kf=32` / `np=64,kf=64`) | 602 MiB | 829 | 33.0s | 97.8% / 98.7% | 12.7k / 7.9k | 0.40 / 0.62 ms |
 | [PiPNN](https://github.com/ParAlg/PiPNN) (UINT8, `(degree, beam)=(48, 32) / (24, 48)`) | 753 MiB | 1,038 | 110.2s | 97.15% / 97.55% | 25.3k / 21.8k | 0.19 / 0.24 ms |
 | [PiPNN](https://github.com/ParAlg/PiPNN) (FP32, `beam=32 / 48`) | 2,425 MiB | 3,342 | 112.2s | 98.03% / 99.17% | 12.2k / 9.0k | 0.22 / 0.27 ms |
 | [ScaNN](https://github.com/google-research/google-research/tree/master/scann) (AH + INT8, `leaves=48 / 128`) | 848 MiB | 1,168 | 48.9s | 97.06% / 97.34% | 4.5k / 1.9k | 1.38 / 3.02 ms |
-| `IVFGraph` (`sq8, graph_k=0`, `eff=0.9 / 1.7`) | 676 MiB | 931 | 23.1s | 97.70% / 98.81% | 37.6k / 25.1k | 0.30 / 0.35 ms |
 
 At about 97.1% recall, IVFGraph SQ8 delivered **2.2×** PiPNN UINT8's batch QPS and **12.4×** ScaNN INT8's batch QPS. Build times were **32.5s**, **110.2s**, and **48.9s**, respectively. PiPNN took **0.19 ms** per single query versus IVFGraph's **0.26 ms**. At around 97.6% recall, IVFGraph SQ8 had **2.1×** PiPNN UINT8's batch QPS at **729 MiB** and **753 MiB**, respectively.
 
