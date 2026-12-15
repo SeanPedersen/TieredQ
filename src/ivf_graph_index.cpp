@@ -17,7 +17,7 @@ namespace {
 namespace tqd = tieredq_detail;
 using State = IVFGraphIndex::State;
 constexpr char magic[8] = {'T', 'Q', 'I', 'V', 'F', 'G', 'R', '1'};
-constexpr uint32_t format_version = 3;
+constexpr uint32_t format_version = 5;
 
 template <class V> size_t bytes_of(const V& values) { return values.size() * sizeof(typename V::value_type); }
 
@@ -59,14 +59,24 @@ void check_index(const State& s) {
     if (neighbour >= n) tqd::bad("IVFGraphIndex: invalid graph edge");
   if (s.config.final_stage == IVFGraphFinal::tieredq) {
     if (!s.tq_codec) tqd::bad("IVFGraphIndex: missing TieredQ codec");
-    const size_t stride = s.tq_codec->bytes_per_vector(), cb = s.tq_codec->code_bytes();
+    const size_t cb = s.tq_codec->code_bytes();
+    const size_t stride = s.tq_plan.compact_meta ? (cb + 3) : s.tq_codec->bytes_per_vector();
     const uint32_t centroids = s.tq_codec->config().num_centroids;
     if (s.tq_codes.size() != tqd::product(n, stride)) tqd::bad("IVFGraphIndex: TieredQ codes size mismatch");
-    const tqd::Layout layout{cb};
-    for (size_t rec = 0; rec < n; ++rec) {
-      const uint8_t* doc = s.tq_codes.data() + rec * stride;
-      if (doc[cb] >= centroids) tqd::bad("IVFGraphIndex: invalid TieredQ centroid id");
-      layout.validate_payload(doc);
+    if (s.tq_plan.compact_meta) {
+      if (s.tq_plan.f_lo.size() != centroids || s.tq_plan.f_step.size() != centroids ||
+          s.tq_plan.c_lo.size() != centroids || s.tq_plan.c_step.size() != centroids)
+        tqd::bad("IVFGraphIndex: invalid TieredQ compact calibration");
+      for (size_t rec = 0; rec < n; ++rec) {
+        if (s.tq_codes[rec * stride + cb] >= centroids) tqd::bad("IVFGraphIndex: invalid TieredQ centroid id");
+      }
+    } else {
+      const tqd::Layout layout{cb};
+      for (size_t rec = 0; rec < n; ++rec) {
+        const uint8_t* doc = s.tq_codes.data() + rec * stride;
+        if (doc[cb] >= centroids) tqd::bad("IVFGraphIndex: invalid TieredQ centroid id");
+        layout.validate_payload(doc);
+      }
     }
   }
 }
@@ -180,7 +190,10 @@ size_t IVFGraphIndex::storage_bytes() const {
                  bytes_of(s.sq8_step) + bytes_of(s.sq8_norm2) + bytes_of(s.fp16) + bytes_of(s.nav_lo) +
                  bytes_of(s.nav_step) + bytes_of(s.nav_terms) + bytes_of(s.nav_q4) + bytes_of(s.graph_offsets) +
                  bytes_of(s.graph);
-  if (s.tq_codec) total += s.tq_codec->memory_bytes() + bytes_of(s.tq_codes);
+  if (s.tq_codec) {
+    total += s.tq_codec->memory_bytes() + bytes_of(s.tq_codes) + bytes_of(s.tq_plan.f_lo) +
+             bytes_of(s.tq_plan.f_step) + bytes_of(s.tq_plan.c_lo) + bytes_of(s.tq_plan.c_step);
+  }
   return total;
 }
 
@@ -202,10 +215,16 @@ std::vector<uint8_t> IVFGraphIndex::serialize() const {
   out.u64(s.rows);
   out.u32(s.graph_k);
   for (const auto* v : {&s.mean, &s.basis, &s.basis_offset, &s.coarse, &s.coarse_norm, &s.fine_lo, &s.fine_step,
-                        &s.sketch_lo, &s.sketch_step, &s.fine_bias, &s.fine_hi_bias, &s.sketch_hi_terms,
-                        &s.sketch_full_terms, &s.sq8_lo, &s.sq8_step, &s.sq8_norm2, &s.nav_lo, &s.nav_step,
-                        &s.nav_terms})
+                        &s.sketch_lo, &s.sketch_step, &s.fine_bias, &s.fine_hi_bias, &s.sq8_lo, &s.sq8_step,
+                        &s.sq8_norm2, &s.nav_lo, &s.nav_step})
     write_array(out, *v);
+  for (const auto* a : {&s.sketch_hi_affine, &s.sketch_full_affine, &s.nav_affine}) {
+    out.f32(a->lo[0]);
+    out.f32(a->lo[1]);
+    out.f32(a->step[0]);
+    out.f32(a->step[1]);
+  }
+  for (const auto* v : {&s.sketch_hi_terms, &s.sketch_full_terms, &s.nav_terms}) write_array(out, *v);
   for (const auto* v : {&s.fine_hi, &s.fine_suffix, &s.sketch_hi, &s.sketch_suffix, &s.sq8, &s.nav_q4})
     write_array(out, *v);
   for (const auto* v : {&s.record_offsets, &s.record_cell, &s.ids, &s.graph_offsets, &s.graph}) write_array(out, *v);
@@ -213,6 +232,10 @@ std::vector<uint8_t> IVFGraphIndex::serialize() const {
   if (c.final_stage == IVFGraphFinal::tieredq) {
     const auto codec_bytes = s.tq_codec->serialize();
     write_array(out, codec_bytes);
+    out.u32(uint32_t(s.tq_plan.compact_meta));
+    if (s.tq_plan.compact_meta) {
+      for (const auto* v : {&s.tq_plan.f_lo, &s.tq_plan.f_step, &s.tq_plan.c_lo, &s.tq_plan.c_step}) write_array(out, *v);
+    }
     write_array(out, s.tq_codes);
   } else {
     out.u64(0);
@@ -283,16 +306,42 @@ IVFGraphIndex IVFGraphIndex::deserialize(const std::vector<uint8_t>& bytes) {
   s->fine_bias = read_floats(in, fines);
   s->fine_hi_bias = read_floats(in, fines);
   const bool has_full_sketch = version == 1 || s->graph_k == 0;
-  s->sketch_hi_terms = read_floats(in, 2 * n);
-  s->sketch_full_terms = read_floats(in, has_full_sketch ? 2 * n : 0);
-  s->sq8_lo = read_floats(in, sq8_dims);
-  s->sq8_step = read_floats(in, sq8_dims);
   const bool has_nav = version >= 2 && s->graph_k > 0 && dims > pca;
-  if (version >= 2) {
+  if (version >= 4) {
+    s->sq8_lo = read_floats(in, sq8_dims);
+    s->sq8_step = read_floats(in, sq8_dims);
     s->sq8_norm2 = read_floats(in, sq8 ? n : 0);
     s->nav_lo = read_floats(in, has_nav ? pca : 0);
     s->nav_step = read_floats(in, has_nav ? pca : 0);
-    s->nav_terms = read_floats(in, has_nav ? 2 * n : 0);
+    auto read_affine = [&]() {
+      ivf_graph::TermAffine a;
+      a.lo[0] = in.f32();
+      a.lo[1] = in.f32();
+      a.step[0] = in.f32();
+      a.step[1] = in.f32();
+      if (!std::isfinite(a.lo[0]) || !std::isfinite(a.lo[1]) || !std::isfinite(a.step[0]) || !std::isfinite(a.step[1]) ||
+          a.step[0] < 0.0f || a.step[1] < 0.0f)
+        tqd::bad("IVFGraphIndex: invalid term affine");
+      return a;
+    };
+    s->sketch_hi_affine = read_affine();
+    s->sketch_full_affine = read_affine();
+    s->nav_affine = read_affine();
+    s->sketch_hi_terms = read_array<std::vector<uint16_t>>(in, 2 * n);
+    s->sketch_full_terms = read_array<std::vector<uint16_t>>(in, has_full_sketch ? 2 * n : 0);
+    s->nav_terms = read_array<std::vector<uint16_t>>(in, has_nav ? 2 * n : 0);
+  } else {
+    ivf_graph::pack_affine_u16_terms(read_floats(in, 2 * n), s->sketch_hi_terms, s->sketch_hi_affine);
+    ivf_graph::pack_affine_u16_terms(read_floats(in, has_full_sketch ? 2 * n : 0), s->sketch_full_terms,
+                                     s->sketch_full_affine);
+    s->sq8_lo = read_floats(in, sq8_dims);
+    s->sq8_step = read_floats(in, sq8_dims);
+    if (version >= 2) {
+      s->sq8_norm2 = read_floats(in, sq8 ? n : 0);
+      s->nav_lo = read_floats(in, has_nav ? pca : 0);
+      s->nav_step = read_floats(in, has_nav ? pca : 0);
+      ivf_graph::pack_affine_u16_terms(read_floats(in, has_nav ? 2 * n : 0), s->nav_terms, s->nav_affine);
+    }
   }
   s->fine_hi = read_array<ivf_graph::LineVector<uint8_t>>(in, fines * ivf_graph::plane_bytes);
   s->fine_suffix = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(fines, suffix));
@@ -325,8 +374,28 @@ IVFGraphIndex IVFGraphIndex::deserialize(const std::vector<uint8_t>& bytes) {
       if (s->tq_codec->config().dimensions != dims || s->tq_codec->config().metric != c.final_metric ||
           s->tq_codec->fast_prefix_bits() != 0)
         tqd::bad("IVFGraphIndex: TieredQ codec mismatch");
+      const size_t centroids = s->tq_codec->config().num_centroids;
+      if (version >= 5) {
+        const uint32_t compact_flag = in.u32();
+        if (compact_flag > 1) tqd::bad("IVFGraphIndex: invalid TieredQ compact flag");
+        s->tq_plan.compact_meta = (compact_flag != 0);
+        if (s->tq_plan.compact_meta) {
+          s->tq_plan.f_lo = read_floats(in, centroids);
+          s->tq_plan.f_step = read_floats(in, centroids);
+          s->tq_plan.c_lo = read_floats(in, centroids);
+          s->tq_plan.c_step = read_floats(in, centroids);
+          for (size_t i = 0; i < centroids; ++i) {
+            if (!std::isfinite(s->tq_plan.f_lo[i]) || !std::isfinite(s->tq_plan.f_step[i]) ||
+                !std::isfinite(s->tq_plan.c_lo[i]) || !std::isfinite(s->tq_plan.c_step[i]) ||
+                s->tq_plan.f_step[i] < 0.0f || s->tq_plan.c_step[i] < 0.0f)
+              tqd::bad("IVFGraphIndex: invalid TieredQ compact calibration");
+          }
+        }
+      } else {
+        s->tq_plan.compact_meta = false;
+      }
       ivf_graph::prepare_tq_serving(*s);
-      s->tq_codes = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(n, s->tq_codec->bytes_per_vector()));
+      s->tq_codes = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(n, s->tq_plan.row_bytes));
     } else {
       if (in.u64() != 0 || in.u64() != 0) tqd::bad("IVFGraphIndex: unexpected TieredQ payload");
     }

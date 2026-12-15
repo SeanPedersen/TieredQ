@@ -12,12 +12,18 @@ namespace fast_rows {
 constexpr int16_t no_code=-1,ambiguous_code=-2;
 constexpr size_t int8_values=size_t(1)<<CHAR_BIT;
 
-inline void write_metadata(const FastScanCache& cache,size_t doc,size_t code_bytes,uint8_t* row) {
+inline void write_metadata(const FastScanCache& cache,size_t doc,size_t code_bytes,uint8_t* row,int fixed_cid=-1) {
   const Layout layout{code_bytes};
   auto store=[&](size_t offset,uint16_t bits) { row[offset]=uint8_t(bits); row[offset+1]=uint8_t(bits>>CHAR_BIT); };
-  row[layout.centroid_offset()]=cache.centroid[doc];
-  store(layout.factor_offset(),cache.factor[doc]);
-  store(layout.correction_offset(),cache.correction[doc]);
+  const uint8_t cid=fixed_cid>=0 ? uint8_t(fixed_cid) : (cache.centroid.empty() ? uint8_t(0) : cache.centroid[doc]);
+  row[layout.centroid_offset()]=cid;
+  if (cache.compact_meta) {
+    store(layout.factor_offset(),half_encode(std::clamp<double>(cache.factor_at(doc,int(cid)),-half_max,half_max)));
+    store(layout.correction_offset(),half_encode(std::clamp<double>(cache.correction_at(doc,int(cid)),-half_max,half_max)));
+  } else {
+    store(layout.factor_offset(),cache.factor[doc]);
+    store(layout.correction_offset(),cache.correction[doc]);
+  }
 }
 
 inline void read_code_words(const FastScanCache& cache,size_t doc,size_t code_bytes,uint8_t* row) {
@@ -162,7 +168,8 @@ class FastRowReader {
   FastRowReader(const FastRowReader&)=delete;
   FastRowReader& operator=(const FastRowReader&)=delete;
   // Writes count rows (stride bytes each) of the documents docs[0..count) stored in cache.
-  void read(const FastScanCache& cache,const uint32_t* docs,size_t count,uint8_t* rows) const {
+  // Optional cids[i] supplies the centroid id when cache.centroid is omitted (implicit-centroid IVF).
+  void read(const FastScanCache& cache,const uint32_t* docs,size_t count,uint8_t* rows,const uint8_t* cids=nullptr) const {
     using namespace fast_rows;
     std::fill_n(rows,count*stride_,uint8_t(0));
     if (cache.lookup) {
@@ -194,7 +201,7 @@ class FastRowReader {
     } else {
       for (size_t i=0;i<count;++i) read_level_codes(cache,tiers_,inverse_,docs[i],rows+i*stride_);
     }
-    for (size_t i=0;i<count;++i) write_metadata(cache,docs[i],code_bytes_,rows+i*stride_);
+    for (size_t i=0;i<count;++i) write_metadata(cache,docs[i],code_bytes_,rows+i*stride_,cids ? int(cids[i]) : -1);
   }
 
  private:
@@ -207,7 +214,7 @@ class FastRowReader {
 // Writes count rows (bytes_per_vector() each) of the documents docs[0..count) stored in cache, a model's fast storage.
 inline void read_fast_rows(const FastScanCache& cache,const std::vector<std::vector<float>>& levels,
                            const std::vector<TieredQTier>& tiers,size_t ranks,size_t code_bytes,size_t stride,
-                           const uint32_t* docs,size_t count,uint8_t* rows) {
-  FastRowReader(cache,levels,tiers,ranks,code_bytes,stride).read(cache,docs,count,rows);
+                           const uint32_t* docs,size_t count,uint8_t* rows,const uint8_t* cids=nullptr) {
+  FastRowReader(cache,levels,tiers,ranks,code_bytes,stride).read(cache,docs,count,rows,cids);
 }
 } // namespace tq::tieredq_detail

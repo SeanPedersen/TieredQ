@@ -37,6 +37,7 @@ TieredQ train_member_codec(const float* rows,size_t count,size_t dimensions,cons
   codec_config.metric=TieredQMetric::l2;
   codec_config.max_scan_bits=std::max(router_scan_bits,uint32_t(std::ceil(config.bits_per_dimension)));
   codec_config.fine_tiers=false;
+  codec_config.manifolds=1;
   codec_config.num_centroids=uint32_t(std::clamp<size_t>(count/members_per_codec_centroid,1,max_codec_centroids));
   return TieredQ::train(codec_config,rows,count,config.seed);
 }

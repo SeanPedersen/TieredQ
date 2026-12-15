@@ -57,6 +57,45 @@ inline void plane_scores_neon(const int8_t* w, const uint8_t* rows, size_t count
     scores[i] = terms[2 * i] + add + scale * float(dots[i]) - resid_weight * terms[2 * i + 1];
 }
 
+inline void plane_scores_u16_neon(const int8_t* w, const uint8_t* rows, size_t count, const uint16_t* terms,
+                                  float t0_step, float add, float scale, float resid_step,
+                                  int32_t* dots, float* scores) {
+  plane_rows_neon(w, rows, plane_bytes, nullptr, count, dots);
+  for (size_t i = 0; i < count; ++i)
+    scores[i] = float(terms[2 * i]) * t0_step + add + scale * float(dots[i]) - resid_step * float(terms[2 * i + 1]);
+}
+
+inline void nav_scores_batch_neon(const int8_t* w, size_t blocks, const uint8_t* base, size_t stride,
+                                  const uint16_t* terms, const uint32_t* index, size_t count, float t0_step,
+                                  float offset, float scale, float resid_step, float* out) {
+  for (size_t i = 0; i < count; ++i) {
+    const size_t rec = index ? size_t(index[i]) : i;
+    const int32_t dot = nibble_dot_neon(w, blocks, base + rec * stride);
+    out[i] = float(terms[2 * rec]) * t0_step + offset + scale * float(dot) - resid_step * float(terms[2 * rec + 1]);
+  }
+}
+
+inline void sq8_scores_batch_neon(const int16_t* w, const uint8_t* base, size_t dims, const float* norm2,
+                                  const uint32_t* index, size_t count, float query_norm2, float neg2_scale,
+                                  float* out) {
+  for (size_t i = 0; i < count; ++i) {
+    const size_t rec = index ? size_t(index[i]) : i;
+    out[i] = query_norm2 + norm2[rec] + neg2_scale * float(dot_u8_i16_neon(w, base + rec * dims, dims));
+  }
+}
+
+inline void gemv_abt_neon(const float* a, size_t inner, const float* b, size_t outputs, float* out) {
+  for (size_t o = 0; o < outputs; ++o) {
+    const float* row = b + o * inner;
+    float32x4_t acc = vdupq_n_f32(0);
+    size_t k = 0;
+    for (; k + 4 <= inner; k += 4) acc = vfmaq_f32(acc, vld1q_f32(a + k), vld1q_f32(row + k));
+    float sum = vaddvq_f32(acc);
+    for (; k < inner; ++k) sum += a[k] * row[k];
+    out[o] = sum;
+  }
+}
+
 inline int32_t dot_u8_i16_neon(const int16_t* weights, const uint8_t* codes, size_t dims) {
   int32x4_t acc = vdupq_n_s32(0);
   size_t i = 0;
@@ -178,8 +217,16 @@ inline float tq_score_neon(const TqPlan& plan, const uint8_t* doc, const TieredQ
     }
   }
   const size_t cb = plan.code_bytes;
-  const uint8_t cid = doc[cb];
-  const float factor = tieredq_detail::half_decode(uint16_t(doc[cb + 1]) | (uint16_t(doc[cb + 2]) << 8));
-  const float corr = tieredq_detail::half_decode(uint16_t(doc[cb + 3]) | (uint16_t(doc[cb + 4]) << 8));
-  return query.centroid_scores[cid] + query.correction_weights[cid] * corr + factor * (vaddvq_f32(acc) + tail);
+  const uint8_t cid = uint8_t(doc[cb] - plan.cid_offset);
+  const float dot = vaddvq_f32(acc) + tail;
+  float factor, corr;
+  if (plan.compact_meta) {
+    const float yf = plan.f_lo[cid] + plan.f_step[cid] * float(doc[cb + 1]);
+    factor = yf * yf;
+    corr = plan.c_lo[cid] + plan.c_step[cid] * float(doc[cb + 2]);
+  } else {
+    factor = tieredq_detail::half_decode(uint16_t(doc[cb + 1]) | (uint16_t(doc[cb + 2]) << 8));
+    corr = tieredq_detail::half_decode(uint16_t(doc[cb + 3]) | (uint16_t(doc[cb + 4]) << 8));
+  }
+  return query.centroid_scores[cid] + query.correction_weights[cid] * corr + factor * dot;
 }

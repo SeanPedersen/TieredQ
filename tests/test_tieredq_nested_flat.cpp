@@ -51,7 +51,9 @@ void exhaustive_test() {
   const auto data=clustered_rows(rows,seed),probes=clustered_rows(queries,seed+1);
   const auto index=flat(data,TieredQTierRows::suffix);
   const auto& refinement=index.nested().refinement();
-  const auto prefix=index.nested().index().codec().encode(data.data(),rows);
+  const auto documents=index.nested().index().id_documents();
+  std::vector<uint8_t> prefix(rows*index.nested().index().codec().bytes_per_vector());
+  index.nested().index().document_rows(documents.data(),rows,prefix.data());
   std::vector<uint8_t> suffix(rows*refinement.bytes_per_vector());
   refinement.encode(data.data(),rows,prefix.data(),suffix.data());
   require(index.size()==rows && index.storage_bytes()>=rows*index.nested().tier_bytes_per_vector(),"flat nested shape");

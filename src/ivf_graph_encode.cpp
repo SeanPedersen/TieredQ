@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <omp.h>
@@ -235,26 +236,26 @@ ResidualMoments residual_moments(const State& s, const CellSums& sums, const std
   return out;
 }
 
-void set_sketch_grid(State& s, const ResidualMoments& moments, bool full_sketch) {
+void set_sketch_grid(State& s, const ResidualMoments& moments, SketchTermBuffers& terms, bool full_sketch) {
   gaussian_grid(moments.sum, moments.sum2, double(s.rows), sketch_span, s.sketch_lo, s.sketch_step);
   const size_t n = s.rows;
   s.sketch_hi.resize(n * plane_bytes);
-  s.sketch_hi_terms.resize(2 * n);
+  terms.hi.resize(2 * n);
   if (full_sketch) {
     s.sketch_suffix.resize(n * suffix_bytes(s.pca_dims));
-    s.sketch_full_terms.resize(2 * n);
+    terms.full.resize(2 * n);
   }
 }
 
-void set_nav_grid(State& s, const std::vector<double>& sum, const std::vector<double>& sum2) {
+void set_nav_grid(State& s, const std::vector<double>& sum, const std::vector<double>& sum2, SketchTermBuffers& terms) {
   gaussian_grid(sum, sum2, double(s.rows), fine_span, s.nav_lo, s.nav_step);
   const size_t n = s.rows;
   s.nav_q4.resize(n * s.nav_bytes());
-  s.nav_terms.resize(2 * n);
+  terms.nav.resize(2 * n);
 }
 
-void encode_sketches(State& s, size_t first, size_t count, const float* z, bool record_order, const float* outside2,
-                     const std::vector<float>& decoded) {
+void encode_sketches(State& s, SketchTermBuffers& terms, size_t first, size_t count, const float* z, bool record_order,
+                     const float* outside2, const std::vector<float>& decoded) {
   const size_t pca = s.pca_dims, suffix = suffix_bytes(pca);
   const bool full_sketch = !s.sketch_suffix.empty();
   const bool do_nav = s.has_nav();
@@ -283,8 +284,8 @@ void encode_sketches(State& s, size_t first, size_t count, const float* z, bool 
           hi_term += v * v + 2.0f * c[d] * v;
         }
         pack_bitplane(codes.data(), pca, s.sketch_hi.data() + rec * plane_bytes, s.sketch_suffix.data() + rec * suffix);
-        s.sketch_full_terms[2 * rec] = norm2 + 2.0f * cross + outside;
-        s.sketch_full_terms[2 * rec + 1] = std::sqrt(outside);
+        terms.full[2 * rec] = norm2 + 2.0f * cross + outside;
+        terms.full[2 * rec + 1] = std::sqrt(outside);
       } else {
         // MSB-only sketch for graph-mode seeding: encode 2-bit MSBs of plane_dims and residual tail energy.
         for (size_t d = 0; d < plane_dims; ++d) {
@@ -305,8 +306,8 @@ void encode_sketches(State& s, size_t first, size_t count, const float* z, bool 
         }
       }
       const float hi_outside = outside + tail2;
-      s.sketch_hi_terms[2 * rec] = hi_term + hi_outside;
-      s.sketch_hi_terms[2 * rec + 1] = std::sqrt(hi_outside);
+      terms.hi[2 * rec] = hi_term + hi_outside;
+      terms.hi[2 * rec + 1] = std::sqrt(hi_outside);
       if (do_nav) {
         float nav_norm2 = 0;
         for (size_t d = 0; d < pca; ++d) {
@@ -320,34 +321,103 @@ void encode_sketches(State& s, size_t first, size_t count, const float* z, bool 
             const size_t d = b * block_dims + j;
             dst[b * (block_dims / 2) + j] = uint8_t(nav_codes[d] | (nav_codes[d + block_dims / 2] << 4));
           }
-        s.nav_terms[2 * rec] = nav_norm2 + outside;
-        s.nav_terms[2 * rec + 1] = std::sqrt(outside);
+        terms.nav[2 * rec] = nav_norm2 + outside;
+        terms.nav[2 * rec + 1] = std::sqrt(outside);
       }
     }
   }
 }
 
+void pack_affine_u16_terms(const std::vector<float>& src, std::vector<uint16_t>& dst, TermAffine& affine) {
+  constexpr float u16_max = 65535.0f;
+  if (src.empty()) {
+    dst.clear();
+    affine = {};
+    return;
+  }
+  const size_t pairs = src.size() / 2;
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  float min0 = inf, max0 = -inf, min1 = inf, max1 = -inf;
+  for (size_t i = 0; i < pairs; ++i) {
+    const float v0 = src[2 * i], v1 = src[2 * i + 1];
+    min0 = std::min(min0, v0);
+    max0 = std::max(max0, v0);
+    min1 = std::min(min1, v1);
+    max1 = std::max(max1, v1);
+  }
+  affine.lo[0] = min0;
+  affine.lo[1] = min1;
+  affine.step[0] = max0 > min0 ? (max0 - min0) / u16_max : 0.0f;
+  affine.step[1] = max1 > min1 ? (max1 - min1) / u16_max : 0.0f;
+  const float inv0 = affine.step[0] > 0.0f ? 1.0f / affine.step[0] : 0.0f;
+  const float inv1 = affine.step[1] > 0.0f ? 1.0f / affine.step[1] : 0.0f;
+  dst.resize(src.size());
+#pragma omp parallel for schedule(static) if (pairs >= 4096)
+  for (size_t i = 0; i < pairs; ++i) {
+    dst[2 * i] = inv0 > 0.0f ? uint16_t(std::clamp(std::rint((src[2 * i] - min0) * inv0), 0.0f, u16_max)) : 0;
+    dst[2 * i + 1] = inv1 > 0.0f ? uint16_t(std::clamp(std::rint((src[2 * i + 1] - min1) * inv1), 0.0f, u16_max)) : 0;
+  }
+}
+
+void finalize_sketch_terms(State& s, SketchTermBuffers& terms) {
+  pack_affine_u16_terms(terms.hi, s.sketch_hi_terms, s.sketch_hi_affine);
+  terms.hi = {};
+  pack_affine_u16_terms(terms.full, s.sketch_full_terms, s.sketch_full_affine);
+  terms.full = {};
+  pack_affine_u16_terms(terms.nav, s.nav_terms, s.nav_affine);
+  terms.nav = {};
+}
+
 void prepare_tq_serving(State& s) {
   if (!s.tq_codec) return;
-  tqd::TieredQAccess::release_encoder(*s.tq_codec);
-  tqd::TieredQAccess::compact(*s.tq_codec);
-  tqd::TieredQAccess::warm_gemm_basis(*s.tq_codec);
-  TqPlan plan;
-  plan.code_bytes = s.tq_codec->code_bytes();
-  plan.row_bytes = s.tq_codec->bytes_per_vector();
-  const auto& codec_levels = tqd::TieredQAccess::levels(*s.tq_codec);
-  std::vector<uint32_t> table_offsets(codec_levels.size(), UINT32_MAX);
-  for (const auto& t : s.tq_codec->tiers()) {
-    if (table_offsets[t.bits] == UINT32_MAX) {
-      table_offsets[t.bits] = uint32_t(plan.levels.size());
-      const auto& book = codec_levels[t.bits];
-      plan.levels.insert(plan.levels.end(), book.begin(), book.end());
+  const size_t global_cb = s.tq_codec->code_bytes();
+  const bool compact = s.tq_plan.compact_meta;
+  const size_t global_rb = compact ? (global_cb + 3) : s.tq_codec->bytes_per_vector();
+
+  auto build_sub_plan = [&](const TieredQ& sub, uint8_t cid_offset) {
+    TqPlan plan;
+    plan.code_bytes = global_cb;
+    plan.row_bytes = global_rb;
+    plan.cid_offset = cid_offset;
+    plan.compact_meta = compact;
+    const auto& codec_levels = tqd::TieredQAccess::levels(sub);
+    std::vector<uint32_t> table_offsets(codec_levels.size(), UINT32_MAX);
+    for (const auto& t : sub.tiers()) {
+      if (table_offsets[t.bits] == UINT32_MAX) {
+        table_offsets[t.bits] = uint32_t(plan.levels.size());
+        const auto& book = codec_levels[t.bits];
+        plan.levels.insert(plan.levels.end(), book.begin(), book.end());
+      }
+      plan.tiers.push_back({t.bit_offset, t.start, t.dimensions, t.bits, table_offsets[t.bits]});
     }
-    plan.tiers.push_back({t.bit_offset, t.start, t.dimensions, t.bits, table_offsets[t.bits]});
+    plan.levels.resize(plan.levels.size() + 32, 0.0f);
+    if (compact) {
+      const size_t k = sub.config().num_centroids;
+      plan.f_lo.assign(s.tq_plan.f_lo.begin() + cid_offset, s.tq_plan.f_lo.begin() + cid_offset + k);
+      plan.f_step.assign(s.tq_plan.f_step.begin() + cid_offset, s.tq_plan.f_step.begin() + cid_offset + k);
+      plan.c_lo.assign(s.tq_plan.c_lo.begin() + cid_offset, s.tq_plan.c_lo.begin() + cid_offset + k);
+      plan.c_step.assign(s.tq_plan.c_step.begin() + cid_offset, s.tq_plan.c_step.begin() + cid_offset + k);
+    }
+    return plan;
+  };
+
+  s.tq_plans.clear();
+  if (s.tq_codec->manifolds() == 1) {
+    tqd::TieredQAccess::release_encoder(*s.tq_codec);
+    tqd::TieredQAccess::compact(*s.tq_codec);
+    tqd::TieredQAccess::warm_gemm_basis(*s.tq_codec);
+    auto plan = build_sub_plan(*s.tq_codec, 0);
+    s.tq_plan = std::move(plan);
+    return;
   }
-  // Trailing zero pad guarantees 32-float AVX2 register loads for small tables stay in-bounds.
-  plan.levels.resize(plan.levels.size() + 32, 0.0f);
-  s.tq_plan = std::move(plan);
+
+  s.tq_plan.code_bytes = global_cb;
+  s.tq_plan.row_bytes = global_rb;
+  const size_t active = s.tq_codec->manifolds();
+  const uint32_t stride_c = s.tq_codec->local_centroids_stride();
+  s.tq_plans.reserve(active);
+  for (size_t m = 0; m < active; ++m)
+    s.tq_plans.push_back(build_sub_plan(s.tq_codec->manifold(m), uint8_t(m * stride_c)));
 }
 
 void encode_final(State& s, const float* rows) {
@@ -369,18 +439,87 @@ void encode_final(State& s, const float* rows) {
     tq_cfg.target_mode = TieredQIndexMode::full;
     tq_cfg.fine_tiers = false;
     tq_cfg.metric = s.config.final_metric;
+    tq_cfg.manifolds = 0;
+    tq_cfg.expected_rows = n;
     s.tq_codec = TieredQ::train_sampled(tq_cfg, rows, n, sample_ids.data(), sample_n, s.config.seed);
 
-    const size_t stride = s.tq_codec->bytes_per_vector();
-    s.tq_codes.resize(n * stride);
+    const size_t raw_stride = s.tq_codec->bytes_per_vector();
+    const size_t cb = s.tq_codec->code_bytes();
+    const bool use_compact = uint64_t(s.tq_codec->config().code_bits) * 4 <= uint64_t(dims) * 9;
     const size_t slab_rows = std::clamp<size_t>(encode_slab_bytes / (dims * sizeof(float)), 1024, 16384);
     std::vector<float> slab(std::min(n, slab_rows) * dims);
+
+    if (!use_compact) {
+      // High-precision (>= 3 bits/dim) rerank keeps exact FP16 metadata to avoid ~0.5 pp outlier stretch.
+      s.tq_codes.resize(n * raw_stride);
+      for (size_t first = 0; first < n; first += slab_rows) {
+        const size_t count = std::min(slab_rows, n - first);
+#pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < count; ++i)
+          std::copy_n(rows + size_t(s.ids[first + i]) * dims, dims, slab.data() + i * dims);
+        s.tq_codec->encode(slab.data(), count, s.tq_codes.data() + first * raw_stride);
+      }
+      s.tq_plan.compact_meta = false;
+      prepare_tq_serving(s);
+      return;
+    }
+
+    const size_t compact_stride = cb + 3;
+    const size_t K = s.tq_codec->config().num_centroids;
+    const tqd::Layout layout{cb};
+
+    // Stream slabs into compact (code_bytes + 3) rows + temporary float metadata for exact per-centroid calibration.
+    s.tq_codes.resize(n * compact_stride);
+    std::vector<float> raw_yf(n), raw_corr(n);
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    std::vector<float> fmin(K, inf), fmax(K, -inf), cmin(K, inf), cmax(K, -inf);
+    std::vector<uint8_t> seen(K, 0);
+
+    std::vector<uint8_t> raw_slab(std::min(n, slab_rows) * raw_stride);
     for (size_t first = 0; first < n; first += slab_rows) {
       const size_t count = std::min(slab_rows, n - first);
 #pragma omp parallel for schedule(static)
       for (size_t i = 0; i < count; ++i)
         std::copy_n(rows + size_t(s.ids[first + i]) * dims, dims, slab.data() + i * dims);
-      s.tq_codec->encode(slab.data(), count, s.tq_codes.data() + first * stride);
+      s.tq_codec->encode(slab.data(), count, raw_slab.data());
+#pragma omp parallel for schedule(static)
+      for (size_t i = 0; i < count; ++i) {
+        const uint8_t* src = raw_slab.data() + i * raw_stride;
+        uint8_t* dst = s.tq_codes.data() + (first + i) * compact_stride;
+        std::memcpy(dst, src, cb + 1);
+        raw_yf[first + i] = std::sqrt(std::max(0.0f, layout.factor(src)));
+        raw_corr[first + i] = layout.correction(src);
+      }
+      for (size_t i = 0; i < count; ++i) {
+        const uint8_t c = s.tq_codes[(first + i) * compact_stride + cb];
+        seen[c] = 1;
+        fmin[c] = std::min(fmin[c], raw_yf[first + i]);
+        fmax[c] = std::max(fmax[c], raw_yf[first + i]);
+        cmin[c] = std::min(cmin[c], raw_corr[first + i]);
+        cmax[c] = std::max(cmax[c], raw_corr[first + i]);
+      }
+    }
+    s.tq_plan.compact_meta = true;
+    s.tq_plan.f_lo.assign(K, 0.0f);
+    s.tq_plan.f_step.assign(K, 0.0f);
+    s.tq_plan.c_lo.assign(K, 0.0f);
+    s.tq_plan.c_step.assign(K, 0.0f);
+    std::vector<float> f_inv(K, 0.0f), c_inv(K, 0.0f);
+    for (size_t c = 0; c < K; ++c) {
+      if (!seen[c]) continue;
+      s.tq_plan.f_lo[c] = fmin[c];
+      s.tq_plan.f_step[c] = fmax[c] > fmin[c] ? (fmax[c] - fmin[c]) / 255.0f : 0.0f;
+      s.tq_plan.c_lo[c] = cmin[c];
+      s.tq_plan.c_step[c] = cmax[c] > cmin[c] ? (cmax[c] - cmin[c]) / 255.0f : 0.0f;
+      f_inv[c] = s.tq_plan.f_step[c] > 0.0f ? 1.0f / s.tq_plan.f_step[c] : 0.0f;
+      c_inv[c] = s.tq_plan.c_step[c] > 0.0f ? 1.0f / s.tq_plan.c_step[c] : 0.0f;
+    }
+#pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < n; ++i) {
+      uint8_t* dst = s.tq_codes.data() + i * compact_stride;
+      const uint8_t c = dst[cb];
+      dst[cb + 1] = f_inv[c] > 0.0f ? uint8_t(std::clamp<long>(std::lround((raw_yf[i] - s.tq_plan.f_lo[c]) * f_inv[c]), 0, 255)) : 0;
+      dst[cb + 2] = c_inv[c] > 0.0f ? uint8_t(std::clamp<long>(std::lround((raw_corr[i] - s.tq_plan.c_lo[c]) * c_inv[c]), 0, 255)) : 0;
     }
     prepare_tq_serving(s);
     return;

@@ -14,7 +14,8 @@ static_assert(lookup_vector_docs==16 && lookup_table_entries==16 && lookup_pair_
 inline float32x4_t half_quarter_neon(const uint16_t* halves) { return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(halves))); }
 struct LookupCentroidTermsNeon { float32x4_t centers,weights; };
 // Query centroid scores and correction weights of the 4 documents from doc.
-inline LookupCentroidTermsNeon lookup_centroid_terms_neon(const FastScanCache& cache,const FastScanLookupQuery& q,size_t doc) {
+inline LookupCentroidTermsNeon lookup_centroid_terms_neon(const FastScanCache& cache,const FastScanLookupQuery& q,size_t doc,int fixed_cid=-1) {
+  if (fixed_cid>=0) return {vdupq_n_f32(q.centroid_scores[size_t(fixed_cid)]),vdupq_n_f32(q.correction_weights[size_t(fixed_cid)])};
   float centers[lookup_neon_lanes],weights[lookup_neon_lanes];
   for (size_t lane=0;lane<lookup_neon_lanes;++lane) {
     const uint8_t cid=cache.centroid[doc+lane];
@@ -22,15 +23,45 @@ inline LookupCentroidTermsNeon lookup_centroid_terms_neon(const FastScanCache& c
   }
   return {vld1q_f32(centers),vld1q_f32(weights)};
 }
+inline float32x4_t u8_quarter_neon(const uint8_t* values) {
+  float lanes[lookup_neon_lanes]={float(values[0]),float(values[1]),float(values[2]),float(values[3])};
+  return vld1q_f32(lanes);
+}
+struct LookupCompactQuarterNeon { float32x4_t centers,weights,factor,correction; };
+inline LookupCompactQuarterNeon lookup_compact_quarter_neon(const FastScanCache& cache,const FastScanLookupQuery& q,size_t doc,int fixed_cid=-1) {
+  float32x4_t cen,cw,flo,fstep;
+  if (fixed_cid>=0) {
+    const auto m=single_compact_centroid_meta(cache,q.centroid_scores,q.correction_weights,size_t(fixed_cid));
+    cen=vdupq_n_f32(m.cen); cw=vdupq_n_f32(m.cw); flo=vdupq_n_f32(m.f_lo); fstep=vdupq_n_f32(m.f_step);
+  } else {
+    float c_arr[lookup_neon_lanes],w_arr[lookup_neon_lanes],fl_arr[lookup_neon_lanes],fs_arr[lookup_neon_lanes];
+    for (size_t lane=0;lane<lookup_neon_lanes;++lane) {
+      const auto m=single_compact_centroid_meta(cache,q.centroid_scores,q.correction_weights,size_t(cache.centroid[doc+lane]));
+      c_arr[lane]=m.cen; w_arr[lane]=m.cw; fl_arr[lane]=m.f_lo; fs_arr[lane]=m.f_step;
+    }
+    cen=vld1q_f32(c_arr); cw=vld1q_f32(w_arr); flo=vld1q_f32(fl_arr); fstep=vld1q_f32(fs_arr);
+  }
+  const auto fq=u8_quarter_neon(cache.factor_q.data()+doc);
+  const auto cq=u8_quarter_neon(cache.correction_q.data()+doc);
+  const auto y=vaddq_f32(flo,vmulq_f32(fstep,fq));
+  return {cen,cw,vmulq_f32(y,y),cq};
+}
 // Centroid score, plus correction weight times correction, plus factor times dot, for the 16 documents from doc.
 inline void lookup_epilogue_neon(const FastScanCache& cache,const FastScanLookupQuery& q,size_t doc,
-    const float32x4_t (&dot)[lookup_neon_quarters],float* out,size_t valid) {
+    const float32x4_t (&dot)[lookup_neon_quarters],float* out,size_t valid,int fixed_cid=-1) {
   alignas(16) float scores[lookup_vector_docs];
   for (size_t quarter=0;quarter<lookup_neon_quarters;++quarter) {
     const size_t at=doc+quarter*lookup_neon_lanes;
-    const auto terms=lookup_centroid_terms_neon(cache,q,at);
-    auto score=vaddq_f32(terms.centers,vmulq_f32(terms.weights,half_quarter_neon(cache.correction.data()+at)));
-    score=vaddq_f32(score,vmulq_f32(half_quarter_neon(cache.factor.data()+at),dot[quarter]));
+    float32x4_t score;
+    if (cache.compact_meta) {
+      const auto m=lookup_compact_quarter_neon(cache,q,at,fixed_cid);
+      score=vaddq_f32(m.centers,vmulq_f32(m.weights,m.correction));
+      score=vaddq_f32(score,vmulq_f32(m.factor,dot[quarter]));
+    } else {
+      const auto terms=lookup_centroid_terms_neon(cache,q,at,fixed_cid);
+      score=vaddq_f32(terms.centers,vmulq_f32(terms.weights,half_quarter_neon(cache.correction.data()+at)));
+      score=vaddq_f32(score,vmulq_f32(half_quarter_neon(cache.factor.data()+at),dot[quarter]));
+    }
     vst1q_f32(scores+quarter*lookup_neon_lanes,score);
   }
   std::copy_n(scores,valid,out);
@@ -70,14 +101,14 @@ inline void lookup_sections_neon(const FastScanLookupCache& lookup,const FastSca
 }
 template<size_t Vectors>
 inline void scan_lookup_vectors_neon(const FastScanCache& cache,const FastScanLookupQuery& q,const uint8_t* base,
-    size_t doc,size_t end,float* out) {
+    size_t doc,size_t end,float* out,int fixed_cid=-1) {
   float32x4_t dots[Vectors][lookup_neon_quarters];
   for (auto& vector:dots) for (auto& dot:vector) dot=vdupq_n_f32(0);
   lookup_sections_neon<Vectors>(*cache.lookup,q,base,0,cache.lookup->section_ends.size(),dots,
                                 cache.lookup->stride(doc/lookup_block_docs));
   for (size_t v=0;v<Vectors && doc+v*lookup_vector_docs<end;++v) {
     const size_t at=doc+v*lookup_vector_docs;
-    lookup_epilogue_neon(cache,q,at,dots[v],out+v*lookup_vector_docs,std::min(lookup_vector_docs,end-at));
+    lookup_epilogue_neon(cache,q,at,dots[v],out+v*lookup_vector_docs,std::min(lookup_vector_docs,end-at),fixed_cid);
   }
 }
 // Splits [first, first + count) into runs of up to lookup_neon_vectors vectors inside one block and calls
@@ -104,10 +135,14 @@ inline void for_lookup_vector_runs_neon(const FastScanCache& cache,size_t first,
   }
 }
 // Scores [first, first + count) into scores.
+inline void scan_fast_lookup_neon_range_cid(const FastScanCache& cache,const FastScanLookupQuery& q,
+    size_t first,size_t count,float* scores,int fixed_cid) {
+  for_lookup_vector_runs_neon(cache,first,count,scores,[&](auto vectors,const uint8_t* base,size_t doc,size_t end,float* out) {
+    scan_lookup_vectors_neon<decltype(vectors)::value>(cache,q,base,doc,end,out,fixed_cid);
+  });
+}
 inline void scan_fast_lookup_neon_range(const FastScanCache& cache,const FastScanLookupQuery& q,
     size_t first,size_t count,float* scores) {
-  for_lookup_vector_runs_neon(cache,first,count,scores,[&](auto vectors,const uint8_t* base,size_t doc,size_t end,float* out) {
-    scan_lookup_vectors_neon<decltype(vectors)::value>(cache,q,base,doc,end,out);
-  });
+  scan_fast_lookup_neon_range_cid(cache,q,first,count,scores,-1);
 }
 } // namespace tq::tieredq_detail

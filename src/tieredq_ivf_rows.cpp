@@ -21,7 +21,12 @@ void TieredQIVFIndex::document_rows(const uint32_t* documents,size_t count,uint8
   if (documents_.fine_tiers_) bad("document_rows does not serve fine-tier models");
   for (size_t i=0;i<count;++i)
     if (!live(documents[i])) bad("invalid stored document");
+  std::vector<uint8_t> cids;
+  if (documents_.fast_->centroid.empty()) {
+    cids.resize(count);
+    for (size_t i=0;i<count;++i) cids[i]=uint8_t(place_of(documents[i]).list);
+  }
   tieredq_detail::read_fast_rows(*documents_.fast_,model.levels_,model.tiers_,model.coded_dimensions(),model.code_bytes(),
-                                 model.bytes_per_vector(),documents,count,rows);
+                                 model.bytes_per_vector(),documents,count,rows,cids.empty() ? nullptr : cids.data());
 }
 } // namespace tq

@@ -16,7 +16,7 @@
 namespace tq {
 namespace tieredq_detail { struct FastFine; class FastRowReader; class StageProfile; struct FastScanCache; struct FastQueryBasis; struct EncoderData; class LazyEncoder;
                            struct TrainingRows;
-                           struct CoarseQuantizer; struct CoarseRouter; struct Writer; struct TieredQAccess; }
+                           struct CoarseQuantizer; struct CoarseRouter; struct Writer; struct Reader; struct TieredQAccess; }
 enum class TieredQIndexMode { fast, full };
 enum class TieredQKernel { automatic, scalar, avx2, avx512, neon };
 // Similarity an index serves; scores are always larger-is-better. Cosine normalizes rows and queries. L2 lifts rows
@@ -59,6 +59,12 @@ struct TieredQConfig {
   // 1.7x faster than 1 at 4 bits per dimension on landmark-nomic-760k for -0.36 pt recall@10 (-0.15 pt on DBpedia-100k)
   // (#69).
   uint32_t scale_search_stride = 1;
+  // Multi-manifold VQ: 0 (automatic) activates M in {2, 4, 8} when both the RAM amortization budget
+  // (<= 2.5 B/v extra model RAM) and spectral rate-distortion gain (>= 12% MSE reduction) justify it;
+  // 1 forces single-manifold; 2..16 forces M local manifolds (K_local = min(64, 256/M), zero extra bytes/vec).
+  uint32_t manifolds = 0;
+  // Dataset size hint for automatic manifold selection (0: uses the training sample row count).
+  uint64_t expected_rows = 0;
   static TieredQConfig target_bytes(uint32_t dimensions, uint32_t bytes);
   static TieredQConfig target_code_bits(uint32_t dimensions, uint32_t bits);
   static TieredQConfig target_bytes_per_vector(uint32_t dimensions, uint32_t bytes) {
@@ -87,6 +93,9 @@ struct TieredQQuery {
   // FP32 grouped scan plan and its float tables; queries without them use the per-coordinate kernels.
   std::vector<TieredQScanGroup> scan_groups;
   std::vector<float> scan_tables;
+  // Multi-manifold codec queries (empty for single-manifold models).
+  std::shared_ptr<std::vector<TieredQQuery>> manifold_queries;
+  std::vector<std::pair<double, double>> manifold_score_maps;
 };
 struct TieredQHit { float score; uint32_t id; };
 // Right-hand GEMM operand in K-major panels of PANEL columns (zero padded).
@@ -112,8 +121,19 @@ class TieredQ {
   // Width of the fast-scan prefix of fine-tier models (#26): tiers wider than it refine a prefix code of this width.
   // 0 for models without fine tiers.
   uint32_t fast_prefix_bits() const { return fast_prefix_bits_; }
-  size_t coded_dimensions() const { return sigma_.size(); }
-  size_t code_bytes() const { return (size_t(config_.code_bits) + 7) / 8; }
+  size_t coded_dimensions() const { return manifolds_.empty() ? sigma_.size() : manifolds_.front().sigma_.size(); }
+  size_t code_bytes() const { return manifolds_.empty() ? (size_t(config_.code_bits) + 7) / 8 : manifold_code_bytes_; }
+  size_t manifolds() const { return manifolds_.empty() ? 1 : manifolds_.size(); }
+  const TieredQ& manifold(size_t m) const { return manifolds_.empty() ? *this : manifolds_.at(m); }
+  uint32_t local_centroids_stride() const { return manifolds_.empty() ? config_.num_centroids : local_centroids_stride_; }
+  uint32_t nearest_manifold(const float* row) const;
+  void assign_manifolds(const float* rows, size_t count, uint32_t* out) const;
+  uint32_t manifold_of_centroid(uint8_t global_cid) const {
+    return manifolds_.empty() ? 0u : uint32_t(global_cid / local_centroids_stride_);
+  }
+  uint8_t local_centroid(uint8_t global_cid) const {
+    return manifolds_.empty() ? global_cid : uint8_t(global_cid % local_centroids_stride_);
+  }
   size_t metadata_bytes_per_vector() const;
   size_t bytes_per_vector() const { return code_bytes() + metadata_bytes_per_vector(); }
   size_t model_bytes() const;
@@ -191,6 +211,8 @@ class TieredQ {
   }
   // Format 3 stores the PCA basis as IEEE binary16; format-2 files (FP32 basis) still load and serve unchanged.
   // Format 4 adds the metric and its lift; inner-product models keep writing format 3.
+  // Format 5 stores a multi-manifold codec (M coarse centroids + M sub-codecs).
+  static constexpr uint32_t multi_manifold_model_format = 5;
   static constexpr uint32_t metric_model_format = 4;
   static constexpr uint32_t model_format = 3;
   static constexpr uint32_t fp32_basis_model_format = 2;
@@ -210,6 +232,14 @@ class TieredQ {
   friend class TieredQNestedIVFIndex;
   friend struct tieredq_detail::TieredQAccess;
   TieredQ() = default;
+  static TieredQ train_multi_manifold(TieredQConfig config, const float* sample, size_t rows, uint64_t seed);
+  std::vector<uint8_t> serialize_multi_manifold() const;
+  static TieredQ deserialize_multi_manifold(tieredq_detail::Reader& r, TieredQConfig cfg);
+  void encode_multi_manifold(const float* rows, size_t count, uint8_t* out, float* corrections) const;
+  void decode_multi_manifold(const uint8_t* payload, size_t count, float* rows) const;
+  TieredQQuery query_multi_manifold(const float* vector) const;
+  void score_multi_manifold(const uint8_t* payload, size_t count, const TieredQQuery& query,
+                            float* scores, TieredQKernel kernel) const;
   // The fast-scan view of a fine-tier model: the same model serving prefix tiers (none wider than its prefix width,
   // code_bits = their bits) without fine tiers; it shares the model's large arrays, and derived state is rebuilt as
   // on load.
@@ -232,10 +262,8 @@ class TieredQ {
   // L2 lift: input scale and the lower Cholesky factor of the lifted query second moment (row-major; the base map).
   float lift_scale_ = 1;
   std::vector<float> lift_base_map_;
-  // Derived (not serialized): inverse transpose of the base map, which whitens lifted queries, and both maps as
-  // GEMM panels.
+  // Derived (not serialized): inverse transpose of the base map, which whitens lifted queries (upper-triangular).
   std::vector<float> lift_query_map_;
-  TieredQPanels lift_base_panels_, lift_query_panels_;
   // Derived serving state (not serialized): float half norms supply query correction weights.
   std::vector<float> centroid_half_norms_;
   // Derived scan geometry (not serialized): window and shift per grouped FP32 lookup, built from tiers_.
@@ -263,6 +291,12 @@ class TieredQ {
   void prepare_lift();
   // Maps a model-space score of a query to the metric's score (identity except for L2).
   std::pair<double,double> score_map(const float* query) const;
+  // Multi-manifold state (empty for standard single-manifold codecs).
+  std::vector<TieredQ> manifolds_;
+  std::vector<float> manifold_centroids_;
+  std::vector<float> manifold_half_norms_;
+  uint32_t local_centroids_stride_ = 0;
+  size_t manifold_code_bytes_ = 0;
 };
 class TieredQIndex {
  public:
@@ -274,12 +308,14 @@ class TieredQIndex {
   TieredQIndex(TieredQIndex&& other) noexcept
       : codec_(std::move(other.codec_)), fast_mode_(other.fast_mode_), payload_(std::move(other.payload_)),
         fast_(std::move(other.fast_)), fine_tiers_(std::move(other.fine_tiers_)), fine_(std::move(other.fine_)),
-        count_(std::exchange(other.count_,0)) {}
+        count_(std::exchange(other.count_,0)), manifold_buckets_(std::move(other.manifold_buckets_)),
+        manifold_ids_(std::move(other.manifold_ids_)), manifold_sizes_(std::move(other.manifold_sizes_)) {}
   TieredQIndex& operator=(TieredQIndex&& other) noexcept {
     if (this!=&other) {
       codec_=std::move(other.codec_); fast_mode_=other.fast_mode_; payload_=std::move(other.payload_);
       fast_=std::move(other.fast_); fine_tiers_=std::move(other.fine_tiers_); fine_=std::move(other.fine_);
-      count_=std::exchange(other.count_,0);
+      count_=std::exchange(other.count_,0); manifold_buckets_=std::move(other.manifold_buckets_);
+      manifold_ids_=std::move(other.manifold_ids_); manifold_sizes_=std::move(other.manifold_sizes_);
     }
     return *this;
   }
@@ -327,12 +363,13 @@ class TieredQIndex {
   // Appends rows already encoded by codec() (bytes_per_vector() each).
   void add_encoded(const uint8_t* rows, size_t count);
   // Fills an empty fast-mode index from a serialized fast payload (tieredq_index_read.h).
-  template<class Reader> void read_fast_payload(Reader& reader, size_t rows);
+  template<class Reader> void read_fast_payload(Reader& reader, size_t rows, bool allow_implicit_centroid = false);
   friend class TieredQIVFIndex;
   friend class TieredQFastBlocks;
   std::shared_ptr<tieredq_detail::FastScanCache> make_fast_storage(
-      const uint8_t* rows, size_t count, bool lookup, int level_max) const;
-  std::shared_ptr<tieredq_detail::FastScanCache> make_fast_storage(const uint8_t* rows, size_t count) const;
+      const uint8_t* rows, size_t count, bool lookup, int level_max, bool compact_meta = true) const;
+  std::shared_ptr<tieredq_detail::FastScanCache> make_fast_storage(
+      const uint8_t* rows, size_t count, bool compact_meta = true) const;
   TieredQ codec_;
   bool fast_mode_ = false;
   // Exact-mode planes across 16 documents; empty for fast-only indexes.
@@ -342,6 +379,10 @@ class TieredQIndex {
   std::shared_ptr<const tieredq_detail::FastFine> fine_tiers_;
   std::vector<uint8_t> fine_;
   size_t count_ = 0;
+  // Multi-manifold flat index buckets (empty when codec_.manifolds() == 1).
+  std::vector<TieredQIndex> manifold_buckets_;
+  tieredq_detail::EliasFanoLists manifold_ids_;
+  std::vector<uint32_t> manifold_sizes_;
   const TieredQ& scan_codec() const;
   // Exact scores of scanned candidates; rows[i] is hits[i]'s prefix row (fine_read_slack readable bytes past each).
   void score_fine(const TieredQQuery& weights, TieredQHit* hits, size_t count, const uint8_t* const* rows) const;
@@ -540,6 +581,12 @@ class TieredQIVFIndex {
   void save(const std::string& path) const;
   static TieredQIVFIndex load(const std::string& path);
  private:
+  void build_multi_manifold(const RowLoader& rows, size_t count);
+  void search_rows_multi_manifold(const float* queries, size_t rows, size_t k, size_t nprobe,
+                                  float* scores, uint32_t* ids, TieredQPruning pruning, TieredQRouting routing) const;
+  std::vector<uint32_t> probe_lists_multi_manifold(const float* query, size_t nprobe, TieredQRouting routing) const;
+  void write_multi_manifold(tieredq_detail::Writer& writer) const;
+  static TieredQIVFIndex read_multi_manifold(TieredQ model, tieredq_detail::Reader& reader);
   std::vector<TieredQHit> search_hits(const float* query, const TieredQQuery* weights, size_t k, size_t nprobe,
                                       TieredQPruning pruning, TieredQRouting routing) const;
   void search_rows(const float* queries, const TieredQQuery* weights, size_t rows, size_t k, size_t nprobe,
@@ -578,5 +625,10 @@ class TieredQIVFIndex {
   std::shared_ptr<const tieredq_detail::CoarseQuantizer> coarse_;
   std::shared_ptr<const TieredQRouterConfig> router_config_;  // set by build_router()
   std::shared_ptr<const tieredq_detail::CoarseRouter> router_;
+  // Multi-manifold IVF storage (empty when codec().manifolds() == 1): each global list l belongs to one manifold
+  // list_manifold_[l], and its rows live contiguously at list_begin_[l] inside manifold_docs_[list_manifold_[l]].
+  std::vector<uint8_t> list_manifold_;
+  std::vector<uint8_t> list_local_cid_;
+  std::vector<TieredQIndex> manifold_docs_;
 };
 } // namespace tq

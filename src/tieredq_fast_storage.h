@@ -7,19 +7,27 @@
 
 namespace tq::tieredq_detail {
 // Version 3 payloads (#26) hold fine-tier indexes: version 2's prefix storage, then every document's fine bits.
-constexpr uint32_t fine_payload_version=3;
+// Version 4 payloads omit per-document centroid bytes when documents are grouped by codec centroid (TieredQIVFIndex lists=0).
+// Version 5 payloads store compact per-centroid 8+8 metadata (2 B/doc) with flags for implicit centroid and fine tiers.
+constexpr uint32_t fine_payload_version=3,fast_implicit_centroid_version=4,fast_compact_meta_version=5;
+constexpr uint32_t fast_flag_implicit_centroid=1u<<0,fast_flag_fine_tiers=1u<<1;
 constexpr uint32_t fast_payload_version=2,fast_lookup_kind=1,fast_levels_kind=2,fast_byte_code_kind=3,fast_packed_code_kind=4;
 constexpr size_t fast_metadata_bytes=sizeof(uint16_t)*2+sizeof(uint8_t);
+constexpr size_t fast_compact_metadata_bytes=sizeof(uint8_t)*2+sizeof(uint8_t);
 inline size_t fast_storage_bytes(const FastScanCache& cache) {
   size_t bytes=sizeof(cache)+cache.levels.capacity()+cache.factor.capacity()*sizeof(uint16_t)+cache.correction.capacity()*sizeof(uint16_t)+
-      cache.centroid.capacity()+(cache.lookup ? cache.lookup->allocated_bytes() : 0);
+      cache.factor_q.capacity()+cache.correction_q.capacity()+
+      (cache.f_lo.capacity()+cache.f_step.capacity()+cache.c_lo.capacity()+cache.c_step.capacity())*sizeof(float)+
+      cache.cal_seen.capacity()+cache.centroid.capacity()+(cache.lookup ? cache.lookup->allocated_bytes() : 0);
   bytes+=cache.code_offset.capacity()*sizeof(uint32_t)+cache.level_scale.capacity()*sizeof(float)+cache.tier_of.capacity();
   bytes+=cache.codebooks.capacity()*sizeof(std::vector<float>);
   for (const auto& book:cache.codebooks) bytes+=book.capacity()*sizeof(float);
   return bytes;
 }
 inline size_t fast_vector_bytes(const FastScanCache& cache) {
-  return (cache.lookup ? cache.lookup->pairs() : cache.level_block_bytes()/fast_scan_block_docs)+fast_metadata_bytes;
+  const size_t base_meta=cache.compact_meta ? fast_compact_metadata_bytes : fast_metadata_bytes;
+  const size_t meta_bytes=base_meta-(cache.centroid.empty() && cache.count ? sizeof(uint8_t) : 0);
+  return (cache.lookup ? cache.lookup->pairs() : cache.level_block_bytes()/fast_scan_block_docs)+meta_bytes;
 }
 inline std::shared_ptr<FastScanCache> copy_fast_storage(const FastScanCache& cache) {
   auto copy=std::make_shared<FastScanCache>(cache);
@@ -30,7 +38,9 @@ inline std::shared_ptr<FastScanCache> copy_fast_storage(const FastScanCache& cac
 inline void reserve_fast_rows(FastScanCache& cache,size_t total) {
   const size_t block_docs=cache.lookup ? lookup_block_docs : fast_scan_block_docs;
   const size_t blocks=(total+block_docs-1)/block_docs,padded=blocks*block_docs;
-  cache.factor.reserve(padded);cache.correction.reserve(padded);cache.centroid.reserve(padded);
+  if (cache.compact_meta) { cache.factor_q.reserve(padded); cache.correction_q.reserve(padded); }
+  else { cache.factor.reserve(padded); cache.correction.reserve(padded); }
+  cache.centroid.reserve(padded);
   if (cache.lookup) cache.lookup->codes.reserve(product(product(blocks,cache.lookup->pairs()),block_docs));
   else cache.levels.reserve(product(blocks,cache.level_block_bytes()));
 }
@@ -63,20 +73,32 @@ inline void append_fast_rows(FastScanCache& cache,const std::vector<std::vector<
     const size_t grown=headroom>values.max_size()-values.capacity() ? required : values.capacity()+headroom;
     values.reserve(std::max(required,grown));
   };
-  reserve(cache.factor,padded);reserve(cache.correction,padded);reserve(cache.centroid,padded);
+  if (cache.compact_meta) {
+    reserve(cache.factor_q,padded);reserve(cache.correction_q,padded);reserve(cache.centroid,padded);
+  } else {
+    reserve(cache.factor,padded);reserve(cache.correction,padded);reserve(cache.centroid,padded);
+  }
   if (cache.lookup) reserve(cache.lookup->codes,product(product(blocks,cache.lookup->pairs()),block_docs));
   else reserve(cache.levels,product(blocks,cache.level_block_bytes()));
-  cache.factor.resize(padded,0);cache.correction.resize(padded,0);cache.centroid.resize(padded,0);
+  if (cache.compact_meta) {
+    cache.factor_q.resize(padded,0);cache.correction_q.resize(padded,0);cache.centroid.resize(padded,0);
+  } else {
+    cache.factor.resize(padded,0);cache.correction.resize(padded,0);cache.centroid.resize(padded,0);
+  }
   if (cache.lookup) cache.lookup->codes.resize(product(product(blocks,cache.lookup->pairs()),block_docs),0);
   else cache.levels.resize(product(blocks,cache.level_block_bytes()),0);
   const size_t base_doc = cache.count;
+  if (cache.compact_meta) {
+    calibrate_compact_metadata(cache, base_doc, count, stride, code_bytes, centroids, rows);
+  } else {
 #pragma omp parallel for schedule(static) if(count >= 1024 && !omp_in_parallel())
-  for (size_t i = 0; i < count; ++i) {
-    const uint8_t* row = rows + i * stride;
-    const size_t doc = base_doc + i;
-    cache.factor[doc] = layout.half(row, layout.factor_offset());
-    cache.correction[doc] = layout.half(row, layout.correction_offset());
-    cache.centroid[doc] = row[code_bytes];
+    for (size_t i = 0; i < count; ++i) {
+      const uint8_t* row = rows + i * stride;
+      const size_t doc = base_doc + i;
+      cache.factor[doc] = layout.half(row, layout.factor_offset());
+      cache.correction[doc] = layout.half(row, layout.correction_offset());
+      cache.centroid[doc] = row[code_bytes];
+    }
   }
   if (cache.lookup) {
     pack_lookup_rows(*cache.lookup, rows, stride, base_doc, count);
@@ -127,11 +149,26 @@ template<class R,class C> void read_fast_bytes(R& reader,C& bytes,size_t expecte
   bytes.resize(expected);
   reader.bytes(bytes.data(),expected);
 }
-inline std::vector<uint8_t> serialize_fast_storage(const FastScanCache& cache,uint32_t version=fast_payload_version) {
+inline std::vector<uint8_t> serialize_fast_storage(const FastScanCache& cache,uint32_t version=fast_payload_version,
+                                                   uint32_t flags=0) {
   Writer writer;writer.u32(version);
+  if (version==fast_compact_meta_version) writer.u32(flags);
   writer.u32(cache.lookup ? fast_lookup_kind : cache.code_lookup() ? fast_packed_code_kind : fast_levels_kind);
   writer.u32(cache.lookup ? 0 : uint32_t(cache.level_max));
-  writer.halves(cache.factor.owned());writer.halves(cache.correction.owned());write_fast_bytes(writer,cache.centroid);
+  if (version==fast_compact_meta_version) {
+    const uint32_t k=uint32_t(cache.f_lo.size());
+    writer.u32(k);
+    for (float v:cache.f_lo) writer.f32(v);
+    for (float v:cache.f_step) writer.f32(v);
+    for (float v:cache.c_lo) writer.f32(v);
+    for (float v:cache.c_step) writer.f32(v);
+    write_fast_bytes(writer,cache.factor_q);
+    write_fast_bytes(writer,cache.correction_q);
+    if (!(flags&fast_flag_implicit_centroid)) write_fast_bytes(writer,cache.centroid);
+  } else {
+    writer.halves(cache.factor.owned());writer.halves(cache.correction.owned());
+    if (version!=fast_implicit_centroid_version) write_fast_bytes(writer,cache.centroid);
+  }
   if (cache.lookup) write_fast_bytes(writer,cache.lookup->codes); else write_fast_bytes(writer,cache.levels);
   return std::move(writer.data);
 }
@@ -158,20 +195,42 @@ inline void validate_packed_codes(const FastScanCache& cache) {
   }
 }
 // Parses directly into the cache; R is an in-memory Reader or a file StreamReader.
-template<class R> void read_fast_storage(R& reader,FastScanCache& cache,size_t count,size_t centroids,bool byte_codes=false) {
+template<class R> void read_fast_storage(R& reader,FastScanCache& cache,size_t count,size_t centroids,bool byte_codes=false,
+                                         bool implicit_centroid=false,bool compact_meta=false) {
   const size_t block_docs=cache.lookup ? lookup_block_docs : fast_scan_block_docs;
   cache.count=count;cache.blocks=(count+block_docs-1)/block_docs;
+  cache.compact_meta=compact_meta;
   const size_t padded=product(cache.blocks,block_docs);
-  auto halves=[&](BlockArray<uint16_t>& values) {
-    if (reader.u64()!=padded || padded>reader.remaining()/sizeof(uint16_t)) bad("invalid fast metadata length");
-    std::vector<uint8_t> bytes(product(padded,sizeof(uint16_t)));reader.bytes(bytes.data(),bytes.size());
-    values.resize(padded);
-    for (size_t i=0;i<padded;++i) values[i]=uint16_t(bytes[2*i]|uint16_t(bytes[2*i+1])<<8);
-    constexpr uint16_t exponent_mask=0x7c00;
-    if (std::any_of(values.begin(),values.end(),[](uint16_t v){return (v&exponent_mask)==exponent_mask;})) bad("nonfinite fast metadata");
-  };
-  halves(cache.factor);halves(cache.correction);read_fast_bytes(reader,cache.centroid,padded);
-  if (std::any_of(cache.centroid.begin(),cache.centroid.end(),[&](uint8_t id){return id>=centroids;})) bad("invalid fast centroid id");
+  if (compact_meta) {
+    const uint32_t k=reader.u32();
+    if (k!=centroids) bad("invalid compact calibration length");
+    cache.f_lo.resize(k);cache.f_step.resize(k);cache.c_lo.resize(k);cache.c_step.resize(k);
+    read_f32_array(reader,cache.f_lo.data(),k);
+    read_f32_array(reader,cache.f_step.data(),k);
+    read_f32_array(reader,cache.c_lo.data(),k);
+    read_f32_array(reader,cache.c_step.data(),k);
+    for (size_t c=0;c<k;++c) if (cache.f_step[c]<0.0f || cache.c_step[c]<0.0f) bad("negative compact calibration step");
+    cache.cal_seen.assign(k,count ? uint8_t(1) : uint8_t(0));
+    cache.factor={};cache.correction={};
+    read_fast_bytes(reader,cache.factor_q,padded);
+    read_fast_bytes(reader,cache.correction_q,padded);
+  } else {
+    auto halves=[&](BlockArray<uint16_t>& values) {
+      if (reader.u64()!=padded || padded>reader.remaining()/sizeof(uint16_t)) bad("invalid fast metadata length");
+      std::vector<uint8_t> bytes(product(padded,sizeof(uint16_t)));reader.bytes(bytes.data(),bytes.size());
+      values.resize(padded);
+      for (size_t i=0;i<padded;++i) values[i]=uint16_t(bytes[2*i]|uint16_t(bytes[2*i+1])<<8);
+      constexpr uint16_t exponent_mask=0x7c00;
+      if (std::any_of(values.begin(),values.end(),[](uint16_t v){return (v&exponent_mask)==exponent_mask;})) bad("nonfinite fast metadata");
+    };
+    halves(cache.factor);halves(cache.correction);
+  }
+  if (!implicit_centroid) {
+    read_fast_bytes(reader,cache.centroid,padded);
+    if (std::any_of(cache.centroid.begin(),cache.centroid.end(),[&](uint8_t id){return id>=centroids;})) bad("invalid fast centroid id");
+  } else {
+    cache.centroid={};
+  }
   if (cache.lookup) read_fast_bytes(reader,cache.lookup->codes,product(product(cache.blocks,cache.lookup->pairs()),block_docs));
   else if (byte_codes) {
     std::vector<int8_t> bytes;

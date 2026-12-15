@@ -33,13 +33,22 @@ ResidualMoments residual_moments(const IVFGraphIndex::State& s, const float* z, 
 // The same from per-cell sums, without z.
 ResidualMoments residual_moments(const IVFGraphIndex::State& s, const CellSums& sums,
                                  const std::vector<uint32_t>& position, const std::vector<float>& decoded);
-void set_sketch_grid(IVFGraphIndex::State& s, const ResidualMoments& moments, bool full_sketch = true);
+// Temporary FP32 term buffers populated during sketch encoding and immediately compacted into scaled binary16.
+struct SketchTermBuffers {
+  std::vector<float> hi, full, nav;
+};
+
+void set_sketch_grid(IVFGraphIndex::State& s, const ResidualMoments& moments, SketchTermBuffers& terms,
+                     bool full_sketch = true);
 // Optional 4-bit PCA navigation grid (when dimensions > pca_dims and graph_k > 0), from z's per-dim sum and sum2.
-void set_nav_grid(IVFGraphIndex::State& s, const std::vector<double>& sum, const std::vector<double>& sum2);
+void set_nav_grid(IVFGraphIndex::State& s, const std::vector<double>& sum, const std::vector<double>& sum2,
+                  SketchTermBuffers& terms);
 // Sketch codes and score terms of records [first, first + count). z holds those records' projections in record order
 // (record_order) or all rows in input order; outside2 is by input row. Also encodes nav_q4 when allocated.
-void encode_sketches(IVFGraphIndex::State& s, size_t first, size_t count, const float* z, bool record_order,
-                     const float* outside2, const std::vector<float>& decoded);
+void encode_sketches(IVFGraphIndex::State& s, SketchTermBuffers& terms, size_t first, size_t count, const float* z,
+                     bool record_order, const float* outside2, const std::vector<float>& decoded);
+// Compacts temporary FP32 term buffers into overflow-safe scaled binary16 serving arrays and releases the temporaries.
+void finalize_sketch_terms(IVFGraphIndex::State& s, SketchTermBuffers& terms);
 // SQ8 (per-dimension min/max), FP16, or TieredQ rows in record order.
 void encode_final(IVFGraphIndex::State& s, const float* rows);
 }  // namespace tq::ivf_graph

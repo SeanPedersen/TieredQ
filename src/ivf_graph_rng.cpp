@@ -86,7 +86,8 @@ class RecordScorer {
   float nav_pair(uint32_t a, uint32_t b) const {
     const float pca_d2 = k_.l2_nibble_pair(s_.nav_step.data(), nav_blocks_, s_.nav_q4.data() + size_t(a) * nav_bytes_,
                                            s_.nav_q4.data() + size_t(b) * nav_bytes_);
-    const float oa = s_.nav_terms[2 * size_t(a) + 1], ob = s_.nav_terms[2 * size_t(b) + 1];
+    const float oa = s_.nav_affine.lo[1] + s_.nav_affine.step[1] * float(s_.nav_terms[2 * size_t(a) + 1]);
+    const float ob = s_.nav_affine.lo[1] + s_.nav_affine.step[1] * float(s_.nav_terms[2 * size_t(b) + 1]);
     return std::max(0.0f, pca_d2 + oa * oa + ob * ob - 2.0f * gamma_ * oa * ob);
   }
 

@@ -29,7 +29,7 @@ class PythonIndex {
  public:
   PythonIndex(uint32_t dimensions, uint32_t code_bits, const std::string& mode, const std::string& metric,
               std::optional<double> allocation_power, bool exact_fast_scores, uint32_t max_scan_bits,
-              bool fine_tiers, uint32_t max_tier_bits, uint32_t scale_search_stride)
+              bool fine_tiers, uint32_t max_tier_bits, uint32_t scale_search_stride, uint32_t manifolds)
       : config_(tq::TieredQConfig::target_code_bits(dimensions, code_bits)), mode_(parse_index_mode(mode)) {
     // Full-target training keeps Lloyd-Max books, whose fast scan is bit-exact with the codec but slower (#13).
     config_.target_mode = exact_fast_scores ? tq::TieredQIndexMode::full : mode_;
@@ -39,6 +39,7 @@ class PythonIndex {
     config_.fine_tiers = fine_tiers && mode_ != tq::TieredQIndexMode::full;
     config_.max_tier_bits = max_tier_bits;
     config_.scale_search_stride = scale_search_stride;
+    config_.manifolds = manifolds;
     if (allocation_power) {
       if (!(*allocation_power > 0)) throw std::invalid_argument("allocation_power must be positive");
       config_.allocation_power = *allocation_power;
@@ -64,6 +65,10 @@ class PythonIndex {
   }
   const char* mode() const { return mode_==tq::TieredQIndexMode::fast ? "fast" : "full"; }
   const char* metric() const { return metric_name(config_.metric); }
+  size_t manifolds() const {
+    std::shared_lock lock(mutex_);
+    return index_ ? index_->codec().manifolds() : size_t(config_.manifolds);
+  }
   size_t storage_bytes() const {
     std::shared_lock lock(mutex_);
     return index_ ? index_->storage_bytes() : 0;
@@ -170,10 +175,10 @@ nb::tuple search_result(const PythonIndex& index, FloatArray queries, size_t k, 
 void bind_index(nb::module_& module) {
   nb::class_<PythonIndex>(module, "TieredQIndex", "Trained exhaustive in-memory vector index.")
       .def(nb::init<uint32_t, uint32_t, const std::string&, const std::string&, std::optional<double>, bool, uint32_t,
-                    bool, uint32_t, uint32_t>(),
+                    bool, uint32_t, uint32_t, uint32_t>(),
            "dimensions"_a, "code_bits"_a, nb::kw_only(), "mode"_a = "fast", "metric"_a = "ip",
            "allocation_power"_a = nb::none(), "exact_fast_scores"_a = false, "max_scan_bits"_a = 0, "fine_tiers"_a = true,
-           "max_tier_bits"_a = 12, "scale_search_stride"_a = 1,
+           "max_tier_bits"_a = 12, "scale_search_stride"_a = 1, "manifolds"_a = 0,
            "metric is 'ip', 'cosine' or 'l2' (scores are -squared distances); allocation_power overrides the\n"
            "variance power bit allocation uses (default: 1.5 for ip/cosine, 0.5 for ip on rows of varying norm, 1 for\n"
            "l2). The 0.5 default assumes queries unlike the rows (asymmetric retrieval); pass 1.5 if they follow the\n"
@@ -193,6 +198,7 @@ void bind_index(nb::module_& module) {
                    nb::call_guard<nb::gil_scoped_release>())
       .def_prop_ro("mode", &PythonIndex::mode)
       .def_prop_ro("metric", &PythonIndex::metric)
+      .def_prop_ro("manifolds", &PythonIndex::manifolds, nb::call_guard<nb::gil_scoped_release>())
       .def_prop_ro("storage_bytes", &PythonIndex::storage_bytes,
                    "Allocated vector-data bytes, excluding shared models and query scratch.",
                    nb::call_guard<nb::gil_scoped_release>())

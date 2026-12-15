@@ -45,26 +45,29 @@ QueryEngine::QueryEngine(const IVFGraphIndex::State& state, const IVFGraphSearch
 void QueryEngine::route(const float* queries, size_t count) {
   const size_t dims = state_.dimensions(), pca = state_.pca_dims;
   z_.resize(count * pca);
-  gemm_abt(queries, count, dims, dims, state_.basis.data(), pca, z_.data());
+  if (count == 1)
+    kernels_.gemv_abt(queries, dims, state_.basis.data(), pca, z_.data());
+  else
+    gemm_abt(queries, count, dims, dims, state_.basis.data(), pca, z_.data());
   resid_.resize(count);
   const bool has_outside = dims > pca;
   for (size_t j = 0; j < count; ++j) {
     float* z = z_.data() + j * pca;
-    float z_norm2 = 0, centered2 = 0;
+    float z_norm2 = 0;
     for (size_t p = 0; p < pca; ++p) {
       z[p] -= state_.basis_offset[p];
       if (has_outside) z_norm2 += z[p] * z[p];
     }
     if (has_outside) {
-      const float* q = queries + j * dims;
-      for (size_t d = 0; d < dims; ++d) centered2 += (q[d] - state_.mean[d]) * (q[d] - state_.mean[d]);
+      const float centered2 = kernels_.l2_f32(queries + j * dims, state_.mean.data(), dims);
       resid_[j] = std::sqrt(std::max(centered2 - z_norm2, 0.0f));
     } else {
       resid_[j] = 0.0f;
     }
   }
   coarse_scores(count);
-  if (!input_rows_ && !nav_only_ && state_.config.final_stage == IVFGraphFinal::tieredq) {
+  if (!input_rows_ && !nav_only_ && state_.config.final_stage == IVFGraphFinal::tieredq &&
+      state_.tq_codec->manifolds() == 1) {
     // Small cosine/ip batches are memory-bandwidth bound on the FP32 GEMM basis; FP16 panels cut traffic 2x.
     if (count <= 4 && state_.config.final_metric != TieredQMetric::l2)
       tq_queries_ = state_.tq_codec->query_weights(queries, count);
@@ -86,7 +89,10 @@ void QueryEngine::route_projected(const float* z, const float* outside2, size_t 
 void QueryEngine::coarse_scores(size_t count) {
   const size_t lists = state_.lists;
   coarse_.resize(count * lists);
-  gemm_abt(z_.data(), count, state_.coarse_dims, state_.pca_dims, state_.coarse.data(), lists, coarse_.data());
+  if (count == 1)
+    kernels_.gemv_abt(z_.data(), state_.coarse_dims, state_.coarse.data(), lists, coarse_.data());
+  else
+    gemm_abt(z_.data(), count, state_.coarse_dims, state_.pca_dims, state_.coarse.data(), lists, coarse_.data());
   for (size_t j = 0; j < count; ++j)
     for (size_t c = 0; c < lists; ++c) coarse_[j * lists + c] = state_.coarse_norm[c] - 2.0f * coarse_[j * lists + c];
 }
@@ -181,7 +187,10 @@ void QueryEngine::scan_sketches(const float* z, float resid) {
   for (size_t d = plane_dims; d < s.pca_dims; ++d) tail_norm2 += z[d] * z[d];
   const float p1_offset = -2.0f * msb_offset(z, s.sketch_lo.data(), s.sketch_step.data());
   const float p1_scale = -2.0f * msb_step * sketch_q_.scale;
-  const float p1_resid_weight = 2.0f * s.config.gamma * std::sqrt(resid * resid + tail_norm2);
+  const float p1_resid = 2.0f * s.config.gamma * std::sqrt(resid * resid + tail_norm2);
+  const float p1_t0_step = s.sketch_hi_affine.step[0];
+  const float p1_resid_step = p1_resid * s.sketch_hi_affine.step[1];
+  const float p1_eff_offset = p1_offset + s.sketch_hi_affine.lo[0] - p1_resid * s.sketch_hi_affine.lo[1];
   size_t total = 0;
   for (const uint32_t pos : fine_sel_) total += s.record_offsets[pos + 1] - s.record_offsets[pos];
   records_.resize(total);
@@ -192,9 +201,9 @@ void QueryEngine::scan_sketches(const float* z, float resid) {
     const uint32_t first = s.record_offsets[pos], count = s.record_offsets[pos + 1] - first;
     if (!count) continue;
     std::iota(records_.begin() + std::ptrdiff_t(at), records_.begin() + std::ptrdiff_t(at + count), first);
-    kernels_.plane_scores(sketch_w_.data(), s.sketch_hi.data() + size_t(first) * plane_bytes, count,
-                          s.sketch_hi_terms.data() + 2 * size_t(first), pos_score_[pos] + p1_offset, p1_scale,
-                          p1_resid_weight, hi_dots_.data() + at, scores_.data() + at);
+    kernels_.plane_scores_u16(sketch_w_.data(), s.sketch_hi.data() + size_t(first) * plane_bytes, count,
+                              s.sketch_hi_terms.data() + 2 * size_t(first), p1_t0_step, pos_score_[pos] + p1_eff_offset,
+                              p1_scale, p1_resid_step, hi_dots_.data() + at, scores_.data() + at);
     at += count;
   }
   const size_t rerank = params_.rerank;
@@ -211,12 +220,15 @@ void QueryEngine::scan_sketches(const float* z, float resid) {
   kernels_.suffix_rows(sketch_w_.data(), tail_blocks_, s.sketch_suffix.data(), suffix_bytes_, positions_.data(),
                        positions_.size(), suffix_dots_.data());
   exact_.resize(positions_.size());
+  const float full_t0_step = s.sketch_full_affine.step[0];
+  const float full_resid_step = resid_weight_ * s.sketch_full_affine.step[1];
+  const float full_eff_offset = sketch_offset_ + s.sketch_full_affine.lo[0] - resid_weight_ * s.sketch_full_affine.lo[1];
   for (size_t i = 0; i < positions_.size(); ++i) {
     const uint32_t rec = positions_[i];
-    const float* terms = s.sketch_full_terms.data() + 2 * size_t(rec);
+    const uint16_t* terms = s.sketch_full_terms.data() + 2 * size_t(rec);
     const int32_t dot = 4 * hi_dots_[selection_[i]] + suffix_dots_[i];
-    exact_[i] = terms[0] + sketch_offset_ + pos_score_[s.record_cell[rec]] + sketch_scale_ * float(dot) -
-                resid_weight_ * terms[1];
+    exact_[i] = float(terms[0]) * full_t0_step + full_eff_offset + pos_score_[s.record_cell[rec]] +
+                sketch_scale_ * float(dot) - full_resid_step * float(terms[1]);
   }
   select_smallest(exact_.data(), exact_.size(), rerank, selection_, select_);
   for (auto& sel : selection_) sel = positions_[sel];
@@ -226,22 +238,32 @@ void QueryEngine::prepare_nav(const float* z, float resid) {
   const auto& s = state_;
   nav_q_ = quantize(z, s.nav_lo.data(), s.nav_step.data());
   quantized_weights(z, s.nav_step.data(), s.pca_dims, nav_q_.scale, nav_w_);
-  nav_offset_ = -2.0f * nav_q_.offset;
+  const float rw = 2.0f * s.config.gamma * resid;
+  nav_t0_step_ = s.nav_affine.step[0];
+  nav_offset_ = -2.0f * nav_q_.offset + s.nav_affine.lo[0] - rw * s.nav_affine.lo[1];
   nav_scale_ = -2.0f * nav_q_.scale;
-  nav_resid_weight_ = 2.0f * s.config.gamma * resid;
+  nav_resid_step_ = rw * s.nav_affine.step[1];
 }
 
 float QueryEngine::score_nav(uint32_t rec) const {
   const auto& s = state_;
   const int32_t dot = kernels_.nibble_dot(nav_w_.data(), nav_blocks_, s.nav_q4.data() + size_t(rec) * nav_bytes_);
-  const float* terms = s.nav_terms.data() + 2 * size_t(rec);
-  return terms[0] + nav_offset_ + nav_scale_ * float(dot) - nav_resid_weight_ * terms[1];
+  const uint16_t* terms = s.nav_terms.data() + 2 * size_t(rec);
+  return float(terms[0]) * nav_t0_step_ + nav_offset_ + nav_scale_ * float(dot) - nav_resid_step_ * float(terms[1]);
 }
 
 void QueryEngine::prepare_final(size_t slot, const float* query) {
   const auto& s = state_;
   if (!query || input_rows_) return;
   if (s.config.final_stage == IVFGraphFinal::tieredq) {
+    if (s.tq_codec->manifolds() > 1) {
+      const size_t active = s.tq_codec->manifolds();
+      tq_m_queries_.resize(active);
+      tq_m_ready_.assign(active, 0);
+      tq_m_scale_.assign(active, 2.0f);
+      tq_m_offset_.assign(active, 2.0f);
+      return;
+    }
     if (slot < tq_queries_.size()) {
       tq_query_ = &tq_queries_[slot];
     } else {
@@ -289,7 +311,23 @@ float QueryEngine::score_final_fast(const float* query, uint32_t rec) const {
   const size_t dims = s.dimensions();
   if (input_rows_) return kernels_.l2_f32(query, input_rows_ + size_t(s.ids[rec]) * dims, dims);
   if (s.config.final_stage == IVFGraphFinal::tieredq) {
-    const float raw = kernels_.tq_score(s.tq_plan, s.tq_codes.data() + size_t(rec) * tq_stride_, *tq_query_);
+    const uint8_t* doc = s.tq_codes.data() + size_t(rec) * tq_stride_;
+    if (s.tq_codec->manifolds() > 1) {
+      const uint32_t m = s.tq_codec->manifold_of_centroid(doc[s.tq_plan.code_bytes]);
+      if (!tq_m_ready_[m]) {
+        const TieredQ& sub = s.tq_codec->manifold(m);
+        tq_m_queries_[m] = sub.query_weights(query);
+        if (s.config.final_metric == TieredQMetric::l2) {
+          const auto [scale, offset] = tieredq_detail::TieredQAccess::score_map(sub, query);
+          tq_m_scale_[m] = float(scale);
+          tq_m_offset_[m] = float(-offset);
+        }
+        tq_m_ready_[m] = 1;
+      }
+      const float raw = kernels_.tq_score(s.tq_plans[m], doc, tq_m_queries_[m]);
+      return tq_m_offset_[m] - tq_m_scale_[m] * raw;
+    }
+    const float raw = kernels_.tq_score(s.tq_plan, doc, *tq_query_);
     return tq_dist_offset_ - tq_dist_scale_ * raw;
   }
   if (s.config.final_stage == IVFGraphFinal::fp16)
@@ -303,7 +341,23 @@ float QueryEngine::score_final_exact(const float* query, uint32_t rec) const {
   const size_t dims = s.dimensions();
   if (input_rows_) return kernels_.l2_f32(query, input_rows_ + size_t(s.ids[rec]) * dims, dims);
   if (s.config.final_stage == IVFGraphFinal::tieredq) {
-    const float raw = kernels_.tq_score(s.tq_plan, s.tq_codes.data() + size_t(rec) * tq_stride_, *tq_query_);
+    const uint8_t* doc = s.tq_codes.data() + size_t(rec) * tq_stride_;
+    if (s.tq_codec->manifolds() > 1) {
+      const uint32_t m = s.tq_codec->manifold_of_centroid(doc[s.tq_plan.code_bytes]);
+      if (!tq_m_ready_[m]) {
+        const TieredQ& sub = s.tq_codec->manifold(m);
+        tq_m_queries_[m] = sub.query_weights(query);
+        if (s.config.final_metric == TieredQMetric::l2) {
+          const auto [scale, offset] = tieredq_detail::TieredQAccess::score_map(sub, query);
+          tq_m_scale_[m] = float(scale);
+          tq_m_offset_[m] = float(-offset);
+        }
+        tq_m_ready_[m] = 1;
+      }
+      const float raw = kernels_.tq_score(s.tq_plans[m], doc, tq_m_queries_[m]);
+      return tq_m_offset_[m] - tq_m_scale_[m] * raw;
+    }
+    const float raw = kernels_.tq_score(s.tq_plan, doc, *tq_query_);
     return tq_dist_offset_ - tq_dist_scale_ * raw;
   }
   if (s.config.final_stage == IVFGraphFinal::fp16)
@@ -316,18 +370,31 @@ void QueryEngine::seed_fine_cells(const float* query, bool use_nav) {
   const size_t dims = s.dimensions();
   const bool is_sq8 = !use_nav && !input_rows_ && s.config.final_stage == IVFGraphFinal::sq8;
   const bool is_tq = !use_nav && !input_rows_ && s.config.final_stage == IVFGraphFinal::tieredq;
+  if (use_nav || is_sq8) {
+    for (const uint32_t pos : fine_sel_) {
+      const uint32_t first = s.record_offsets[pos], last = s.record_offsets[pos + 1];
+      const size_t count = last - first;
+      if (!count) continue;
+      scores_.resize(count);
+      if (use_nav) {
+        kernels_.nav_scores_batch(nav_w_.data(), nav_blocks_, s.nav_q4.data() + size_t(first) * nav_bytes_, nav_bytes_,
+                                  s.nav_terms.data() + 2 * size_t(first), nullptr, count, nav_t0_step_, nav_offset_,
+                                  nav_scale_, nav_resid_step_, scores_.data());
+      } else {
+        kernels_.sq8_scores_batch(sq8_w_.data(), s.sq8.data() + size_t(first) * dims, dims,
+                                  s.sq8_norm2.data() + first, nullptr, count, query_norm2_, -2.0f * sq8_w_scale_,
+                                  scores_.data());
+      }
+      for (size_t i = 0; i < count; ++i) best_.emplace_back(scores_[i], first + uint32_t(i));
+    }
+    return;
+  }
   for (const uint32_t pos : fine_sel_) {
     const uint32_t first = s.record_offsets[pos], last = s.record_offsets[pos + 1];
     for (uint32_t rec = first; rec < last; ++rec) {
-      if (rec + final_ahead < last) {
-        if (use_nav)
-          kernel_detail::prefetch_bytes(s.nav_q4.data() + size_t(rec + final_ahead) * nav_bytes_, nav_bytes_);
-        else if (is_sq8)
-          kernel_detail::prefetch_bytes(s.sq8.data() + size_t(rec + final_ahead) * dims, dims);
-        else if (is_tq)
-          kernel_detail::prefetch_bytes(s.tq_codes.data() + size_t(rec + final_ahead) * tq_stride_, tq_stride_);
-      }
-      best_.emplace_back(use_nav ? score_nav(rec) : score_final_fast(query, rec), rec);
+      if (rec + final_ahead < last && is_tq)
+        kernel_detail::prefetch_bytes(s.tq_codes.data() + size_t(rec + final_ahead) * tq_stride_, tq_stride_);
+      best_.emplace_back(score_final_fast(query, rec), rec);
     }
   }
 }
@@ -335,14 +402,10 @@ void QueryEngine::seed_fine_cells(const float* query, bool use_nav) {
 void QueryEngine::append_final(const float* query, const uint32_t* records, size_t count, bool use_nav) {
   const auto& s = state_;
   if (use_nav) {
-    for (size_t i = 0; i < count; ++i) {
-      if (i + final_ahead < count) {
-        const uint32_t pf = records[i + final_ahead];
-        kernel_detail::prefetch_bytes(s.nav_q4.data() + size_t(pf) * nav_bytes_, nav_bytes_);
-        __builtin_prefetch(s.nav_terms.data() + 2 * size_t(pf));
-      }
-      best_.emplace_back(score_nav(records[i]), records[i]);
-    }
+    scores_.resize(count);
+    kernels_.nav_scores_batch(nav_w_.data(), nav_blocks_, s.nav_q4.data(), nav_bytes_, s.nav_terms.data(), records,
+                              count, nav_t0_step_, nav_offset_, nav_scale_, nav_resid_step_, scores_.data());
+    for (size_t i = 0; i < count; ++i) best_.emplace_back(scores_[i], records[i]);
     return;
   }
   const size_t dims = s.dimensions();
@@ -368,14 +431,10 @@ void QueryEngine::append_final(const float* query, const uint32_t* records, size
     }
     return;
   }
-  auto row = [&](size_t i) { return s.sq8.data() + size_t(records[i]) * dims; };
-  for (size_t i = 0; i < count; ++i) {
-    if (i + final_ahead < count) {
-      kernel_detail::prefetch_bytes(row(i + final_ahead), dims);
-      __builtin_prefetch(&s.sq8_norm2[records[i + final_ahead]]);
-    }
-    best_.emplace_back(score_final_fast(query, records[i]), records[i]);
-  }
+  scores_.resize(count);
+  kernels_.sq8_scores_batch(sq8_w_.data(), s.sq8.data(), dims, s.sq8_norm2.data(), records, count, query_norm2_,
+                            -2.0f * sq8_w_scale_, scores_.data());
+  for (size_t i = 0; i < count; ++i) best_.emplace_back(scores_[i], records[i]);
 }
 
 void QueryEngine::expand(const float* query) {
@@ -421,11 +480,14 @@ void QueryEngine::expand(const float* query) {
       kernels_.suffix_rows(sketch_w_.data(), tail_blocks_, s.sketch_suffix.data(), suffix_bytes_, positions_.data(),
                            count, suffix_dots_.data());
       scores_.resize(count);
+      const float full_t0_step = s.sketch_full_affine.step[0];
+      const float full_resid_step = resid_weight_ * s.sketch_full_affine.step[1];
+      const float full_eff_offset = sketch_offset_ + s.sketch_full_affine.lo[0] - resid_weight_ * s.sketch_full_affine.lo[1];
       for (size_t i = 0; i < count; ++i) {
         const uint32_t rec = positions_[i];
-        const float* terms = s.sketch_full_terms.data() + 2 * size_t(rec);
-        scores_[i] = terms[0] + sketch_offset_ + cell_score(s.record_cell[rec]) +
-                     sketch_scale_ * float(4 * hi_dots_[i] + suffix_dots_[i]) - resid_weight_ * terms[1];
+        const uint16_t* terms = s.sketch_full_terms.data() + 2 * size_t(rec);
+        scores_[i] = float(terms[0]) * full_t0_step + full_eff_offset + cell_score(s.record_cell[rec]) +
+                     sketch_scale_ * float(4 * hi_dots_[i] + suffix_dots_[i]) - full_resid_step * float(terms[1]);
       }
     }
     select_smallest(scores_.data(), count, params_.expand_exact, selection_, select_);
@@ -476,7 +538,7 @@ void QueryEngine::walk_graph(const float* query, uint32_t ef, bool use_nav) {
   const uint16_t* fp16_data = s.fp16.data();
   const uint8_t* tq_data = s.tq_codes.data();
   const uint8_t* nav_data = s.nav_q4.data();
-  const float* nav_terms = s.nav_terms.data();
+  const uint16_t* nav_terms = s.nav_terms.data();
 
   size_t cur = 0;
   while (cur < best_.size()) {
@@ -507,8 +569,22 @@ void QueryEngine::walk_graph(const float* query, uint32_t ef, bool use_nav) {
       __builtin_prefetch(offsets + next_node);
       __builtin_prefetch(edges + offsets[next_node]);
     }
-    for (const uint32_t nb : positions_) {
-      const float d = use_nav ? score_nav(nb) : score_final_fast(query, nb);
+    const size_t n_pos = positions_.size();
+    if (!n_pos) continue;
+    const bool batch_score = use_nav || is_sq8;
+    if (batch_score) {
+      scores_.resize(n_pos);
+      if (use_nav) {
+        kernels_.nav_scores_batch(nav_w_.data(), nav_blocks_, nav_data, nav_bytes_, nav_terms, positions_.data(), n_pos,
+                                  nav_t0_step_, nav_offset_, nav_scale_, nav_resid_step_, scores_.data());
+      } else {
+        kernels_.sq8_scores_batch(sq8_w_.data(), sq8_data, dims, sq8_norm2, positions_.data(), n_pos, query_norm2_,
+                                  -2.0f * sq8_w_scale_, scores_.data());
+      }
+    }
+    for (size_t pi = 0; pi < n_pos; ++pi) {
+      const uint32_t nb = positions_[pi];
+      const float d = batch_score ? scores_[pi] : score_final_fast(query, nb);
       const size_t sz = best_.size();
       if (sz == beam && d >= best_[sz - 1].first) continue;
       size_t lo = 0, hi = sz;

@@ -248,7 +248,7 @@ static_assert(lookup_fine_scale_groups%lookup_pair_groups==0 && lookup_fine_scal
 inline std::shared_ptr<FastScanCache> build_fast_lookup_cache(
     const std::vector<std::vector<float>>& levels, const std::vector<TieredQTier>& tiers,
     FastQueryProjection projection, size_t count, size_t stride, size_t code_bytes,
-    size_t num_centroids, const uint8_t* rows, const std::vector<float>& sigma={}) {
+    size_t num_centroids, const uint8_t* rows, const std::vector<float>& sigma={}, bool compact_meta = false) {
   auto cache=std::make_shared<FastScanCache>();
   auto lookup=std::make_shared<FastScanLookupCache>();
   cache->count=count; cache->dimensions=projection.weights;
@@ -263,7 +263,7 @@ inline std::shared_ptr<FastScanCache> build_fast_lookup_cache(
   lookup_code_probabilities(*lookup);
   cache->groups=lookup->groups.size();
   lookup->codes.assign(cache->blocks*lookup->pairs()*lookup_block_docs,0);
-  build_fast_scan_metadata(*cache,cache->blocks*lookup_block_docs,stride,code_bytes,num_centroids,rows);
+  build_fast_scan_metadata(*cache,cache->blocks*lookup_block_docs,stride,code_bytes,num_centroids,rows,compact_meta);
   pack_lookup_rows(*lookup,rows,stride,0,count);
   cache->lookup=std::move(lookup);
   return cache;

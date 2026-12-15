@@ -10,6 +10,7 @@
 // A code is 4 * msb + lsb.
 #pragma once
 #include "tieredq/ivf_graph.h"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -35,8 +36,6 @@ struct TieredQAccess {
     c.scan_plan_.shrink_to_fit();
     c.lift_base_map_.shrink_to_fit();
     c.lift_query_map_.shrink_to_fit();
-    c.lift_base_panels_.data.shrink_to_fit();
-    c.lift_query_panels_.data.shrink_to_fit();
   }
   static void release_encoder(TieredQ& c);
 };
@@ -59,8 +58,18 @@ struct TqTierPlan {
 struct TqPlan {
   size_t code_bytes = 0;
   size_t row_bytes = 0;
+  uint8_t cid_offset = 0;
+  bool compact_meta = false;
   std::vector<TqTierPlan> tiers;
   std::vector<float> levels;
+  // Per-centroid 8+8 compact metadata calibration: yf = f_lo[c] + f_step[c]*fq, factor = yf*yf; corr = c_lo[c] + c_step[c]*cq.
+  std::vector<float> f_lo, f_step, c_lo, c_step;
+};
+
+// Per-column affine calibration for interleaved uint16_t term pairs: value = lo[col] + step[col] * float(code).
+struct TermAffine {
+  float lo[2] = {0.0f, 0.0f};
+  float step[2] = {0.0f, 0.0f};
 };
 
 // Cache-line aligned storage for code rows, so a 32 B plane row never straddles two lines.
@@ -91,9 +100,10 @@ struct IVFGraphIndex::State {
   ivf_graph::LineVector<uint8_t> fine_hi, fine_suffix;
   std::vector<float> fine_bias, fine_hi_bias;
   std::vector<uint32_t> record_offsets;  // positions + 1
-  // Sketches by record: codes; MSB-pass [bias, outside norm] and full [bias, outside norm] terms; record -> position.
+  // Sketches by record: codes; 16-bit affine MSB-pass [bias, outside norm] and full [bias, outside norm] terms.
   ivf_graph::LineVector<uint8_t> sketch_hi, sketch_suffix;
-  std::vector<float> sketch_hi_terms, sketch_full_terms;
+  std::vector<uint16_t> sketch_hi_terms, sketch_full_terms;
+  ivf_graph::TermAffine sketch_hi_affine, sketch_full_affine;
   std::vector<uint32_t> record_cell, ids;
   // Final store by record.
   ivf_graph::LineVector<uint8_t> sq8;
@@ -102,9 +112,12 @@ struct IVFGraphIndex::State {
   std::optional<TieredQ> tq_codec;
   ivf_graph::LineVector<uint8_t> tq_codes;
   ivf_graph::TqPlan tq_plan;
+  std::vector<ivf_graph::TqPlan> tq_plans;  // per-manifold serving plans when tq_codec->manifolds() > 1
   // High-dim graph navigation store (when dimensions > pca_dims and graph_k > 0): contiguous 4-bit PCA-space
-  // nibble codes (pca_dims / 2 bytes per record) and [|z_hat|^2 + outside2, sqrt(outside2)] terms.
-  std::vector<float> nav_lo, nav_step, nav_terms;
+  // nibble codes (pca_dims / 2 bytes per record) and 16-bit affine [|z_hat|^2 + outside2, sqrt(outside2)] terms.
+  std::vector<float> nav_lo, nav_step;
+  std::vector<uint16_t> nav_terms;
+  ivf_graph::TermAffine nav_affine;
   ivf_graph::LineVector<uint8_t> nav_q4;
   // Neighbour graph by record (CSR: graph[graph_offsets[r] .. graph_offsets[r + 1]], degree <= graph_k).
   std::vector<uint32_t> graph_offsets, graph;
@@ -119,6 +132,8 @@ struct IVFGraphIndex::State {
 };
 
 namespace ivf_graph {
+// Packs interleaved [t0, t1] FP32 pairs into per-column 16-bit unsigned affine codes (65,536 levels over [min, max]).
+void pack_affine_u16_terms(const std::vector<float>& src, std::vector<uint16_t>& dst, TermAffine& affine);
 // Builds derived TieredQ serving state (releases encoder cache, warms GEMM basis, flattens L1 codebooks).
 void prepare_tq_serving(IVFGraphIndex::State& s);
 // Trains and encodes an index over rows (ivf_graph_build.cpp).

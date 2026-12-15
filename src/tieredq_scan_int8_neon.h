@@ -54,7 +54,7 @@ constexpr size_t fast_scan_query_tile_neon = 4;
 // each vdotq_s32, which made single-query scans 3.6x slower.
 template<size_t Queries>
 inline void scan_fast_neon_levels(const FastScanCache& cache,const FastScanQuery* queries,
-    size_t first,size_t count,float* scores,size_t stride) {
+    size_t first,size_t count,float* scores,size_t stride,int fixed_cid=-1) {
   const int8x16_t* qvecs[Queries];
   for (size_t t=0;t<Queries;++t) qvecs[t]=queries[t].qvecs.data();
   for (size_t block=first/fast_scan_block_docs; block<(first+count+fast_scan_block_docs-1)/fast_scan_block_docs; ++block) {
@@ -73,39 +73,50 @@ inline void scan_fast_neon_levels(const FastScanCache& cache,const FastScanQuery
     for (size_t v=0;v<4;++v) for (size_t c=0;c<4;++c) {
       const size_t doc=block*fast_scan_block_docs+v*4+c;
       if (doc>=first+count) continue;
-      const uint8_t cid=cache.centroid[doc];
+      const uint8_t cid=fixed_cid>=0 ? uint8_t(fixed_cid) : cache.centroid[doc];
       for (size_t t=0;t<Queries;++t) {
         const auto& q=queries[t];
         if (cid>=q.centroid_scores.size() || q.centroid_scores.size()!=q.correction_weights.size())
           throw std::runtime_error("TieredQ: invalid centroid shape or id");
-        scores[t*stride+doc-first]=q.centroid_scores[cid]+q.correction_weights[cid]*cache.correction_at(doc)+
-            cache.factor_at(doc)*(float(values[t][v][c])*q.scale);
+        if (cache.compact_meta) {
+          const float cen=q.centroid_scores[cid]+q.correction_weights[cid]*cache.c_lo[cid];
+          const float cw=q.correction_weights[cid]*cache.c_step[cid];
+          const float y=cache.f_lo[cid]+cache.f_step[cid]*float(cache.factor_q[doc]);
+          scores[t*stride+doc-first]=cen+cw*float(cache.correction_q[doc])+(y*y)*(float(values[t][v][c])*q.scale);
+        } else {
+          scores[t*stride+doc-first]=q.centroid_scores[cid]+q.correction_weights[cid]*cache.correction_at(doc)+
+              cache.factor_at(doc)*(float(values[t][v][c])*q.scale);
+        }
       }
     }
   }
 }
-inline void scan_fast_neon_tile(const FastScanCache& cache,const FastScanQuery* queries,
-    size_t query_count,size_t first,size_t count,float* scores,size_t stride) {
+inline void scan_fast_neon_tile_cid(const FastScanCache& cache,const FastScanQuery* queries,
+    size_t query_count,size_t first,size_t count,float* scores,size_t stride,int fixed_cid) {
   if (cache.code_lookup()) {
     scan_codes_neon_tile(cache,query_count,first,count,scores,stride,
-        [&](size_t row)->const TieredQQuery& {return queries[row].codes;});
+        [&](size_t row)->const TieredQQuery& {return queries[row].codes;},fixed_cid);
     return;
   }
   if (cache.lookup) {
     scan_lookup_query_group(query_count,first,count,scores,stride,[&](size_t row,size_t begin,size_t documents,float* out) {
-      scan_fast_lookup_neon_range(cache,queries[row].lookup,begin,documents,out);
+      scan_fast_lookup_neon_range_cid(cache,queries[row].lookup,begin,documents,out,fixed_cid);
     });
     return;
   }
   static_assert(fast_scan_query_tile_neon==4,"dispatch covers query tiles of one to four");
   switch (query_count) {
     case 0: return;
-    case 1: return scan_fast_neon_levels<1>(cache,queries,first,count,scores,stride);
-    case 2: return scan_fast_neon_levels<2>(cache,queries,first,count,scores,stride);
-    case 3: return scan_fast_neon_levels<3>(cache,queries,first,count,scores,stride);
-    case 4: return scan_fast_neon_levels<4>(cache,queries,first,count,scores,stride);
+    case 1: return scan_fast_neon_levels<1>(cache,queries,first,count,scores,stride,fixed_cid);
+    case 2: return scan_fast_neon_levels<2>(cache,queries,first,count,scores,stride,fixed_cid);
+    case 3: return scan_fast_neon_levels<3>(cache,queries,first,count,scores,stride,fixed_cid);
+    case 4: return scan_fast_neon_levels<4>(cache,queries,first,count,scores,stride,fixed_cid);
     default: throw std::invalid_argument("TieredQ: NEON query tile exceeds four queries");
   }
+}
+inline void scan_fast_neon_tile(const FastScanCache& cache,const FastScanQuery* queries,
+    size_t query_count,size_t first,size_t count,float* scores,size_t stride) {
+  scan_fast_neon_tile_cid(cache,queries,query_count,first,count,scores,stride,-1);
 }
 inline void scan_fast_neon(const FastScanCache& cache,const FastScanQuery& query,float* scores) {
   scan_fast_neon_tile(cache,&query,1,0,cache.count,scores,cache.count);

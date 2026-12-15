@@ -270,7 +270,7 @@ FinePartition train_fine(const State& s, const Projector& projector, const HeldP
 
 // Sketch codes of all records from slabs gathered in record order: decoded from float16 held rows, or re-projected
 // when held is null.
-void encode_sketches_gathered(State& s, const Projector& projector, const HeldProjections* held,
+void encode_sketches_gathered(State& s, SketchTermBuffers& terms, const Projector& projector, const HeldProjections* held,
                               const std::vector<float>& outside2, const std::vector<float>& decoded) {
   const size_t n = s.rows, pca = s.pca_dims, slab_rows = std::min(n, held ? project_chunk : stream_rows(s));
   std::vector<float> slab(held ? 0 : projector.slab_floats(slab_rows)), block(slab_rows * pca);
@@ -283,7 +283,7 @@ void encode_sketches_gathered(State& s, const Projector& projector, const HeldPr
     } else {
       projector.project(0, s.ids.data() + first, count, slab.data(), block.data(), nullptr, true);
     }
-    encode_sketches(s, first, count, block.data(), true, outside2.data(), decoded);
+    encode_sketches(s, terms, first, count, block.data(), true, outside2.data(), decoded);
   }
 }
 }  // namespace
@@ -338,8 +338,9 @@ std::unique_ptr<State> build_state(const IVFGraphConfig& config, const float* ro
   const auto position = layout_cells(*s, part, coarse, decoded);
   group_records(*s, part, position);
   part = {};
+  SketchTermBuffers term_bufs;
   set_sketch_grid(*s, exact ? residual_moments(*s, held->f32(), decoded) : residual_moments(*s, sums, position, decoded),
-                  config.graph_k == 0);
+                  term_bufs, config.graph_k == 0);
   if (config.graph_k > 0 && s->dimensions() > s->pca_dims) {
     const size_t pca = s->pca_dims;
     std::vector<double> z_sum(pca, 0.0), z_sum2(pca, 0.0);
@@ -357,13 +358,14 @@ std::unique_ptr<State> build_state(const IVFGraphConfig& config, const float* ro
       for (size_t l = 0; l < s->lists; ++l)
         for (size_t d = 0; d < pca; ++d) z_sum2[d] += sums.list_sq[l * pca + d];
     }
-    set_nav_grid(*s, z_sum, z_sum2);
+    set_nav_grid(*s, z_sum, z_sum2, term_bufs);
   }
   sums = {};
   if (exact)
-    encode_sketches(*s, 0, count, held->f32(), false, outside2.data(), decoded);
+    encode_sketches(*s, term_bufs, 0, count, held->f32(), false, outside2.data(), decoded);
   else
-    encode_sketches_gathered(*s, projector, held, outside2, decoded);
+    encode_sketches_gathered(*s, term_bufs, projector, held, outside2, decoded);
+  finalize_sketch_terms(*s, term_bufs);
   decoded = {};
   if (config.graph_k > 0) s->record_cell = {};  // only needed while encoding sketches or full-suffix IVF
   encode_final(*s, rows);

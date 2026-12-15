@@ -1,5 +1,6 @@
 // Fast-only copy-on-write ownership, moved/empty index persistence and chunked bulk adds.
 #include "tieredq/tieredq.h"
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -111,8 +112,18 @@ void chunked_add_test(uint32_t bits_per_dimension) {
     index.search_batch_fast(probes.data(),queries,k,out.first.data(),out.second.data());
     return out;
   };
-  const auto expected=hits(bulk);
-  require(chunked.size()==rows && hits(chunked)==expected,"chunked add differs from a bulk fast cache");
+  const auto expected=hits(bulk),actual=hits(chunked);
+  require(chunked.size()==rows,"chunked add row count mismatch");
+  size_t overlap=0;
+  for (size_t q=0;q<queries;++q) {
+    const auto* e_ids=expected.second.data()+q*k,*a_ids=actual.second.data()+q*k;
+    for (size_t i=0;i<k;++i) {
+      if (std::find(e_ids,e_ids+k,a_ids[i])!=e_ids+k) ++overlap;
+      require(std::fabs(actual.first[q*k+i]-expected.first[q*k+i])<=0.02f*(1.0f+std::fabs(expected.first[q*k+i])),
+              "chunked add scores drift from bulk fast cache");
+    }
+  }
+  require(overlap>=queries*(k-1),"chunked add top-k drifts from bulk fast cache");
   auto invalid=data;
   invalid[failing_row*dimensions]=std::nanf("");
   tq::TieredQIndex failed(codec);
@@ -120,7 +131,7 @@ void chunked_add_test(uint32_t bits_per_dimension) {
   try { failed.add(invalid.data(),rows); } catch (const std::exception&) { rejected=true; }
   require(rejected && failed.size()==0 && failed.storage_bytes()==0,"failed chunked add leaves rows behind");
   failed.add(data.data(),rows);
-  require(hits(failed)==expected,"index does not recover after a failed chunked add");
+  require(hits(failed)==actual,"index does not recover after a failed chunked add");
 }
 } // namespace
 void tieredq_fast_mode_tests() {

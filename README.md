@@ -5,7 +5,7 @@ TieredQ is a vector quantization algorithm that dynamically allocates bits per P
 Also includes highly optimized ANN indexes (IVFGraph) that beat [FAISS](https://github.com/facebookresearch/faiss) IVF-PQ+SQ8, [PiPNN](https://github.com/ParAlg/PiPNN) and [ScaNN](https://github.com/google-research/google-research/tree/master/scann) on both build time and QPS at equal recall.
 
 Core TieredQ algorithm:
-1. PCA rotation
+1. PCA rotation (global or automatic multi-manifold local PCA)
 2. Variance-aware greedy bit allocation per principal component
 3. Scalar quantization per dimension within the allocated bit budget
 
@@ -32,8 +32,8 @@ uv add tieredq
 
 | Index | Best for | Serving RAM (vs raw SQ8) | Relative speed |
 | --- | --- | --- | --- |
-| `IVFGraphIndex(final="sq8")` | Highest in-RAM QPS among TieredQ indexes (`graph_k=0` for a faster build) | ~1.2–1.3× | Fastest (~46–56k QPS at 97.2–97.6% recall on 760k × 768) |
-| `IVFGraphIndex(final="tieredq")` | High-QPS in-RAM search at **1.6–4× less RAM** than SQ8/FP16 `IVFGraphIndex` | ~0.6–0.8× | ~70–80% of SQ8 batched (~42–45k QPS) |
+| `IVFGraphIndex(final="sq8")` | Highest in-RAM QPS (`graph_k=0` for faster builds) | ~1.2–1.3× | ~45–58k QPS, 0.14–0.16 ms 1T on 760k × 768 |
+| `IVFGraphIndex(final="tieredq")` | High-QPS in-RAM search at **1.6–4× less RAM** than SQ8/FP16 | ~0.55–0.8× | ~34–37k QPS, 0.38–0.42 ms 1T on 760k × 768 |
 | `TieredQNestedIVFIndex` | **Lowest RAM** (1-bit prefix IVF in RAM + 4/8-bit suffix tier on NVMe SSD) | ~0.16× in RAM *(w/ SSD)* | 1–6k QPS (in-RAM tier) / 1–3 ms (NVMe) |
 | `TieredQIVFIndex` | Simple pure-IVF compressed scan (no graph overhead, optional 2-level router) | ~0.3–0.4× | 1–6k QPS |
 | `TieredQIndex` | Exhaustive flat scan / small datasets / codec-only use | Compressed rows | Exact over quantized codes |
@@ -45,33 +45,27 @@ Recall@10 uses all 1,000 queries and the supplied exact neighbors. Batch QPS is 
 
 | Index | Index size | B/vec | Build | R@10 | 8T Batch QPS | 1T Single-Query |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `IVFGraph` (`fp16`, `eff=1.0`) | 1,283 MiB | 1,769 | 35.4s | 98.18% | 45.8k | 0.29 ms |
-| `IVFGraph` (`sq8`, `eff=0.85 / 1.0 / 2.0`) | 729 MiB | 1,005 | 32.5s | 97.12% / 97.63% / 98.85% | 55.7k / 45.7k / 33.2k | 0.26 / 0.28 / 0.32 ms |
-| `IVFGraph` (`sq8, graph_k=0`, `eff=0.9 / 1.7`) | 676 MiB | 931 | 23.1s | 97.70% / 98.81% | 37.6k / 25.1k | 0.30 / 0.35 ms |
-| `IVFGraph` (`tq-4b-cos`, `eff=1.0 / 2.0`) | 456 MiB | 628 | 33.4s | 97.1% / 98.1% | 41.8k / 35.8k | 0.43 / 0.44 ms |
-| `IVFGraph` (`tq-3b-cos`, `eff=1.0 / 2.0`) | 386 MiB | 532 | 33.5s | 96.4% / 97.3% | 42.8k / 36.2k | 0.41 / 0.43 ms |
-| `IVFGraph` (`tq-2b-cos`, `eff=1.0`) | 316 MiB | 435 | 32.8s | 94.2% | 44.8k | 0.41 ms |
-| `TieredQNestedIVF` (`1b→4b-cos`, `np=32`) | 293 MiB *(90 MiB w/ SSD)* | 404 | 40.3s | 97.4% | 4.9k | 0.98 ms |
-| `TieredQNestedIVF` (`1b→8b-cos`, `np=32`) | 584 MiB *(90 MiB w/ SSD)* | 805 | 47.6s | 99.2% | 4.7k | 1.03 ms |
-| `TieredQIVF` (`3b-cos`, `np=64`) | 222 MiB | 306 | 30.7s | 96.2% | 1.3k | 2.13 ms |
+| `IVFGraph` (`fp16`, `eff=1.0`) | 1,277 MiB | 1,761 | 21.8s | 98.17% | 46.0k | 0.15 ms |
+| `IVFGraph` (`sq8`, `eff=0.85 / 1.0 / 2.0`) | 723 MiB | 997 | 18.1s | 97.05% / 97.61% / 98.73% | 57.8k / 45.2k / 45.1k | 0.14 / 0.16 / 0.18 ms |
+| `IVFGraph` (`sq8, graph_k=0`, `eff=0.9 / 1.7`) | 670 MiB | 923 | 12.5s | 97.54% / 98.80% | 37.6k / 28.7k | 0.16 / 0.23 ms |
+| `IVFGraph` (`tq-4b-cos`, `eff=1.0 / 2.0`) | 450 MiB | 620 | 29.5s | 97.03% / 98.09% | 37.3k / 33.8k | 0.38 / 0.41 ms |
+| `IVFGraph` (`tq-3b-cos`, `eff=2.0`) | 380 MiB | 524 | 28.0s | 97.33% | 34.4k | 0.42 ms |
+| `IVFGraph` (`tq-2b-cos`, `eff=1.0`) | 308 MiB | 425 | 27.1s | 94.15% | 34.2k | 0.38 ms |
+| `TieredQNestedIVF` (`1b→4b-cos`, `np=32`) | 292 MiB *(89 MiB w/ SSD)* | 402 | 40.9s | 97.41% | 4.4k | 1.64 ms |
+| `TieredQNestedIVF` (`1b→8b-cos`, `np=32`) | 583 MiB *(89 MiB w/ SSD)* | 803 | 44.8s | 99.18% | 4.3k | 1.71 ms |
+| `TieredQIVF` (`3b-cos`, `np=64`) | 222 MiB | 305 | 27.2s | 96.08% | 1.4k | 2.32 ms |
 | [FAISS](https://github.com/facebookresearch/faiss) `IVF1024,PQ96x4fs,Refine(SQ8)` (`np=32,kf=32` / `np=64,kf=64`) | 602 MiB | 829 | 33.0s | 97.8% / 98.7% | 12.7k / 7.9k | 0.40 / 0.62 ms |
 | [PiPNN](https://github.com/ParAlg/PiPNN) (UINT8, `(degree, beam)=(48, 32) / (24, 48)`) | 753 MiB | 1,038 | 110.2s | 97.15% / 97.55% | 25.3k / 21.8k | 0.19 / 0.24 ms |
 | [PiPNN](https://github.com/ParAlg/PiPNN) (FP32, `beam=32 / 48`) | 2,425 MiB | 3,342 | 112.2s | 98.03% / 99.17% | 12.2k / 9.0k | 0.22 / 0.27 ms |
 | [ScaNN](https://github.com/google-research/google-research/tree/master/scann) (AH + INT8, `leaves=48 / 128`) | 848 MiB | 1,168 | 48.9s | 97.06% / 97.34% | 4.5k / 1.9k | 1.38 / 3.02 ms |
 
-At about 97.1% recall, IVFGraph SQ8 delivered **2.2×** PiPNN UINT8's batch QPS and **12.4×** ScaNN INT8's batch QPS. Build times were **32.5s**, **110.2s**, and **48.9s**, respectively. PiPNN took **0.19 ms** per single query versus IVFGraph's **0.26 ms**. At around 97.6% recall, IVFGraph SQ8 had **2.1×** PiPNN UINT8's batch QPS at **729 MiB** and **753 MiB**, respectively.
+At ~97.1% recall, `IVFGraph` SQ8 delivers **2.3×** PiPNN UINT8's batch QPS, **12.8×** ScaNN INT8's batch QPS, and lower single-query latency (**0.14 ms** vs PiPNN's **0.19 ms**), with an **18.1s** build (**6.1×** faster than PiPNN, **2.7×** faster than ScaNN). With `graph_k=0`, build drops to **12.5s** at **37.6k QPS** (`0.16 ms` 1T, 97.54% recall, **670 MiB**).
 
-With `graph_k=0`, the IVFGraph SQ8 build took **23.1s**, down **29%** from **32.5s** with the graph. The graphless index reached **37.6k QPS at 97.70% recall** using **676 MiB**. At 97.55% recall, PiPNN UINT8 reached **21.8k QPS** using **753 MiB** and took **110.2s** to build.
+All methods ran on the same 8-thread i7-8550U host ([benchmark scripts](benchmark/experiments/landmark_ann), [baseline run logs](benchmark/results/landmark-ann-20261215)).
 
-The earlier README recorded an **8.8s** graphless build under its original benchmark conditions. The current row comes from the rerun with the thread settings recorded below. [Earlier benchmark table](https://github.com/SeanPedersen/TieredQ/blob/19f133a/README.md#L61)
+PiPNN uses upstream commit `443a328`, squared L2, one clustering tree with fanout `10,3`, a 1,024-point leaf limit, `alpha=1.13`, and a build degree limit of 64 (FP32 search degree 24; UINT8 dataset-wide scalar quantizer, prequantized queries). ScaNN 1.4.2 uses squared L2, a 1,024-leaf tree trained on 50,000 rows, LUT16 asymmetric hashing (2 dims/block), and INT8 reranking of 128 candidates.
 
-The benchmark ran IVFGraph SQ8 and FP16, PiPNN and ScaNN sequentially on the same eight logical CPUs. IVFGraph verified eight OpenMP workers and eight BLAS threads for build stages that call BLAS directly, using the pthread build of OpenBLAS 0.3.29. PiPNN verified eight Parlay workers. ScaNN used eight training and eight parallel search threads. The TieredQ-compressed and FAISS rows are from earlier runs on the same host. [Benchmark scripts](benchmark/experiments/landmark_ann), [run logs](benchmark/results/landmark-ann-20261215)
-
-PiPNN uses upstream commit `443a328`, squared L2, one clustering tree with fanout `10,3`, a 1,024-point leaf limit, `alpha=1.13`, and a build degree limit of 64. FP32 uses a search degree limit of 24. UINT8 uses PiPNN's built-in dataset-wide scalar quantizer. Build time includes base-vector conversion, and search runs on prequantized queries. Its size includes the in-memory graph allocation and the vectors required for search.
-
-ScaNN 1.4.2 uses squared L2, a 1,024-leaf tree trained on 50,000 rows, LUT16 asymmetric hashing with two dimensions per block, and INT8 reranking of 128 candidates. Its size is the sum of its serialized index files. The tested search settings reached up to 97.36% recall.
-
-In the earlier FAISS comparison on this host, `IVFGraphIndex(final="sq8")` reached **1.8–2.9×** the search throughput of FAISS `IVF1024,PQ{d/8}x4fs,Refine(SQ8)` on DBpedia-1536 (305k, 4.4× faster build) and **1.5–1.6×** on SIFT-1M.
+On DBpedia-1536 (305k) and SIFT-1M, `IVFGraphIndex(final="sq8")` reaches **1.8–2.9×** and **1.5–1.6×** the throughput of FAISS `IVF1024,PQ{d/8}x4fs,Refine(SQ8)`, respectively.
 
 ## Python
 
@@ -80,9 +74,9 @@ In the earlier FAISS comparison on this host, `IVFGraphIndex(final="sq8")` reach
 A two-level PCA-space IVF combined with a CSR RNG navigable graph and a selectable Stage-2 final store (`"sq8"`, `"fp16"`, or `"tieredq"`). Routing uses L2 — normalize rows and queries for cosine similarity.
 
 **How it works:**
-1. **Build:** Learns a top-`pca_dims` (128–256) PCA basis, clusters vectors in PCA space into coarse lists × fine cells via e-means (chain-ordered in memory for cache locality), and quantizes fine centroids and per-vector residuals (`z - c`) into bit-plane 4-bit codes (with outside-PCA energy). Encodes the Stage-2 store (`"sq8"`, `"fp16"`, or `"tieredq"`), then builds a CSR RNG-pruned graph (`graph_k` max degree) via a fast IVF self-search + reverse-edge merge (plus compact 4-bit PCA `nav_q4` navigation codes when `dimensions > pca_dims`).
-2. **Search (with graph, default):** Projects queries into PCA space, ranks coarse lists on the leading `coarse_dims` (64) dims, ranks shortlisted fine cells (2-bit MSB pass → 4-bit suffix), seeds a small candidate pool via 2-bit MSB residual sketches, walks the RNG graph with a best-first beam (`ef`) on `nav_q4` (high-dim) or the Stage-2 store (low-dim), and reranks the top candidates on the Stage-2 final store.
-3. **Pure IVF mode (`graph_k=0`):** Skips the graph and runs a 2-bit MSB sketch pass → 4-bit exact sketch refinement → Stage-2 rerank.
+1. **Build:** Learns a top-`pca_dims` (128–256) PCA basis, clusters vectors into chain-ordered coarse lists × fine cells, quantizes fine centroids and residuals (`z - c`) into bit-plane 4-bit codes, encodes the Stage-2 store (`"sq8"`, `"fp16"`, or `"tieredq"`), and builds a CSR RNG-pruned graph (`graph_k` max degree) with 4-bit PCA navigation codes when `dimensions > pca_dims`.
+2. **Search (default):** Projects queries into PCA space, shortlists coarse lists and fine cells (2-bit MSB → 4-bit suffix), seeds candidates via 2-bit residual sketches, walks the RNG graph with a best-first beam (`ef`), and reranks top candidates on the Stage-2 store.
+3. **Pure IVF mode (`graph_k=0`):** Skips the graph and runs a 2-bit MSB sketch pass → 4-bit sketch refinement → Stage-2 rerank.
 
 ```python
 from tieredq import IVFGraphIndex
@@ -107,7 +101,7 @@ Key `IVFGraphIndex.build` options (keyword-only after `rows`):
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `final` | `"sq8"` | Stage-2 store: `"sq8"` (`d` B/row), `"fp16"` (`2d` B/row), or `"tieredq"` (`final_code_bits / 8 + 5` B/row). |
+| `final` | `"sq8"` | Stage-2 store: `"sq8"` (`d` B/row), `"fp16"` (`2d` B/row), or `"tieredq"` (compressed TieredQ codes). |
 | `final_code_bits` | `None` | Bit budget for `final="tieredq"` (`None` → `2 * d`, max `8 * d`). |
 | `final_metric` | `"l2"` | TieredQ final metric: `"l2"` preserves `-|q - x|^2` for any data; `"cosine"`/`"ip"` use `variance^1.5` allocation (no `d+1` lift) for unit-normalized embeddings. |
 | `graph_k` | `24` | Max RNG graph degree per row (`0` skips graph construction for faster builds and uses pure two-level IVF search). |
@@ -137,12 +131,12 @@ Optional exact final stage: `index.attach_exact(sq8_codes_or_path, scales, offse
 
 ### `TieredQIVFIndex` (Pure Compressed IVF)
 
-Single-tier compressed IVF without graph memory. Automatically scales list count (`automatic_lists`), switches to mini-batch e-means with restricted assignment and a two-level compressed router at ≥8,192 lists, and supports exact or statistical range-checkpoint pruning via `TieredQPruning(confidence=8)`.
+Single-tier compressed IVF without graph memory. Scales list count (`automatic_lists`), automatically selects multi-manifold local PCA when beneficial (`manifolds=0`), switches to mini-batch e-means and a two-level compressed router at ≥8,192 lists, and supports exact or statistical range-checkpoint pruning via `TieredQPruning(confidence=8)`.
 
 ```python
 from tieredq import TieredQIVFIndex, TieredQPruning
 
-ivf = TieredQIVFIndex(dimensions=d, code_bits=2 * d, metric="cosine")
+ivf = TieredQIVFIndex(dimensions=d, code_bits=2 * d, metric="cosine")  # manifolds=0 (auto), 1 (single), or 2..16
 ivf.build(vectors)
 scores, ids = ivf.search(queries, k=10, nprobe=32, pruning=TieredQPruning(confidence=8))
 ivf.save("ivf.tq")
@@ -159,7 +153,7 @@ scores, ids = index.search(queries, k=10)
 index.save("flat.tq")
 ```
 
-Key options: `mode="fast" | "full"`, `metric="ip" | "cosine" | "l2"`, `fine_tiers=True` (up to `max_tier_bits=12` on top PCA ranks at the same byte budget), `exact_fast_scores=False`, `allocation_power=None`, `scale_search_stride=1`. Optional ranking-trained projections can be installed via `set_query_decoder(...)` on `TieredQIndex`, `TieredQIVFIndex`, and `TieredQNestedIVFIndex`.
+Key options: `mode="fast" | "full"`, `metric="ip" | "cosine" | "l2"`, `manifolds=0` (`0` = auto, `1` = single global PCA, `2..16` = explicit local manifolds), `fine_tiers=True` (up to `max_tier_bits=12` on top PCA ranks), `exact_fast_scores=False`, `allocation_power=None`, `scale_search_stride=1`. Optional ranking-trained projections can be installed via `set_query_decoder(...)` on `TieredQIndex`, `TieredQIVFIndex`, and `TieredQNestedIVFIndex`.
 
 ### `TieredQIVFFlatIndex` (Exact IVF & All-Rows k-NN Graph)
 

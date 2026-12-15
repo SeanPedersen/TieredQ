@@ -5,11 +5,44 @@
 
 namespace tq::tieredq_detail {
 __attribute__((target("avx512f,avx512bw")))
-inline void lookup_epilogue(const FastScanCache& c, const FastScanLookupQuery& q, size_t first, __m512 dot, float* out, size_t output_first, size_t output_end) {
-  const auto cid = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c.centroid.data() + first)));
-  auto score = _mm512_i32gather_ps(cid, q.centroid_scores.data(), sizeof(float));
-  score = _mm512_add_ps(score, _mm512_mul_ps(_mm512_i32gather_ps(cid, q.correction_weights.data(), sizeof(float)), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c.correction.data() + first)))));
-  score = _mm512_add_ps(score, _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c.factor.data() + first))), dot));
+inline void lookup_epilogue(const FastScanCache& c, const FastScanLookupQuery& q, size_t first, __m512 dot, float* out, size_t output_first, size_t output_end, int fixed_cid = -1) {
+  __m512 score;
+  if (c.compact_meta) {
+    __m512 cen, cw, flo, fstep;
+    if (fixed_cid >= 0) {
+      const auto m = single_compact_centroid_meta(c, q.centroid_scores, q.correction_weights, size_t(fixed_cid));
+      cen = _mm512_set1_ps(m.cen); cw = _mm512_set1_ps(m.cw);
+      flo = _mm512_set1_ps(m.f_lo); fstep = _mm512_set1_ps(m.f_step);
+    } else {
+      const auto cid = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c.centroid.data() + first)));
+      const __m512 cen0 = _mm512_i32gather_ps(cid, q.centroid_scores.data(), sizeof(float));
+      const __m512 cw0 = _mm512_i32gather_ps(cid, q.correction_weights.data(), sizeof(float));
+      const __m512 clo = _mm512_i32gather_ps(cid, c.c_lo.data(), sizeof(float));
+      const __m512 cstep = _mm512_i32gather_ps(cid, c.c_step.data(), sizeof(float));
+      cen = _mm512_add_ps(cen0, _mm512_mul_ps(cw0, clo));
+      cw = _mm512_mul_ps(cw0, cstep);
+      flo = _mm512_i32gather_ps(cid, c.f_lo.data(), sizeof(float));
+      fstep = _mm512_i32gather_ps(cid, c.f_step.data(), sizeof(float));
+    }
+    const __m512 fq = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c.factor_q.data() + first))));
+    const __m512 cq = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c.correction_q.data() + first))));
+    const __m512 y = _mm512_add_ps(flo, _mm512_mul_ps(fstep, fq));
+    const __m512 factor = _mm512_mul_ps(y, y);
+    score = _mm512_add_ps(cen, _mm512_mul_ps(cw, cq));
+    score = _mm512_add_ps(score, _mm512_mul_ps(factor, dot));
+  } else {
+    __m512 corr_weight;
+    if (fixed_cid >= 0) {
+      score = _mm512_set1_ps(q.centroid_scores[size_t(fixed_cid)]);
+      corr_weight = _mm512_set1_ps(q.correction_weights[size_t(fixed_cid)]);
+    } else {
+      const auto cid = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c.centroid.data() + first)));
+      score = _mm512_i32gather_ps(cid, q.centroid_scores.data(), sizeof(float));
+      corr_weight = _mm512_i32gather_ps(cid, q.correction_weights.data(), sizeof(float));
+    }
+    score = _mm512_add_ps(score, _mm512_mul_ps(corr_weight, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c.correction.data() + first)))));
+    score = _mm512_add_ps(score, _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c.factor.data() + first))), dot));
+  }
   const size_t n = std::min(lookup_vector_docs, output_end - first);
   _mm512_mask_storeu_ps(out + first - output_first, n == lookup_vector_docs ? 0xffff : (1u << n) - 1, score);
 }
@@ -64,32 +97,36 @@ inline void lookup_chunks_avx512(const FastScanLookupCache& lookup, const FastSc
 template<size_t Chunks>
 __attribute__((target("avx512f,avx512bw")))
 inline void scan_lookup_chunks_avx512(const FastScanCache& c, const FastScanLookupQuery& q, size_t block,
-    size_t first_chunk, size_t first, size_t count, float* out) {
+    size_t first_chunk, size_t first, size_t count, float* out, int fixed_cid = -1) {
   const auto& lookup=*c.lookup;
   __m512 dots[Chunks][4];
   lookup_chunks_avx512<Chunks>(lookup,q,lookup.codes.data()+block*lookup.pairs()*lookup_block_docs,first_chunk,dots,
                                lookup.stride(block));
   for(size_t chunk=0;chunk<Chunks;++chunk)for(size_t t=0;t<4;++t){
     const size_t doc=block*lookup_block_docs+(first_chunk+chunk)*lookup_chunk_docs+t*lookup_vector_docs;
-    if(doc>=first && doc<first+count)lookup_epilogue(c,q,doc,dots[chunk][t],out,first,first+count);
+    if(doc>=first && doc<first+count)lookup_epilogue(c,q,doc,dots[chunk][t],out,first,first+count,fixed_cid);
   }
 }
 // Scores only the 64-document chunks that overlap [first, first + count); first is aligned to lookup_vector_docs.
 __attribute__((target("avx512f,avx512bw")))
-inline void scan_fast_lookup_avx512_range(const FastScanCache& c, const FastScanLookupQuery& q,
-    size_t first, size_t count, float* out) {
+inline void scan_fast_lookup_avx512_range_cid(const FastScanCache& c, const FastScanLookupQuery& q,
+    size_t first, size_t count, float* out, int fixed_cid) {
   constexpr size_t chunks = lookup_block_docs / lookup_chunk_docs;
   for (size_t b = first / lookup_block_docs; b < (first + count + lookup_block_docs - 1) / lookup_block_docs; ++b) {
     const size_t block_first=b*lookup_block_docs;
     const size_t chunk_begin=std::max(first,block_first)%lookup_block_docs/lookup_chunk_docs;
     const size_t chunk_end=(std::min(first+count,block_first+lookup_block_docs)-block_first+lookup_chunk_docs-1)/lookup_chunk_docs;
     switch (chunk_end-chunk_begin) {
-      case chunks: scan_lookup_chunks_avx512<chunks>(c,q,b,0,first,count,out); break;
-      case 3: scan_lookup_chunks_avx512<3>(c,q,b,chunk_begin,first,count,out); break;
-      case 2: scan_lookup_chunks_avx512<2>(c,q,b,chunk_begin,first,count,out); break;
-      default: scan_lookup_chunks_avx512<1>(c,q,b,chunk_begin,first,count,out); break;
+      case chunks: scan_lookup_chunks_avx512<chunks>(c,q,b,0,first,count,out,fixed_cid); break;
+      case 3: scan_lookup_chunks_avx512<3>(c,q,b,chunk_begin,first,count,out,fixed_cid); break;
+      case 2: scan_lookup_chunks_avx512<2>(c,q,b,chunk_begin,first,count,out,fixed_cid); break;
+      default: scan_lookup_chunks_avx512<1>(c,q,b,chunk_begin,first,count,out,fixed_cid); break;
     }
   }
+}
+inline void scan_fast_lookup_avx512_range(const FastScanCache& c, const FastScanLookupQuery& q,
+    size_t first, size_t count, float* out) {
+  scan_fast_lookup_avx512_range_cid(c,q,first,count,out,-1);
 }
 
 __attribute__((target("avx512f,avx512bw")))

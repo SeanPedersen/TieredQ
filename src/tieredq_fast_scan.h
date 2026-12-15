@@ -90,19 +90,19 @@ inline bool lookup_range_scan_supported(const FastScanCache& cache,const std::ve
 // rejected documents score -inf, every other score equals the unpruned scan of that backend.
 inline void scan_range_lookup([[maybe_unused]] const FastScanCache& cache,[[maybe_unused]] const FastScanLookupQuery& q,
     [[maybe_unused]] size_t first,[[maybe_unused]] size_t count,[[maybe_unused]] float* scores,
-    [[maybe_unused]] const LookupRangeCheckpoint& checkpoint) {
+    [[maybe_unused]] const LookupRangeCheckpoint& checkpoint,[[maybe_unused]] int fixed_cid=-1) {
 #ifdef TQ_NEON
-  scan_range_lookup_neon(cache,q,first,count,scores,checkpoint);
+  scan_range_lookup_neon_cid(cache,q,first,count,scores,checkpoint,fixed_cid);
 #elif defined(TQ_X86)
-  if (fast_scan_backend(cache)==FastScanBackend::avx512) scan_range_lookup_avx512(cache,q,first,count,scores,checkpoint);
-  else scan_range_lookup_avx2(cache,q,first,count,scores,checkpoint);
+  if (fast_scan_backend(cache)==FastScanBackend::avx512) scan_range_lookup_avx512_cid(cache,q,first,count,scores,checkpoint,fixed_cid);
+  else scan_range_lookup_avx2_cid(cache,q,first,count,scores,checkpoint,fixed_cid);
 #else
   throw std::logic_error("TieredQ: no pruned lookup scan on this platform");
 #endif
 }
 
 // Calls run(prepared, query_tile, scan) for model-space queries, where
-// scan(const Prepared* queries, size_t count, size_t first, size_t documents, float* scores, size_t stride).
+// scan(const Prepared* queries, size_t count, size_t first, size_t documents, float* scores, size_t stride, int fixed_cid = -1).
 // weights (optional) are the rows' model_query_weights.
 template<class Run>
 void with_fast_scan(const FastScanCache& cache,const TieredQ& codec,const float* queries,size_t rows,Run run,
@@ -112,8 +112,8 @@ void with_fast_scan(const FastScanCache& cache,const TieredQ& codec,const float*
   if (backend==FastScanBackend::neon) {
     auto from_weights=[&](const TieredQQuery& q) { return fast_scan_query(cache,q); };
     auto prepare=[&](const float* vector) { return from_weights(codec.model_query_weights(vector)); };
-    auto scan=[&cache](const auto* prepared,size_t count,size_t first,size_t documents,float* scores,size_t stride) {
-      scan_fast_neon_tile(cache,prepared,count,first,documents,scores,stride);
+    auto scan=[&cache](const auto* prepared,size_t count,size_t first,size_t documents,float* scores,size_t stride,int fixed_cid=-1) {
+      scan_fast_neon_tile_cid(cache,prepared,count,first,documents,scores,stride,fixed_cid);
     };
     run(fast_search_queries(cache,codec,queries,rows,prepare,from_weights,weights),
         cache.code_lookup() ? fast_code_query_group : fast_scan_query_tile_neon,scan);
@@ -125,9 +125,9 @@ void with_fast_scan(const FastScanCache& cache,const TieredQ& codec,const float*
     auto prepare=[&](const float* vector) { return fast_scan_query_x86(cache,codec,vector); };
     auto from_weights=[&](const TieredQQuery& q) { return fast_scan_query_x86(cache,q); };
     // Captures by value except the cache, so callers may keep the scanner while the cache lives (TieredQFastBlocks).
-    auto scan=[&cache,backend](const auto* prepared,size_t count,size_t first,size_t documents,float* scores,size_t stride) {
-      if (backend==FastScanBackend::avx512) scan_fast_avx512_tile(cache,prepared,count,first,documents,scores,stride);
-      else scan_fast_avx2_tile(cache,prepared,count,first,documents,scores,stride);
+    auto scan=[&cache,backend](const auto* prepared,size_t count,size_t first,size_t documents,float* scores,size_t stride,int fixed_cid=-1) {
+      if (backend==FastScanBackend::avx512) scan_fast_avx512_tile_cid(cache,prepared,count,first,documents,scores,stride,fixed_cid);
+      else scan_fast_avx2_tile_cid(cache,prepared,count,first,documents,scores,stride,fixed_cid);
     };
     const size_t query_tile=cache.code_lookup() ? fast_code_query_group :
         backend==FastScanBackend::avx512 ? fast_scan_query_tile_x86 : fast_scan_query_tile_avx2;
@@ -137,8 +137,8 @@ void with_fast_scan(const FastScanCache& cache,const TieredQ& codec,const float*
 #endif
   auto prepare=[&](const float* vector) { return fast_scan_query_scalar(cache,codec,vector); };
   auto from_weights=[&](const TieredQQuery& q) { return fast_scan_query_scalar(cache,q); };
-  auto scan=[&cache](const auto* prepared,size_t count,size_t first,size_t documents,float* scores,size_t stride) {
-    scan_fast_scalar_tile(cache,prepared,count,first,documents,scores,stride);
+  auto scan=[&cache](const auto* prepared,size_t count,size_t first,size_t documents,float* scores,size_t stride,int fixed_cid=-1) {
+    scan_fast_scalar_tile(cache,prepared,count,first,documents,scores,stride,fixed_cid);
   };
   run(fast_search_queries(cache,codec,queries,rows,prepare,from_weights,weights),size_t(1),scan);
 }

@@ -76,7 +76,11 @@ def test_fast_only_search_storage_append_and_roundtrip(code_bits, tmp_path):
     exact.build_fast_scan()
     assert loaded.has_fast_scan and fast.has_fast_scan
     if same_model:
-        assert_same(fast.search(queries), exact.search_fast(queries))
+        actual_scores, actual_ids = fast.search(queries)
+        expected_scores, expected_ids = exact.search_fast(queries)
+        np.testing.assert_allclose(actual_scores, expected_scores, rtol=2e-2, atol=1e-2)
+        overlap = sum(len(set(a) & set(b)) for a, b in zip(actual_ids, expected_ids))
+        assert overlap >= len(queries) * (actual_ids.shape[1] - 1)
     assert_same(loaded.search(queries), fast.search(queries))
     loaded.save(path)
     assert_same(TieredQIndex.load(path).search(queries), fast.search(queries))

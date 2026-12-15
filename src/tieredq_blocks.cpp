@@ -154,8 +154,9 @@ std::shared_ptr<const tieredq_detail::FastTileWriter> TieredQFastBlocks::make_wr
 
 TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec)
     : codec_(tieredq_detail::without_fine_tiers(codec, "TieredQFastBlocks")) {
+  if (codec_.manifolds() > 1) bad("TieredQFastBlocks expects a single-manifold codec; pass codec.manifold(m) per manifold");
   const TieredQIndex index(codec_, TieredQIndexMode::full);
-  empty_ = index.make_fast_storage(nullptr, 0);
+  empty_ = index.make_fast_storage(nullptr, 0, false);
   format_ = format_of(*empty_);
   reader_ = make_reader(codec_, *empty_);
   writer_ = make_writer(codec_, empty_);
@@ -163,6 +164,7 @@ TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec)
 
 TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec, uint32_t format)
     : codec_(tieredq_detail::without_fine_tiers(codec, "TieredQFastBlocks")), format_(format) {
+  if (codec_.manifolds() > 1) bad("TieredQFastBlocks expects a single-manifold codec; pass codec.manifold(m) per manifold");
   using namespace tieredq_detail;
   const bool lookup = (format & format_flags) == lookup_format_flag;
   const int level_max = int(format >> format_level_shift);
@@ -172,7 +174,7 @@ TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec, uint32_t format)
       level_max != x86_fast_level_max && level_max != arm_fast_level_max)
     bad("fast block format does not fit this model");
   const TieredQIndex index(codec_, TieredQIndexMode::full);
-  empty_ = index.make_fast_storage(nullptr, 0, lookup, lookup ? x86_fast_level_max : level_max);
+  empty_ = index.make_fast_storage(nullptr, 0, lookup, lookup ? x86_fast_level_max : level_max, false);
   if (!empty_->lookup && !empty_->code_lookup())
     for (const auto& codes : fast_rows::level_inverse(*empty_, codec_.levels_, codec_.tiers_))
       for (int16_t code : codes) if (code == fast_rows::ambiguous_code) bad("fast block levels cannot identify this model's codes");
@@ -233,7 +235,7 @@ void TieredQFastBlocks::pack(const uint8_t* rows, size_t count, uint8_t* block) 
   if (!rows) bad("null row buffer");
   const TieredQIndex index(codec_, TieredQIndexMode::full);
   const auto cache = index.make_fast_storage(rows, count, empty_->lookup != nullptr,
-                                             empty_->lookup ? tieredq_detail::x86_fast_level_max : empty_->level_max);
+                                             empty_->lookup ? tieredq_detail::x86_fast_level_max : empty_->level_max, false);
   std::memcpy(block, cache->factor.data(), s.padded * sizeof(uint16_t));
   std::memcpy(block + s.padded * sizeof(uint16_t), cache->correction.data(), s.padded * sizeof(uint16_t));
   std::memcpy(block + s.padded * 2 * sizeof(uint16_t), cache->centroid.data(), s.padded);

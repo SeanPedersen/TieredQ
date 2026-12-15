@@ -357,9 +357,12 @@ void TieredQConfig::validate() const {
   if (metric!=TieredQMetric::inner_product && metric!=TieredQMetric::cosine && metric!=TieredQMetric::l2) bad("invalid metric");
   if (!std::isfinite(allocation_power) || allocation_power<0) bad("allocation power must be finite and non-negative");
   if (!scale_search_stride) bad("scale search stride must be positive");
+  if (manifolds>16) bad("manifolds must be 0 (automatic) or in [1, 16]");
 }
 TieredQ TieredQ::train(TieredQConfig config,const float* sample,size_t rows,uint64_t seed) {
-  config.validate(); if (rows<std::max<size_t>(2,size_t(config.num_centroids)*2) || rows>INT32_MAX) bad("training needs at least 2*K rows and at most INT32_MAX rows");
+  config.validate();
+  if (config.manifolds!=1) return train_multi_manifold(config,sample,rows,seed);
+  if (rows<std::max<size_t>(2,size_t(config.num_centroids)*2) || rows>INT32_MAX) bad("training needs at least 2*K rows and at most INT32_MAX rows");
   if (config.metric!=TieredQMetric::inner_product) {
     // Train an inner-product model on the metric's model space, then attach the transform.
     finite_rows(sample,product(rows,config.dimensions));
@@ -411,10 +414,11 @@ TieredQ TieredQ::train(TieredQConfig config,const float* sample,size_t rows,uint
 TieredQ TieredQ::train_sampled(TieredQConfig config,const float* data,size_t count,const uint32_t* sample_ids,
                                size_t sample_rows,uint64_t seed) {
   config.validate();
+  if (!config.expected_rows) config.expected_rows=count;
   if (sample_rows && (!data || !sample_ids)) bad("null training data");
   for (size_t i=0;i<sample_rows;++i) if (sample_ids[i]>=count) bad("training sample id out of range");
-  // Metrics with a matrix lift (L2) and tiny samples train on a gathered copy, which is the same model.
-  if (config.metric==TieredQMetric::l2 || sample_rows<std::max<size_t>(2,size_t(config.num_centroids)*2) ||
+  // Metrics with a matrix lift (L2), multi-manifold/auto models, and tiny samples train on a gathered copy.
+  if (config.manifolds!=1 || config.metric==TieredQMetric::l2 || sample_rows<std::max<size_t>(2,size_t(config.num_centroids)*2) ||
       sample_rows>INT32_MAX) {
     std::vector<float> gathered(product(sample_rows,config.dimensions));
     for (size_t i=0;i<sample_rows;++i)
@@ -777,8 +781,6 @@ void TieredQ::prepare_lift() {
   if (config_.metric!=TieredQMetric::l2) return;
   const size_t lifted=model_dimensions();
   lift_query_map_=tieredq_detail::l2_query_map(lift_base_map_,lifted);
-  auto panels=[&](const std::vector<float>& map) { return pack_panels(lifted,lifted,[&](size_t k,size_t c) { return map[k*lifted+c]; }); };
-  lift_base_panels_=panels(lift_base_map_); lift_query_panels_=panels(lift_query_map_);
 }
 void TieredQ::lift(const float* vectors,size_t count,bool queries,float* out) const {
   const size_t d=config_.dimensions,lifted=model_dimensions();
@@ -787,14 +789,31 @@ void TieredQ::lift(const float* vectors,size_t count,bool queries,float* out) co
     for (size_t i=0;i<count;++i) tieredq_detail::normalize_row(vectors+i*d,d,out+i*d);
     return;
   }
-  const auto& panels=queries ? lift_query_panels_ : lift_base_panels_;
-  const size_t width=panels.padded_columns();
-  std::vector<float> inputs(product(std::min(count,BLOCK_ROWS),lifted)),wide(product(std::min(count,BLOCK_ROWS),width));
-  for (size_t r0=0;r0<count;r0+=BLOCK_ROWS) {
-    const size_t n=std::min(BLOCK_ROWS,count-r0);
-    for (size_t i=0;i<n;++i) tieredq_detail::l2_lift_input(vectors+(r0+i)*d,d,lift_scale_,queries,inputs.data()+i*lifted);
-    float_matrix(inputs.data(),n,lifted,panels,wide.data(),width);
-    for (size_t i=0;i<n;++i) std::copy_n(wide.data()+i*width,lifted,out+(r0+i)*lifted);
+  std::vector<float> input(lifted);
+  if (queries) {
+    // lift_query_map_ is upper-triangular row-major: out[j] = sum_{i<=j} input[i] * map[i*lifted+j].
+    for (size_t r=0;r<count;++r) {
+      tieredq_detail::l2_lift_input(vectors+r*d,d,lift_scale_,true,input.data());
+      float* dst=out+r*lifted;
+      std::fill_n(dst,lifted,0.0f);
+      for (size_t i=0;i<lifted;++i) {
+        const float xi=input[i];
+        const float* row=lift_query_map_.data()+i*lifted;
+        for (size_t j=i;j<lifted;++j) dst[j]+=xi*row[j];
+      }
+    }
+    return;
+  }
+  // lift_base_map_ is lower-triangular row-major: out[j] = sum_{i>=j} input[i] * map[i*lifted+j].
+  for (size_t r=0;r<count;++r) {
+    tieredq_detail::l2_lift_input(vectors+r*d,d,lift_scale_,false,input.data());
+    float* dst=out+r*lifted;
+    std::fill_n(dst,lifted,0.0f);
+    for (size_t i=0;i<lifted;++i) {
+      const float xi=input[i];
+      const float* row=lift_base_map_.data()+i*lifted;
+      for (size_t j=0;j<=i;++j) dst[j]+=xi*row[j];
+    }
   }
 }
 void TieredQ::lift_queries(const float* queries,size_t count,float* out) const {
@@ -809,6 +828,7 @@ std::pair<double,double> TieredQ::score_map(const float* query) const {
 void TieredQ::map_scores(const float* query,float* scores,size_t count) const {
   if (!count) return;
   if (!query || !scores) bad("null score buffer");
+  if (!manifolds_.empty()) return;  // multi-manifold score() already maps each manifold to exact global metric scale
   const auto [scale,offset]=score_map(query);
   if (scale==1 && offset==0) return;
   for (size_t i=0;i<count;++i) scores[i]=float(scale*scores[i]+offset);
@@ -922,6 +942,7 @@ void TieredQ::encode_rows(const float* rows,size_t count,uint8_t* out,float* cor
 void TieredQ::encode(const float* rows,size_t count,uint8_t* out,float* corrections) const {
   finite_rows(rows,product(count,config_.dimensions));
   if (count && !out) bad("null encoding buffer");
+  if (!manifolds_.empty()) { encode_multi_manifold(rows,count,out,corrections); return; }
   encode_rows(rows,count,out,corrections);
 }
 std::vector<uint8_t> TieredQ::encode(const float* rows,size_t count) const {
@@ -931,6 +952,7 @@ std::vector<uint8_t> TieredQ::encode(const float* rows,size_t count) const {
 }
 TieredQQuery TieredQ::query(const float* vector) const {
   finite_rows(vector,config_.dimensions);
+  if (!manifolds_.empty()) return query_multi_manifold(vector);
   std::vector<float> lifted(model_dimensions());
   lift(vector,1,true,lifted.data());
   return model_query(lifted.data());
@@ -1068,13 +1090,9 @@ std::vector<TieredQQuery> TieredQ::query_weights(const float* vectors,size_t row
 // W . columns for the metric's linear query lift W (identity unless L2: the whitening panels applied to the identity).
 std::vector<float> TieredQ::fuse_query_columns(std::vector<float> columns,size_t width) const {
   if (config_.metric!=TieredQMetric::l2) return columns;
-  const size_t d=model_dimensions(),padded=lift_query_panels_.padded_columns();
-  std::vector<float> identity(d*d,0),lift_rows(d*padded),lift_matrix(d*d),fused(d*width);
-  for (size_t i=0;i<d;++i) identity[i*d+i]=1;
-  float_matrix(identity.data(),d,d,lift_query_panels_,lift_rows.data(),padded);
-  for (size_t i=0;i<d;++i) std::copy_n(lift_rows.data()+i*padded,d,lift_matrix.data()+i*d);
-  // row-major fused (d x width) = lift_matrix (d x d) . columns (d x width)
-  gemm_rows(lift_matrix.data(),d,d,columns.data(),width,fused.data());
+  const size_t d=model_dimensions();
+  std::vector<float> fused(d*width);
+  gemm_rows(lift_query_map_.data(),d,d,columns.data(),width,fused.data());
   return fused;
 }
 // Rows the fused query columns multiply: the L2 lift input, the normalized row for cosine, else the query itself.
@@ -1178,6 +1196,7 @@ bool TieredQ::kernel_available(TieredQKernel kernel) {
   return false;
 }
 void TieredQ::score(const uint8_t* payload,size_t count,const TieredQQuery& q,float* scores,TieredQKernel kernel) const {
+  if (!manifolds_.empty()) { score_multi_manifold(payload,count,q,scores,kernel); return; }
   const Layout layout{code_bytes()};
   if (count && (!payload || !scores)) bad("null scoring buffer");
   layout.validate_weights(q.correction_weights.size(),config_.num_centroids);
@@ -1252,6 +1271,7 @@ void TieredQ::validate_model() const {
   for (const auto& a:levels_) finite_rows(a.data(),a.size());
 }
 std::vector<uint8_t> TieredQ::serialize() const {
+  if (!manifolds_.empty()) return serialize_multi_manifold();
   validate_model(); Writer w;
   w.u32(config_.dimensions); w.u32(config_.code_bits); w.u32(config_.num_centroids);
   const bool half_basis=!basis_half_.empty();
@@ -1297,6 +1317,7 @@ TieredQ TieredQ::deserialize(const std::vector<uint8_t>& data) {
   c.config_.dimensions=r.u32(); c.config_.code_bits=r.u32(); c.config_.num_centroids=r.u32();
   const auto rotate=r.u32(); if (rotate>1) bad("invalid rotation flag"); c.config_.rotate_tiers=rotate;
   const auto format=r.u32();
+  if (format==multi_manifold_model_format) return deserialize_multi_manifold(r,c.config_);
   if (format!=metric_model_format && format!=model_format && format!=fp32_basis_model_format) bad("unsupported codec format");
   c.config_.validate();
   auto cb=r.u32(),pb=r.u32(),nt=r.u32(); if (cb!=c.code_bytes() || nt==0 || nt>tieredq_detail::widest_fine_code_bits) bad("invalid layout header");
@@ -1431,6 +1452,7 @@ void TieredQ::unpack(const uint8_t* planes,size_t count,uint8_t* rows) const {
     rows[i*stride+b]=planes[(i/16)*16*stride+b*16+i%16];
 }
 void TieredQ::decode(const uint8_t* payload,size_t count,float* rows) const {
+  if (!manifolds_.empty()) { decode_multi_manifold(payload,count,rows); return; }
   const Layout layout{code_bytes()};
   if (count && (!payload || !rows)) bad("null decoding buffer");
   const size_t d=model_dimensions(),m=coded_dimensions(),stride=bytes_per_vector();
@@ -1465,13 +1487,18 @@ float TieredQ::basis_value(size_t index) const {
   return tieredq_detail::half_decode(basis_half_[tieredq_detail::basis_panel_position(model_dimensions(),index/m,index%m)]);
 }
 size_t TieredQ::memory_bytes() const {
+  if (!manifolds_.empty()) {
+    size_t n=sizeof(*this)+manifold_centroids_.capacity()*sizeof(float)+manifold_half_norms_.capacity()*sizeof(float);
+    for (const auto& sub:manifolds_) n+=sub.memory_bytes();
+    return n;
+  }
   size_t n=sizeof(*this)+tiers_.capacity()*sizeof(TieredQTier);
   n+=centroids_.bytes()+basis_.bytes()+basis_half_.bytes();
   for (const auto* v:{&mean_,&sigma_}) n+=v->capacity()*sizeof(float);
   n+=levels_.capacity()*sizeof(std::vector<float>);
   for (const auto& v:levels_) n+=v.capacity()*sizeof(float);
   n+=centroid_half_norms_.capacity()*sizeof(float)+scan_plan_.capacity()*sizeof(tieredq_detail::ScanGroupPlan);
-  for (const auto* v:{&lift_base_map_,&lift_query_map_,&lift_base_panels_.data,&lift_query_panels_.data}) n+=v->capacity()*sizeof(float);
+  for (const auto* v:{&lift_base_map_,&lift_query_map_}) n+=v->capacity()*sizeof(float);
   if (const auto cached=std::atomic_load(&gemm_basis_)) n+=cached->capacity()*sizeof(float);  // built on first use
   return n+encoder_->bytes();
 }

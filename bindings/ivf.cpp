@@ -34,7 +34,7 @@ class PythonIVFIndex {
   PythonIVFIndex(uint32_t dimensions, uint32_t code_bits, std::optional<uint32_t> lists, const std::string& metric,
                  bool fine_tiers, bool exact_fast_scores, uint32_t max_scan_bits,
                  std::optional<tq::TieredQCoarseTraining> training, RouterChoice router, uint64_t seed,
-                 uint32_t scale_search_stride)
+                 uint32_t scale_search_stride, uint32_t manifolds)
       : config_(tq::TieredQConfig::target_code_bits(dimensions, code_bits)), lists_(lists), router_(router),
         seed_(seed) {
     config_.metric = parse_metric(metric);
@@ -43,6 +43,7 @@ class PythonIVFIndex {
     config_.max_scan_bits = max_scan_bits;
     config_.max_scan_bits = tq::TieredQIVFIndex::automatic_scan_bits(config_);
     config_.scale_search_stride = scale_search_stride;
+    config_.manifolds = manifolds;
     config_.validate();
     if (training) set_coarse_training(*training);
     if (router_.use.value_or(false) && lists_ == 0u) throw std::invalid_argument("a router needs lists > 0");
@@ -57,6 +58,10 @@ class PythonIVFIndex {
     return index_ ? index_->codec().config().code_bits : config_.code_bits;
   }
   const char* metric() const { return metric_name(config_.metric); }
+  size_t manifolds() const {
+    std::shared_lock lock(mutex_);
+    return index_ ? index_->codec().manifolds() : size_t(config_.manifolds);
+  }
   // The requested count until training (0: one list per codec centroid; unset: automatic); then the index's lists.
   std::optional<size_t> lists() const {
     std::shared_lock lock(mutex_);
@@ -210,12 +215,12 @@ void bind_ivf(nb::module_& module) {
       .def("__init__", [](PythonIVFIndex* self, uint32_t dimensions, uint32_t code_bits, std::optional<uint32_t> lists,
                           const std::string& metric, bool fine_tiers, bool exact_fast_scores, uint32_t max_scan_bits,
                           std::optional<tq::TieredQCoarseTraining> coarse_training, nb::handle router, uint64_t seed,
-                          uint32_t scale_search_stride) {
+                          uint32_t scale_search_stride, uint32_t manifolds) {
         new (self) PythonIVFIndex(dimensions, code_bits, lists, metric, fine_tiers, exact_fast_scores, max_scan_bits,
-                                  coarse_training, parse_router(router), seed, scale_search_stride);
+                                  coarse_training, parse_router(router), seed, scale_search_stride, manifolds);
       }, "dimensions"_a, "code_bits"_a, nb::kw_only(), "lists"_a = nb::none(), "metric"_a = "ip", "fine_tiers"_a = false,
            "exact_fast_scores"_a = false, "max_scan_bits"_a = 0, "coarse_training"_a = nb::none(),
-           "router"_a = nb::none(), "seed"_a = training_seed, "scale_search_stride"_a = 1,
+           "router"_a = nb::none(), "seed"_a = training_seed, "scale_search_stride"_a = 1, "manifolds"_a = 0,
            "lists None (default) picks the count from the first build's rows (2K at 1M rows, 64K at 8.84M; one\n"
            "list per codec centroid below about 143K rows); lists 0 makes one list per codec centroid at no extra\n"
            "storage; otherwise a coarse quantizer with that many lists is trained, by default as TieredQCoarseTraining.automatic(lists) (fast from 8,192 lists),\n"
@@ -235,6 +240,7 @@ void bind_ivf(nb::module_& module) {
       .def_prop_ro("dimensions", &PythonIVFIndex::dimensions)
       .def_prop_ro("code_bits", &PythonIVFIndex::code_bits, nb::call_guard<nb::gil_scoped_release>())
       .def_prop_ro("metric", &PythonIVFIndex::metric)
+      .def_prop_ro("manifolds", &PythonIVFIndex::manifolds, nb::call_guard<nb::gil_scoped_release>())
       .def_prop_ro("lists", &PythonIVFIndex::lists, nb::call_guard<nb::gil_scoped_release>())
       .def_prop_ro("storage_bytes", &PythonIVFIndex::storage_bytes,
                    "Fast representation, codec, coarse centroids, router, list offsets and the id map.",

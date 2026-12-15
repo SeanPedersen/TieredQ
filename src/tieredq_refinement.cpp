@@ -404,7 +404,9 @@ TieredQRefinement TieredQRefinement::train(const TieredQ& prefix,uint32_t total_
   if (max_tier_bits<max_bits || max_tier_bits>max_fine_bits) bad("refinement max tier bits must be in [8, 12]");
   if (total_code_bits<=prefix.config().code_bits) bad("refinement needs a larger budget than its prefix");
   if (prefix.fast_prefix_bits()) bad("refinement does not extend fine-tier models; train the prefix with fine_tiers off");
+  if (prefix.manifolds()>1) bad("refinement does not extend multi-manifold models; train the prefix with manifolds = 1");
   auto config=prefix.config();
+  config.manifolds=1;
   config.code_bits=total_code_bits; config.rotate_tiers=false; config.fine_tiers=fine_tiers;
   config.max_tier_bits=max_tier_bits;
   // Suffix targets come from the finer model's widths; a fast-scan cap would only narrow them. The prefix's own cap is

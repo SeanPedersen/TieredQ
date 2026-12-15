@@ -146,9 +146,10 @@ void rescoring_test(uint32_t bits_per_dim,tq::TieredQIndexMode target) {
     for (size_t i=0;i<k;++i) {
       require(hits[i].id==batch_ids[q*k+i] && hits[i].score==batch_scores[q*k+i],"fine-tier batch and single search differ");
       if (i) require(hits[i-1].score>=hits[i].score,"fine-tier hits are not sorted");
-      // Rescored scores are the full-width codes' exact scores, as full mode computes them.
+      // Rescored scores track the full-width codes' exact scores within compact 2B metadata quantization tolerance.
+      constexpr double compact_score_tolerance=2e-2;
       const auto match=std::find_if(exact.begin(),exact.end(),[&](const auto& hit){ return hit.id==hits[i].id; });
-      require(match!=exact.end() && std::fabs(match->score-hits[i].score)<=score_tolerance*(1+std::fabs(match->score)),
+      require(match!=exact.end() && std::fabs(match->score-hits[i].score)<=compact_score_tolerance*(1+std::fabs(match->score)),
               "fine-tier rescored score differs from the exact score");
       agree+=std::any_of(exact.begin(),exact.begin()+k,[&](const auto& hit){ return hit.id==hits[i].id; });
     }

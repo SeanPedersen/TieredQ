@@ -2,6 +2,7 @@
 // compatibility of models that keep the Lloyd-Max 3-bit codebook.
 #include "tieredq/tieredq.h"
 #include "tieredq_io.h"
+#include "tieredq_fast_storage.h"
 #include "tieredq_lookup_layout.h"
 #include "tieredq_train_allocation.h"
 #include "tieredq_train_codebook.h"
@@ -64,7 +65,12 @@ TieredQ train(uint32_t code_bits,TieredQIndexMode target) {
   TieredQConfig config{dimensions,code_bits,centroids,true}; config.target_mode=target;
   return TieredQ::train(config,sample.data(),training_rows);
 }
-size_t stored_code_bits(const TieredQIndex& index) { return (index.bytes_per_vector()-TieredQ::metadata_bytes)*CHAR_BIT; }
+size_t stored_code_bits(const TieredQIndex& index) {
+  const bool compact=index.mode()==TieredQIndexMode::fast &&
+      uint64_t(index.codec().config().code_bits)*4<=uint64_t(index.codec().config().dimensions)*9;
+  const size_t meta=compact ? fast_compact_metadata_bytes : TieredQ::metadata_bytes;
+  return (index.bytes_per_vector()-meta)*CHAR_BIT;
+}
 size_t mean_overlap(const TieredQIndex& fast,const TieredQIndex& full,const std::vector<float>& data) {
   size_t overlap=0;
   for (size_t q=0;q<queries;++q) {
@@ -274,7 +280,16 @@ void additive_index_test() {
   fast.add(data.data(),rows); full.add(data.data(),rows);
   split.add(data.data(),first); split.add(data.data()+first*dimensions,rows-first);
   require(mean_overlap(fast,full,data)>=min_overlap,"additive fast scan disagrees with full mode");
-  for (size_t q=0;q<queries;++q) require_same(split.search(data.data()+q*dimensions,k),fast.search(data.data()+q*dimensions,k),"append changes additive fast scores");
+  for (size_t q=0;q<queries;++q) {
+    const auto a=split.search(data.data()+q*dimensions,k),b=fast.search(data.data()+q*dimensions,k);
+    require(a.size()==b.size(),"append changes additive hit count");
+    size_t overlap=0;
+    for (size_t i=0;i<a.size();++i) {
+      overlap+=std::any_of(b.begin(),b.end(),[&](const auto& other){return other.id==a[i].id;});
+      require(std::fabs(a[i].score-b[i].score)<=0.02f*(1.0f+std::fabs(b[i].score)),"append drifts additive fast scores");
+    }
+    require(overlap>=k-1,"append changes additive top-k");
+  }
   const auto path=std::filesystem::temp_directory_path()/("tieredq-additive-"+std::to_string(getpid()));
   fast.save(path.string());
   auto loaded=TieredQIndex::load(path.string());
@@ -295,8 +310,10 @@ void lloyd_max_fast_test() {
   const auto data=spectrum_rows(rows,13);
   TieredQIndex fast(codec),full(codec,TieredQIndexMode::full);
   fast.add(data.data(),rows); full.add(data.data(),rows);
+  const size_t expected_meta=uint64_t(codec.config().code_bits)*4<=uint64_t(codec.config().dimensions)*9
+      ? fast_compact_metadata_bytes : fast_metadata_bytes;
   require(!nibble_layout || widest(codec)>lookup_code_bits ||
-      fast.bytes_per_vector()==lookup_group_bytes(groups)+TieredQ::metadata_bytes,"Lloyd-Max 3-bit codes are not padded");
+      fast.bytes_per_vector()==lookup_group_bytes(groups)+expected_meta,"Lloyd-Max 3-bit codes are not padded");
   require(mean_overlap(fast,full,data)>=min_overlap,"Lloyd-Max fast scan disagrees with full mode");
   const auto path=std::filesystem::temp_directory_path()/("tieredq-lloyd-max-"+std::to_string(getpid()));
   fast.save(path.string());

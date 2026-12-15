@@ -11,9 +11,9 @@ struct FastRangeCheckpoint {
   float threshold;
   __attribute__((target("avx512f,avx512bw"),always_inline))
   bool check(const FastScanCache& cache,const __m512* dots,const float* centers,
-      const float* corrections,size_t doc,size_t valid,uint16_t* keep,__m512* terms) const {
-    code_base_terms_avx512(cache,centers,corrections,doc,terms);
-    const auto factor=_mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(cache.factor.data()+doc)));
+      const float* corrections,size_t doc,size_t valid,uint16_t* keep,__m512* terms,int fixed_cid=-1) const {
+    code_base_terms_avx512(cache,centers,corrections,doc,terms,fixed_cid);
+    const auto factor=decode_factor_avx512(cache,doc,fixed_cid);
     const auto sign_mask=_mm512_set1_epi32(INT32_MAX);
     const auto abs_factor=_mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(factor),sign_mask));
     const auto abs_base=_mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(terms[0]),sign_mask));
@@ -39,7 +39,7 @@ template<size_t Blocks>
 __attribute__((target("avx512f,avx512bw"),always_inline))
 inline void scan_range_code_group_avx512(const FastScanCache& cache,const std::vector<CodeTableSegment>& segments,
     const float* weights,const float* centers,const float* corrections,size_t doc,size_t first,size_t count,
-    float* scores,const FastRangeCheckpoint& checkpoint) {
+    float* scores,const FastRangeCheckpoint& checkpoint,int fixed_cid=-1) {
   const size_t block_bytes=cache.level_block_bytes();
   const auto* packed=cache.levels.data()+doc/fast_scan_block_docs*block_bytes;
   AccumulateLevelsAvx512<Blocks> sink{weights,{}};
@@ -54,7 +54,7 @@ inline void scan_range_code_group_avx512(const FastScanCache& cache,const std::v
   for (size_t block=0;block<Blocks;++block) {
     const size_t at=doc+block*fast_scan_block_docs;
     live[block]=checkpoint.check(cache,&sink.dot[block],centers,corrections,at,std::min(fast_scan_block_docs,first+count-at),
-        keep+block,terms[block]);
+        keep+block,terms[block],fixed_cid);
     survivors+=live[block];
   }
   if (survivors==Blocks) for (size_t t=tier;t<segments.size();++t) walk_code_segment_avx512<Blocks>(packed,block_bytes,segments[t],sink);
@@ -66,26 +66,26 @@ inline void scan_range_code_group_avx512(const FastScanCache& cache,const std::v
   for (size_t block=0;block<Blocks;++block) {
     const size_t at=doc+block*fast_scan_block_docs;
     store_code_scores_avx512<1,true>(cache,&sink.dot[block],centers,corrections,at,std::min(fast_scan_block_docs,first+count-at),
-        scores+at-first,count,keep+block,terms[block]);
+        scores+at-first,count,keep+block,terms[block],fixed_cid);
   }
 }
 __attribute__((target("avx512f,avx512bw")))
 inline void scan_range_code_blocks_avx512(const FastScanCache& cache,
     const std::vector<CodeTableSegment>& segments,const float* weights,const float* centers,
-    const float* corrections,size_t first,size_t count,float* scores,const FastRangeCheckpoint& checkpoint) {
+    const float* corrections,size_t first,size_t count,float* scores,const FastRangeCheckpoint& checkpoint,int fixed_cid=-1) {
   constexpr size_t span=code_interleaved_blocks*fast_scan_block_docs;
   size_t doc=first;
   for (;doc+span<=first+count;doc+=span)
-    scan_range_code_group_avx512<code_interleaved_blocks>(cache,segments,weights,centers,corrections,doc,first,count,scores,checkpoint);
+    scan_range_code_group_avx512<code_interleaved_blocks>(cache,segments,weights,centers,corrections,doc,first,count,scores,checkpoint,fixed_cid);
   for (;doc<first+count;doc+=fast_scan_block_docs)
-    scan_range_code_group_avx512<1>(cache,segments,weights,centers,corrections,doc,first,count,scores,checkpoint);
+    scan_range_code_group_avx512<1>(cache,segments,weights,centers,corrections,doc,first,count,scores,checkpoint,fixed_cid);
 }
 
 inline void scan_fast_range_avx512(const FastScanCache& cache,const TieredQQuery& query,
     const FastRangeBounds& bounds,size_t prefix_rank,size_t first,size_t count,
     float* scores,float threshold) {
   const auto segments=code_table_segments(cache);
-  const CentroidTiles centroids(1,[&](size_t)->const TieredQQuery& { return query; });
+  const CentroidTiles centroids(cache,1,[&](size_t)->const TieredQQuery& { return query; });
   scan_range_code_blocks_avx512(cache,segments,query.weights.data(),centroids.scores(0),centroids.corrections(0),
       first,count,scores,FastRangeCheckpoint{prefix_rank,bounds,threshold});
 }

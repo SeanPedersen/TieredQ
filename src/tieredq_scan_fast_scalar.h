@@ -35,11 +35,11 @@ inline FastScanScalarQuery fast_scan_query_scalar(const FastScanCache& cache,con
   return result;
 }
 inline void scan_fast_scalar_tile(const FastScanCache& cache,const FastScanScalarQuery* queries,
-    size_t rows,size_t first,size_t count,float* scores,size_t stride) {
+    size_t rows,size_t first,size_t count,float* scores,size_t stride,int fixed_cid=-1) {
   for (size_t row=0;row<rows;++row) for (size_t doc=first;doc<first+count;++doc) {
     const auto& q=queries[row];
     if (cache.code_lookup()) {
-      scores[row*stride+doc-first]=fast_code_score(cache,q.codes,doc);
+      scores[row*stride+doc-first]=fast_code_score(cache,q.codes,doc,fixed_cid);
       continue;
     }
     float dot=0;
@@ -62,12 +62,22 @@ inline void scan_fast_scalar_tile(const FastScanCache& cache,const FastScanScala
       }
       dot=float(sum)*q.scale;
     }
-    const size_t cid=cache.centroid[doc];
+    const size_t cid=fixed_cid>=0 ? size_t(fixed_cid) : size_t(cache.centroid[doc]);
     const auto& centers=cache.lookup ? q.lookup.centroid_scores : q.centroid_scores;
     const auto& corrections=cache.lookup ? q.lookup.correction_weights : q.correction_weights;
-    float score=centers[cid];
-    score+=corrections[cid]*cache.correction_at(doc);
-    score+=cache.factor_at(doc)*dot;
+    float score;
+    if (cache.compact_meta) {
+      const float cen=centers[cid]+corrections[cid]*cache.c_lo[cid];
+      const float cw=corrections[cid]*cache.c_step[cid];
+      const float y=cache.f_lo[cid]+cache.f_step[cid]*float(cache.factor_q[doc]);
+      const float factor=y*y;
+      score=cen+cw*float(cache.correction_q[doc]);
+      score+=factor*dot;
+    } else {
+      score=centers[cid];
+      score+=corrections[cid]*cache.correction_at(doc);
+      score+=cache.factor_at(doc)*dot;
+    }
     scores[row*stride+doc-first]=score;
   }
 }

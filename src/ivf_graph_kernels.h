@@ -30,6 +30,18 @@ struct Kernels {
   // terms[2i + 1] (the sketch MSB pass, fused).
   void (*plane_scores)(const int8_t* weights, const uint8_t* rows, size_t count, const float* terms, float add,
                        float scale, float resid_weight, int32_t* dots, float* scores);
+  // 16-bit unsigned affine counterpart of plane_scores: add already folds lo0 - resid_weight * lo1.
+  void (*plane_scores_u16)(const int8_t* weights, const uint8_t* rows, size_t count, const uint16_t* terms,
+                           float t0_step, float add, float scale, float resid_step, int32_t* dots, float* scores);
+  // Batched 4-bit PCA nav_q4 + 16-bit affine nav_terms evaluation over index[0..count) (or contiguous when index==null).
+  void (*nav_scores_batch)(const int8_t* weights, size_t blocks, const uint8_t* base, size_t stride,
+                           const uint16_t* terms, const uint32_t* index, size_t count, float t0_step, float offset,
+                           float scale, float resid_step, float* out);
+  // Batched centered SQ8 fast distance over index[0..count) (or contiguous when index==null).
+  void (*sq8_scores_batch)(const int16_t* weights, const uint8_t* base, size_t dims, const float* norm2,
+                           const uint32_t* index, size_t count, float query_norm2, float neg2_scale, float* out);
+  // Single-vector matrix-vector product out[o] = <a, b[o]> (b: outputs x inner, row-major).
+  void (*gemv_abt)(const float* a, size_t inner, const float* b, size_t outputs, float* out);
   float (*l2_sq8)(const float* centered, const float* step, const uint8_t* codes, size_t dims);  // centered = q - lo
   int32_t (*dot_u8_i16)(const int16_t* weights, const uint8_t* codes, size_t dims);
   float (*l2_sq8_pair)(const float* step, const uint8_t* a, const uint8_t* b, size_t dims);
@@ -89,6 +101,41 @@ inline void plane_scores_scalar(const int8_t* w, const uint8_t* rows, size_t cou
   plane_rows_scalar(w, rows, plane_bytes, nullptr, count, dots);
   for (size_t i = 0; i < count; ++i)
     scores[i] = terms[2 * i] + add + scale * float(dots[i]) - resid_weight * terms[2 * i + 1];
+}
+inline void plane_scores_u16_scalar(const int8_t* w, const uint8_t* rows, size_t count, const uint16_t* terms,
+                                    float t0_step, float add, float scale, float resid_step,
+                                    int32_t* dots, float* scores) {
+  plane_rows_scalar(w, rows, plane_bytes, nullptr, count, dots);
+  for (size_t i = 0; i < count; ++i)
+    scores[i] = float(terms[2 * i]) * t0_step + add + scale * float(dots[i]) - resid_step * float(terms[2 * i + 1]);
+}
+inline void nav_scores_batch_scalar(const int8_t* w, size_t blocks, const uint8_t* base, size_t stride,
+                                    const uint16_t* terms, const uint32_t* index, size_t count, float t0_step,
+                                    float offset, float scale, float resid_step, float* out) {
+  for (size_t i = 0; i < count; ++i) {
+    const size_t rec = index ? size_t(index[i]) : i;
+    const int32_t dot = nibble_dot_scalar(w, blocks, base + rec * stride);
+    out[i] = float(terms[2 * rec]) * t0_step + offset + scale * float(dot) - resid_step * float(terms[2 * rec + 1]);
+  }
+}
+inline void sq8_scores_batch_scalar(const int16_t* w, const uint8_t* base, size_t dims, const float* norm2,
+                                    const uint32_t* index, size_t count, float query_norm2, float neg2_scale,
+                                    float* out) {
+  for (size_t i = 0; i < count; ++i) {
+    const size_t rec = index ? size_t(index[i]) : i;
+    int32_t sum = 0;
+    const uint8_t* codes = base + rec * dims;
+    for (size_t d = 0; d < dims; ++d) sum += int32_t(w[d]) * int32_t(codes[d]);
+    out[i] = query_norm2 + norm2[rec] + neg2_scale * float(sum);
+  }
+}
+inline void gemv_abt_scalar(const float* a, size_t inner, const float* b, size_t outputs, float* out) {
+  for (size_t o = 0; o < outputs; ++o) {
+    const float* row = b + o * inner;
+    float sum = 0.0f;
+    for (size_t k = 0; k < inner; ++k) sum += a[k] * row[k];
+    out[o] = sum;
+  }
 }
 inline float l2_sq8_scalar(const float* centered, const float* step, const uint8_t* codes, size_t dims) {
   float sum = 0;
@@ -156,9 +203,16 @@ inline float tq_score_scalar(const TqPlan& plan, const uint8_t* doc, const Tiere
     }
   }
   const size_t cb = plan.code_bytes;
-  const uint8_t cid = doc[cb];
-  const float factor = tieredq_detail::half_decode(uint16_t(doc[cb + 1]) | (uint16_t(doc[cb + 2]) << 8));
-  const float corr = tieredq_detail::half_decode(uint16_t(doc[cb + 3]) | (uint16_t(doc[cb + 4]) << 8));
+  const uint8_t cid = uint8_t(doc[cb] - plan.cid_offset);
+  float factor, corr;
+  if (plan.compact_meta) {
+    const float yf = plan.f_lo[cid] + plan.f_step[cid] * float(doc[cb + 1]);
+    factor = yf * yf;
+    corr = plan.c_lo[cid] + plan.c_step[cid] * float(doc[cb + 2]);
+  } else {
+    factor = tieredq_detail::half_decode(uint16_t(doc[cb + 1]) | (uint16_t(doc[cb + 2]) << 8));
+    corr = tieredq_detail::half_decode(uint16_t(doc[cb + 3]) | (uint16_t(doc[cb + 4]) << 8));
+  }
   return q.centroid_scores[cid] + q.correction_weights[cid] * corr + factor * dot;
 }
 
@@ -270,6 +324,36 @@ TQ_IVF_GRAPH_AVX2 inline void plane_scores_avx2(const int8_t* w, const uint8_t* 
     scores[i] = terms[2 * i] + add + scale * float(dots[i]) - resid_weight * terms[2 * i + 1];
   }
 }
+TQ_IVF_GRAPH_AVX2 inline void plane_scores_u16_avx2(const int8_t* w, const uint8_t* rows, size_t count,
+                                                    const uint16_t* terms, float t0_step, float add, float scale,
+                                                    float resid_step, int32_t* dots, float* scores) {
+  const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w));
+  const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 32));
+  const __m256i w2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 64));
+  const __m256i w3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 96));
+  const __m128i v_mask16 = _mm_set1_epi32(0xFFFF);
+  const __m128 v_t0 = _mm_set1_ps(t0_step), v_add = _mm_set1_ps(add);
+  const __m128 v_scale = _mm_set1_ps(scale), v_resid = _mm_set1_ps(resid_step);
+  size_t i = 0;
+  for (; i + 4 <= count; i += 4) {
+    const uint8_t* row = rows + i * plane_bytes;
+    prefetch_bytes(row + rows_ahead * plane_bytes, 4 * plane_bytes);
+    const __m128i dot = hsum4_i32(plane_lanes(row, w0, w1, w2, w3), plane_lanes(row + plane_bytes, w0, w1, w2, w3),
+                                  plane_lanes(row + 2 * plane_bytes, w0, w1, w2, w3),
+                                  plane_lanes(row + 3 * plane_bytes, w0, w1, w2, w3));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dots + i), dot);
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(terms + 2 * i));
+    const __m128 bias = _mm_cvtepi32_ps(_mm_and_si128(raw, v_mask16));
+    const __m128 resid = _mm_cvtepi32_ps(_mm_srli_epi32(raw, 16));
+    const __m128 base = _mm_fmadd_ps(bias, v_t0, v_add);
+    const __m128 score = _mm_fnmadd_ps(v_resid, resid, _mm_fmadd_ps(v_scale, _mm_cvtepi32_ps(dot), base));
+    _mm_storeu_ps(scores + i, score);
+  }
+  for (; i < count; ++i) {
+    dots[i] = hsum_i32(plane_lanes(rows + i * plane_bytes, w0, w1, w2, w3));
+    scores[i] = float(terms[2 * i]) * t0_step + add + scale * float(dots[i]) - resid_step * float(terms[2 * i + 1]);
+  }
+}
 TQ_IVF_GRAPH_AVX2 inline float l2_sq8_avx2(const float* centered, const float* step, const uint8_t* codes,
                                            size_t dims) {
   __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
@@ -331,6 +415,213 @@ TQ_IVF_GRAPH_AVX2 inline float l2_sq8_pair_avx2(const float* step, const uint8_t
 }
 TQ_IVF_GRAPH_AVX2 inline int32_t nibble_dot_avx2(const int8_t* weights, size_t blocks, const uint8_t* codes) {
   return hsum_i32(nibble_lanes(weights, blocks, codes));
+}
+// 4-block (256-dim) nibble dot with all 8 weight vectors hoisted in YMM registers.
+// Max int16 magnitude: 4 blocks * 2 halves * 2 * 15 * 128 = 30720 <= 32767 (exact, zero overflow).
+TQ_IVF_GRAPH_AVX2 inline __m256i nav4_lanes_avx2(const uint8_t* codes, __m256i wl0, __m256i wh0, __m256i wl1,
+                                                 __m256i wh1, __m256i wl2, __m256i wh2, __m256i wl3, __m256i wh3,
+                                                 __m256i mask, __m256i ones) {
+  const __m256i p0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(codes));
+  const __m256i p1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(codes + 32));
+  const __m256i p2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(codes + 64));
+  const __m256i p3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(codes + 96));
+  __m256i s0 = _mm256_add_epi16(_mm256_maddubs_epi16(_mm256_and_si256(p0, mask), wl0),
+                                _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p0, 4), mask), wh0));
+  __m256i s1 = _mm256_add_epi16(_mm256_maddubs_epi16(_mm256_and_si256(p1, mask), wl1),
+                                _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p1, 4), mask), wh1));
+  __m256i s2 = _mm256_add_epi16(_mm256_maddubs_epi16(_mm256_and_si256(p2, mask), wl2),
+                                _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p2, 4), mask), wh2));
+  __m256i s3 = _mm256_add_epi16(_mm256_maddubs_epi16(_mm256_and_si256(p3, mask), wl3),
+                                _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p3, 4), mask), wh3));
+  return _mm256_madd_epi16(_mm256_add_epi16(_mm256_add_epi16(s0, s1), _mm256_add_epi16(s2, s3)), ones);
+}
+TQ_IVF_GRAPH_AVX2 inline __m128i load_u16_pairs4(const uint16_t* terms, size_t r0, size_t r1, size_t r2, size_t r3) {
+  uint32_t t0, t1, t2, t3;
+  std::memcpy(&t0, terms + 2 * r0, sizeof(uint32_t));
+  std::memcpy(&t1, terms + 2 * r1, sizeof(uint32_t));
+  std::memcpy(&t2, terms + 2 * r2, sizeof(uint32_t));
+  std::memcpy(&t3, terms + 2 * r3, sizeof(uint32_t));
+  return _mm_set_epi32(int(t3), int(t2), int(t1), int(t0));
+}
+TQ_IVF_GRAPH_AVX2 inline void nav_scores_batch_avx2(const int8_t* w, size_t blocks, const uint8_t* base, size_t stride,
+                                                    const uint16_t* terms, const uint32_t* index, size_t count,
+                                                    float t0_step, float offset, float scale, float resid_step,
+                                                    float* out) {
+  const __m128i v_mask16 = _mm_set1_epi32(0xFFFF);
+  const __m128 v_t0 = _mm_set1_ps(t0_step), v_off = _mm_set1_ps(offset);
+  const __m128 v_scale = _mm_set1_ps(scale), v_resid = _mm_set1_ps(resid_step);
+  size_t i = 0;
+  if (blocks == 4) {
+    const __m256i mask = _mm256_set1_epi8(15), ones = _mm256_set1_epi16(1);
+    const __m256i wl0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w));
+    const __m256i wh0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 32));
+    const __m256i wl1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 64));
+    const __m256i wh1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 96));
+    const __m256i wl2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 128));
+    const __m256i wh2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 160));
+    const __m256i wl3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 192));
+    const __m256i wh3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 224));
+    for (; i + 4 <= count; i += 4) {
+      const size_t r0 = index ? size_t(index[i]) : i;
+      const size_t r1 = index ? size_t(index[i + 1]) : i + 1;
+      const size_t r2 = index ? size_t(index[i + 2]) : i + 2;
+      const size_t r3 = index ? size_t(index[i + 3]) : i + 3;
+      const __m128i dot = hsum4_i32(nav4_lanes_avx2(base + r0 * stride, wl0, wh0, wl1, wh1, wl2, wh2, wl3, wh3, mask, ones),
+                                    nav4_lanes_avx2(base + r1 * stride, wl0, wh0, wl1, wh1, wl2, wh2, wl3, wh3, mask, ones),
+                                    nav4_lanes_avx2(base + r2 * stride, wl0, wh0, wl1, wh1, wl2, wh2, wl3, wh3, mask, ones),
+                                    nav4_lanes_avx2(base + r3 * stride, wl0, wh0, wl1, wh1, wl2, wh2, wl3, wh3, mask, ones));
+      const __m128i raw = load_u16_pairs4(terms, r0, r1, r2, r3);
+      const __m128 bias = _mm_cvtepi32_ps(_mm_and_si128(raw, v_mask16));
+      const __m128 resid = _mm_cvtepi32_ps(_mm_srli_epi32(raw, 16));
+      const __m128 score = _mm_fnmadd_ps(v_resid, resid, _mm_fmadd_ps(v_scale, _mm_cvtepi32_ps(dot), _mm_fmadd_ps(bias, v_t0, v_off)));
+      _mm_storeu_ps(out + i, score);
+    }
+    for (; i < count; ++i) {
+      const size_t r = index ? size_t(index[i]) : i;
+      const int32_t dot = hsum_i32(nav4_lanes_avx2(base + r * stride, wl0, wh0, wl1, wh1, wl2, wh2, wl3, wh3, mask, ones));
+      out[i] = float(terms[2 * r]) * t0_step + offset + scale * float(dot) - resid_step * float(terms[2 * r + 1]);
+    }
+    return;
+  }
+  for (; i + 4 <= count; i += 4) {
+    const size_t r0 = index ? size_t(index[i]) : i;
+    const size_t r1 = index ? size_t(index[i + 1]) : i + 1;
+    const size_t r2 = index ? size_t(index[i + 2]) : i + 2;
+    const size_t r3 = index ? size_t(index[i + 3]) : i + 3;
+    const __m128i dot = hsum4_i32(nibble_lanes(w, blocks, base + r0 * stride),
+                                  nibble_lanes(w, blocks, base + r1 * stride),
+                                  nibble_lanes(w, blocks, base + r2 * stride),
+                                  nibble_lanes(w, blocks, base + r3 * stride));
+    const __m128i raw = load_u16_pairs4(terms, r0, r1, r2, r3);
+    const __m128 bias = _mm_cvtepi32_ps(_mm_and_si128(raw, v_mask16));
+    const __m128 resid = _mm_cvtepi32_ps(_mm_srli_epi32(raw, 16));
+    const __m128 score = _mm_fnmadd_ps(v_resid, resid, _mm_fmadd_ps(v_scale, _mm_cvtepi32_ps(dot), _mm_fmadd_ps(bias, v_t0, v_off)));
+    _mm_storeu_ps(out + i, score);
+  }
+  for (; i < count; ++i) {
+    const size_t r = index ? size_t(index[i]) : i;
+    const int32_t dot = hsum_i32(nibble_lanes(w, blocks, base + r * stride));
+    out[i] = float(terms[2 * r]) * t0_step + offset + scale * float(dot) - resid_step * float(terms[2 * r + 1]);
+  }
+}
+TQ_IVF_GRAPH_AVX2 inline __m256i sq8_128_lanes_avx2(const uint8_t* codes, __m256i w0, __m256i w1, __m256i w2,
+                                                    __m256i w3, __m256i w4, __m256i w5, __m256i w6, __m256i w7) {
+  __m256i a0 = _mm256_madd_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(codes))), w0);
+  __m256i a1 = _mm256_madd_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + 16))), w1);
+  a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + 32))), w2));
+  a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + 48))), w3));
+  a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + 64))), w4));
+  a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + 80))), w5));
+  a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + 96))), w6));
+  a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + 112))), w7));
+  return _mm256_add_epi32(a0, a1);
+}
+TQ_IVF_GRAPH_AVX2 inline void sq8_scores_batch_avx2(const int16_t* w, const uint8_t* base, size_t dims,
+                                                    const float* norm2, const uint32_t* index, size_t count,
+                                                    float query_norm2, float neg2_scale, float* out) {
+  const __m128 v_qn = _mm_set1_ps(query_norm2), v_ns = _mm_set1_ps(neg2_scale);
+  size_t i = 0;
+  if (dims == 128) {
+    const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w));
+    const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 16));
+    const __m256i w2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 32));
+    const __m256i w3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 48));
+    const __m256i w4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 64));
+    const __m256i w5 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 80));
+    const __m256i w6 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 96));
+    const __m256i w7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 112));
+    for (; i + 4 <= count; i += 4) {
+      const size_t r0 = index ? size_t(index[i]) : i;
+      const size_t r1 = index ? size_t(index[i + 1]) : i + 1;
+      const size_t r2 = index ? size_t(index[i + 2]) : i + 2;
+      const size_t r3 = index ? size_t(index[i + 3]) : i + 3;
+      const __m128i dot = hsum4_i32(sq8_128_lanes_avx2(base + r0 * 128, w0, w1, w2, w3, w4, w5, w6, w7),
+                                    sq8_128_lanes_avx2(base + r1 * 128, w0, w1, w2, w3, w4, w5, w6, w7),
+                                    sq8_128_lanes_avx2(base + r2 * 128, w0, w1, w2, w3, w4, w5, w6, w7),
+                                    sq8_128_lanes_avx2(base + r3 * 128, w0, w1, w2, w3, w4, w5, w6, w7));
+      const __m128 rn = _mm_set_ps(norm2[r3], norm2[r2], norm2[r1], norm2[r0]);
+      _mm_storeu_ps(out + i, _mm_fmadd_ps(v_ns, _mm_cvtepi32_ps(dot), _mm_add_ps(v_qn, rn)));
+    }
+    for (; i < count; ++i) {
+      const size_t r = index ? size_t(index[i]) : i;
+      const int32_t dot = hsum_i32(sq8_128_lanes_avx2(base + r * 128, w0, w1, w2, w3, w4, w5, w6, w7));
+      out[i] = query_norm2 + norm2[r] + neg2_scale * float(dot);
+    }
+    return;
+  }
+  for (; i + 4 <= count; i += 4) {
+    const size_t r0 = index ? size_t(index[i]) : i;
+    const size_t r1 = index ? size_t(index[i + 1]) : i + 1;
+    const size_t r2 = index ? size_t(index[i + 2]) : i + 2;
+    const size_t r3 = index ? size_t(index[i + 3]) : i + 3;
+    const uint8_t* p0 = base + r0 * dims, *p1 = base + r1 * dims;
+    const uint8_t* p2 = base + r2 * dims, *p3 = base + r3 * dims;
+    __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+    __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+    size_t d = 0;
+    for (; d + 16 <= dims; d += 16) {
+      const __m256i wv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + d));
+      a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + d))), wv));
+      a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + d))), wv));
+      a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + d))), wv));
+      a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + d))), wv));
+    }
+    __m128i dot = hsum4_i32(a0, a1, a2, a3);
+    if (d < dims) {
+      int32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+      for (; d < dims; ++d) {
+        const int32_t wd = int32_t(w[d]);
+        t0 += wd * int32_t(p0[d]);
+        t1 += wd * int32_t(p1[d]);
+        t2 += wd * int32_t(p2[d]);
+        t3 += wd * int32_t(p3[d]);
+      }
+      dot = _mm_add_epi32(dot, _mm_set_epi32(t3, t2, t1, t0));
+    }
+    const __m128 rn = _mm_set_ps(norm2[r3], norm2[r2], norm2[r1], norm2[r0]);
+    _mm_storeu_ps(out + i, _mm_fmadd_ps(v_ns, _mm_cvtepi32_ps(dot), _mm_add_ps(v_qn, rn)));
+  }
+  for (; i < count; ++i) {
+    const size_t r = index ? size_t(index[i]) : i;
+    const int32_t dot = dot_u8_i16_avx2(w, base + r * dims, dims);
+    out[i] = query_norm2 + norm2[r] + neg2_scale * float(dot);
+  }
+}
+TQ_IVF_GRAPH_AVX2 inline void gemv_abt_avx2(const float* a, size_t inner, const float* b, size_t outputs, float* out) {
+  size_t o = 0;
+  for (; o + 4 <= outputs; o += 4) {
+    const float* b0 = b + o * inner, *b1 = b0 + inner, *b2 = b1 + inner, *b3 = b2 + inner;
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps(), s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+    size_t k = 0;
+    for (; k + 8 <= inner; k += 8) {
+      const __m256 va = _mm256_loadu_ps(a + k);
+      s0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b0 + k), s0);
+      s1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b1 + k), s1);
+      s2 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b2 + k), s2);
+      s3 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b3 + k), s3);
+    }
+    float r0 = hsum_f32(s0), r1 = hsum_f32(s1), r2 = hsum_f32(s2), r3 = hsum_f32(s3);
+    for (; k < inner; ++k) {
+      const float ak = a[k];
+      r0 += ak * b0[k];
+      r1 += ak * b1[k];
+      r2 += ak * b2[k];
+      r3 += ak * b3[k];
+    }
+    out[o] = r0;
+    out[o + 1] = r1;
+    out[o + 2] = r2;
+    out[o + 3] = r3;
+  }
+  for (; o < outputs; ++o) {
+    const float* row = b + o * inner;
+    __m256 s = _mm256_setzero_ps();
+    size_t k = 0;
+    for (; k + 8 <= inner; k += 8) s = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(row + k), s);
+    float r = hsum_f32(s);
+    for (; k < inner; ++k) r += a[k] * row[k];
+    out[o] = r;
+  }
 }
 TQ_IVF_GRAPH_AVX2 inline void accum_i8_sq32(__m256i diff8, const float* st, __m256& acc0, __m256& acc1) {
   const __m128i lo16 = _mm256_castsi256_si128(diff8);
@@ -437,6 +728,13 @@ TQ_IVF_GRAPH_AVX2 inline __m256i tq_unpack8_u128_avx2(const uint8_t* ptr, __m256
   const __m256i word = _mm256_shuffle_epi8(win, shuf);
   return _mm256_and_si256(_mm256_srlv_epi32(word, shft), mask);
 }
+TQ_IVF_GRAPH_AVX2 inline __m256 tq_load_book8_avx2(const float* book, __m256i code) {
+  // Scalar L1 codebook loads avoid microcoded vgatherdps penalties on GDS-mitigated Intel and AMD Zen CPUs.
+  alignas(32) uint32_t idx[8];
+  _mm256_store_si256(reinterpret_cast<__m256i*>(idx), code);
+  return _mm256_set_ps(book[idx[7]], book[idx[6]], book[idx[5]], book[idx[4]],
+                       book[idx[3]], book[idx[2]], book[idx[1]], book[idx[0]]);
+}
 TQ_IVF_GRAPH_AVX2 inline float tq_score_avx2(const TqPlan& plan, const uint8_t* doc, const TieredQQuery& q) {
   const TqPattern8* patterns = tq_patterns8();
   const float* weights = q.weights.data();
@@ -497,6 +795,20 @@ TQ_IVF_GRAPH_AVX2 inline float tq_score_avx2(const TqPlan& plan, const uint8_t* 
         const __m256 tbl1 = _mm256_loadu_ps(book + 8);
         const __m256 tbl2 = _mm256_loadu_ps(book + 16);
         const __m256 tbl3 = _mm256_loadu_ps(book + 24);
+        for (; j + 16 <= dims && byte_off + 13 <= row_bytes; j += 16, byte_off += 10) {
+          const __m256i c0 = tq_unpack8_u64_avx2(doc + byte_off, shuf, shft, mask);
+          const __m256i c1 = tq_unpack8_u64_avx2(doc + byte_off + 5, shuf, shft, mask);
+          const __m256 u30 = _mm256_castsi256_ps(_mm256_slli_epi32(c0, 28));
+          const __m256 u40 = _mm256_castsi256_ps(_mm256_slli_epi32(c0, 27));
+          const __m256 lo0 = _mm256_blendv_ps(_mm256_permutevar8x32_ps(tbl0, c0), _mm256_permutevar8x32_ps(tbl1, c0), u30);
+          const __m256 hi0 = _mm256_blendv_ps(_mm256_permutevar8x32_ps(tbl2, c0), _mm256_permutevar8x32_ps(tbl3, c0), u30);
+          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), _mm256_blendv_ps(lo0, hi0, u40), acc0);
+          const __m256 u31 = _mm256_castsi256_ps(_mm256_slli_epi32(c1, 28));
+          const __m256 u41 = _mm256_castsi256_ps(_mm256_slli_epi32(c1, 27));
+          const __m256 lo1 = _mm256_blendv_ps(_mm256_permutevar8x32_ps(tbl0, c1), _mm256_permutevar8x32_ps(tbl1, c1), u31);
+          const __m256 hi1 = _mm256_blendv_ps(_mm256_permutevar8x32_ps(tbl2, c1), _mm256_permutevar8x32_ps(tbl3, c1), u31);
+          acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j + 8), _mm256_blendv_ps(lo1, hi1, u41), acc1);
+        }
         for (; j + 8 <= dims && byte_off + 8 <= row_bytes; j += 8, byte_off += 5) {
           const __m256i c0 = tq_unpack8_u64_avx2(doc + byte_off, shuf, shft, mask);
           const __m256 u3 = _mm256_castsi256_ps(_mm256_slli_epi32(c0, 28));
@@ -509,23 +821,23 @@ TQ_IVF_GRAPH_AVX2 inline float tq_score_avx2(const TqPlan& plan, const uint8_t* 
         for (; j + 16 <= dims && byte_off + bits + 8 <= row_bytes; j += 16, byte_off += 2 * bits) {
           const __m256i c0 = tq_unpack8_u64_avx2(doc + byte_off, shuf, shft, mask);
           const __m256i c1 = tq_unpack8_u64_avx2(doc + byte_off + bits, shuf, shft, mask);
-          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), _mm256_i32gather_ps(book, c0, 4), acc0);
-          acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j + 8), _mm256_i32gather_ps(book, c1, 4), acc1);
+          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), tq_load_book8_avx2(book, c0), acc0);
+          acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j + 8), tq_load_book8_avx2(book, c1), acc1);
         }
         for (; j + 8 <= dims && byte_off + 8 <= row_bytes; j += 8, byte_off += bits) {
           const __m256i c0 = tq_unpack8_u64_avx2(doc + byte_off, shuf, shft, mask);
-          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), _mm256_i32gather_ps(book, c0, 4), acc0);
+          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), tq_load_book8_avx2(book, c0), acc0);
         }
       } else {
         for (; j + 16 <= dims && byte_off + 24 <= row_bytes; j += 16, byte_off += 16) {
           const __m256i c0 = tq_unpack8_u128_avx2(doc + byte_off, shuf, shft, mask);
           const __m256i c1 = tq_unpack8_u128_avx2(doc + byte_off + 8, shuf, shft, mask);
-          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), _mm256_i32gather_ps(book, c0, 4), acc0);
-          acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j + 8), _mm256_i32gather_ps(book, c1, 4), acc1);
+          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), tq_load_book8_avx2(book, c0), acc0);
+          acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j + 8), tq_load_book8_avx2(book, c1), acc1);
         }
         for (; j + 8 <= dims && byte_off + 16 <= row_bytes; j += 8, byte_off += 8) {
           const __m256i c0 = tq_unpack8_u128_avx2(doc + byte_off, shuf, shft, mask);
-          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), _mm256_i32gather_ps(book, c0, 4), acc0);
+          acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), tq_load_book8_avx2(book, c0), acc0);
         }
       }
     }
@@ -544,9 +856,16 @@ TQ_IVF_GRAPH_AVX2 inline float tq_score_avx2(const TqPlan& plan, const uint8_t* 
 
   const float dot = hsum_f32(_mm256_add_ps(acc0, acc1)) + tail_sum;
   const size_t cb = plan.code_bytes;
-  const uint8_t cid = doc[cb];
-  const float factor = _cvtsh_ss(uint16_t(doc[cb + 1]) | (uint16_t(doc[cb + 2]) << 8));
-  const float corr = _cvtsh_ss(uint16_t(doc[cb + 3]) | (uint16_t(doc[cb + 4]) << 8));
+  const uint8_t cid = uint8_t(doc[cb] - plan.cid_offset);
+  float factor, corr;
+  if (plan.compact_meta) {
+    const float yf = plan.f_lo[cid] + plan.f_step[cid] * float(doc[cb + 1]);
+    factor = yf * yf;
+    corr = plan.c_lo[cid] + plan.c_step[cid] * float(doc[cb + 2]);
+  } else {
+    factor = _cvtsh_ss(uint16_t(doc[cb + 1]) | (uint16_t(doc[cb + 2]) << 8));
+    corr = _cvtsh_ss(uint16_t(doc[cb + 3]) | (uint16_t(doc[cb + 4]) << 8));
+  }
   return q.centroid_scores[cid] + q.correction_weights[cid] * corr + factor * dot;
 }
 inline bool avx2_available() {
@@ -563,14 +882,17 @@ inline bool avx2_available() {
 
 inline const Kernels& kernels(TieredQKernel choice) {
   using namespace kernel_detail;
-  static const Kernels scalar{plane_rows_scalar, suffix_rows_scalar, plane_scores_scalar, l2_sq8_scalar,
+  static const Kernels scalar{plane_rows_scalar, suffix_rows_scalar, plane_scores_scalar, plane_scores_u16_scalar,
+                              nav_scores_batch_scalar, sq8_scores_batch_scalar, gemv_abt_scalar, l2_sq8_scalar,
                               dot_u8_i16_scalar, l2_sq8_pair_scalar, nibble_dot_scalar, l2_nibble_pair_scalar,
                               l2_fp16_scalar, l2_f32_scalar, tq_score_scalar};
 #ifdef TQ_IVF_GRAPH_X86
-  static const Kernels avx2{plane_rows_avx2, suffix_rows_avx2, plane_scores_avx2, l2_sq8_avx2, dot_u8_i16_avx2,
-                            l2_sq8_pair_avx2, nibble_dot_avx2, l2_nibble_pair_avx2, l2_fp16_avx2, l2_f32_avx2,
-                            tq_score_avx2};
-  static const Kernels avx512{plane_rows_avx2, suffix_rows_avx2, plane_scores_avx2, l2_sq8_avx512,
+  static const Kernels avx2{plane_rows_avx2, suffix_rows_avx2, plane_scores_avx2, plane_scores_u16_avx2,
+                            nav_scores_batch_avx2, sq8_scores_batch_avx2, gemv_abt_avx2, l2_sq8_avx2,
+                            dot_u8_i16_avx2, l2_sq8_pair_avx2, nibble_dot_avx2, l2_nibble_pair_avx2, l2_fp16_avx2,
+                            l2_f32_avx2, tq_score_avx2};
+  static const Kernels avx512{plane_rows_avx2, suffix_rows_avx2, plane_scores_avx2, plane_scores_u16_avx2,
+                              nav_scores_batch_avx2, sq8_scores_batch_avx512, gemv_abt_avx512, l2_sq8_avx512,
                               dot_u8_i16_avx512, l2_sq8_pair_avx512, nibble_dot_avx2, l2_nibble_pair_avx2,
                               l2_fp16_avx512, l2_f32_avx512, tq_score_avx2};
   if (choice == TieredQKernel::avx512) {
@@ -583,9 +905,10 @@ inline const Kernels& kernels(TieredQKernel choice) {
   }
   if (choice == TieredQKernel::automatic) return avx512_available() ? avx512 : avx2_available() ? avx2 : scalar;
 #elif defined(__aarch64__)
-  static const Kernels neon{plane_rows_neon, suffix_rows_neon, plane_scores_neon, l2_sq8_neon, dot_u8_i16_neon,
-                            l2_sq8_pair_neon, nibble_dot_neon, l2_nibble_pair_neon, l2_fp16_neon, l2_f32_neon,
-                            tq_score_neon};
+  static const Kernels neon{plane_rows_neon, suffix_rows_neon, plane_scores_neon, plane_scores_u16_neon,
+                            nav_scores_batch_neon, sq8_scores_batch_neon, gemv_abt_neon, l2_sq8_neon,
+                            dot_u8_i16_neon, l2_sq8_pair_neon, nibble_dot_neon, l2_nibble_pair_neon, l2_fp16_neon,
+                            l2_f32_neon, tq_score_neon};
   if (choice == TieredQKernel::automatic || choice == TieredQKernel::neon) return neon;
 #else
   if (choice == TieredQKernel::automatic) return scalar;

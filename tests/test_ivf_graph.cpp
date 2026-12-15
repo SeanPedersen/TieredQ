@@ -191,6 +191,49 @@ void kernel_primitives_agree() {
     require(expected == got, "plane score dots differ");
     for (size_t i = 0; i < count; ++i)
       require(std::abs(expected_scores[i] - actual_scores[i]) < 1e-3f, "plane scores differ");
+    std::vector<uint16_t> terms_u16(2 * count);
+    for (size_t i = 0; i < 2 * count; ++i) terms_u16[i] = uint16_t(random() % 65536);
+    reference.plane_scores_u16(weights.data(), rows.data(), count, terms_u16.data(), 1e-4f, 0.3f, 0.7f, 2e-4f,
+                               expected.data(), expected_scores.data());
+    actual.plane_scores_u16(weights.data(), rows.data(), count, terms_u16.data(), 1e-4f, 0.3f, 0.7f, 2e-4f,
+                            got.data(), actual_scores.data());
+    require(expected == got, "plane u16 score dots differ");
+    for (size_t i = 0; i < count; ++i)
+      require(std::abs(expected_scores[i] - actual_scores[i]) < 1e-3f, "plane u16 scores differ");
+    std::vector<uint8_t> nav_rows(count * blocks * (block_dims / 2));
+    for (auto& value : nav_rows) value = uint8_t(random());
+    reference.nav_scores_batch(weights.data(), blocks, nav_rows.data(), blocks * (block_dims / 2), terms_u16.data(),
+                               indices.data(), count, 1e-4f, 0.3f, 0.7f, 2e-4f, expected_scores.data());
+    actual.nav_scores_batch(weights.data(), blocks, nav_rows.data(), blocks * (block_dims / 2), terms_u16.data(),
+                            indices.data(), count, 1e-4f, 0.3f, 0.7f, 2e-4f, actual_scores.data());
+    for (size_t i = 0; i < count; ++i)
+      require(std::abs(expected_scores[i] - actual_scores[i]) < 1e-3f, "nav batch scores differ");
+    std::vector<uint8_t> nav_rows4(count * 4 * (block_dims / 2));
+    for (auto& value : nav_rows4) value = uint8_t(random());
+    reference.nav_scores_batch(weights.data(), 4, nav_rows4.data(), 4 * (block_dims / 2), terms_u16.data(),
+                               indices.data(), count, 1e-4f, 0.3f, 0.7f, 2e-4f, expected_scores.data());
+    actual.nav_scores_batch(weights.data(), 4, nav_rows4.data(), 4 * (block_dims / 2), terms_u16.data(),
+                            indices.data(), count, 1e-4f, 0.3f, 0.7f, 2e-4f, actual_scores.data());
+    for (size_t i = 0; i < count; ++i)
+      require(std::abs(expected_scores[i] - actual_scores[i]) < 1e-3f, "nav4 batch scores differ");
+    for (size_t sdims : {size_t(100), size_t(128)}) {
+      std::vector<uint8_t> sq8_rows(count * sdims);
+      for (auto& value : sq8_rows) value = uint8_t(random());
+      std::vector<float> norm2(count);
+      for (auto& value : norm2) value = float(random() % 1000) / 100.0f;
+      reference.sq8_scores_batch(wide_weights.data(), sq8_rows.data(), sdims, norm2.data(), indices.data(), count,
+                                 1.2f, -0.01f, expected_scores.data());
+      actual.sq8_scores_batch(wide_weights.data(), sq8_rows.data(), sdims, norm2.data(), indices.data(), count,
+                              1.2f, -0.01f, actual_scores.data());
+      for (size_t i = 0; i < count; ++i)
+        require(std::abs(expected_scores[i] - actual_scores[i]) < 1e-2f, "sq8 batch scores differ");
+    }
+    std::vector<float> mat_b(count * 73), mv_ref(count), mv_act(count);
+    for (auto& value : mat_b) value = float(int(random() % 2001) - 1000) / 1000.0f;
+    reference.gemv_abt(query.data(), 73, mat_b.data(), count, mv_ref.data());
+    actual.gemv_abt(query.data(), 73, mat_b.data(), count, mv_act.data());
+    for (size_t i = 0; i < count; ++i)
+      require(std::abs(mv_ref[i] - mv_act[i]) < 1e-3f, "gemv_abt differs");
     reference.suffix_rows(weights.data(), blocks, rows.data(), suffix_bytes, indices.data(), count, expected.data());
     actual.suffix_rows(weights.data(), blocks, rows.data(), suffix_bytes, indices.data(), count, got.data());
     require(expected == got, "suffix kernel differs from scalar");

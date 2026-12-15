@@ -41,6 +41,7 @@ TieredQConfig prefix_config(const TieredQNestedConfig& config,uint32_t prefix_bi
   auto prefix=TieredQConfig::target_code_bits(config.dimensions,prefix_bits);
   prefix.metric=config.metric;
   prefix.fine_tiers=false;  // the IVF prefix stays independently scannable
+  prefix.manifolds=1;       // refinement extends a single shared prefix basis
   prefix.num_centroids=std::min(maximum_centroids,uint32_t(sampled/2));
   prefix.max_scan_bits=config.max_scan_bits;
   prefix.max_scan_bits=TieredQIVFIndex::automatic_scan_bits(prefix);

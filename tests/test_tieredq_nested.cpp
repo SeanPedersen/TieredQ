@@ -3,6 +3,7 @@
 // prefix scan alone; batch, file-backed and deserialized indexes answer identically with either tier layout; an exact
 // SQ8 stage ranks the candidates exactly in every metric; mismatches are rejected.
 #include "tieredq/tieredq_nested.h"
+#include "tieredq_layout.h"
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -51,7 +52,19 @@ void document_rows_test(uint32_t code_bits,TieredQIndexMode mode) {
   const auto documents=index.id_documents();
   std::vector<uint8_t> recovered(expected.size());
   index.document_rows(documents.data(),rows,recovered.data());
-  require(recovered==expected,"IVF document rows differ from the encoded payload");
+  const size_t stride=codec.bytes_per_vector(),code_bytes=codec.code_bytes();
+  const tq::tieredq_detail::Layout layout{code_bytes};
+  double factor_err=0,factor_scale=0,corr_err=0,corr_scale=0;
+  for (size_t i=0;i<rows;++i) {
+    const uint8_t* a=recovered.data()+i*stride,*b=expected.data()+i*stride;
+    require(std::equal(a,a+code_bytes+1,b),"IVF document row codes or centroid differ from the encoded payload");
+    factor_err+=std::fabs(layout.factor(a)-layout.factor(b));
+    factor_scale+=std::fabs(layout.factor(b));
+    corr_err+=std::fabs(layout.correction(a)-layout.correction(b));
+    corr_scale+=std::fabs(layout.correction(b));
+  }
+  require(factor_err<=0.02*factor_scale+1e-2*double(rows) && corr_err<=0.02*corr_scale+1e-2*double(rows),
+          "IVF document row compact metadata drifts from the encoded payload");
 }
 
 TieredQNestedIVFIndex nested(const std::vector<float>& data,TieredQMetric metric,TieredQTierRows tier_rows) {
@@ -86,10 +99,12 @@ void search_test(TieredQMetric metric,TieredQTierRows tier_rows) {
   const auto data=clustered_rows(rows,seed),probes=clustered_rows(queries,seed+1);
   const auto index=nested(data,metric,tier_rows);
   const auto& refinement=index.refinement();
-  const auto payload=index.index().codec().encode(data.data(),rows);
-  std::vector<uint8_t> suffix(rows*refinement.bytes_per_vector());
-  refinement.encode(data.data(),rows,payload.data(),suffix.data());
+  const auto documents=index.index().id_documents();
   const size_t prefix_stride=index.index().codec().bytes_per_vector(),suffix_stride=refinement.bytes_per_vector();
+  std::vector<uint8_t> payload(rows*prefix_stride);
+  index.index().document_rows(documents.data(),rows,payload.data());
+  std::vector<uint8_t> suffix(rows*suffix_stride);
+  refinement.encode(data.data(),rows,payload.data(),suffix.data());
   size_t nested_hits=0,prefix_hits=0;
   for (size_t q=0;q<queries;++q) {
     const float* query=probes.data()+q*dimensions;

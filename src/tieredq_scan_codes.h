@@ -8,12 +8,21 @@
 namespace tq::tieredq_detail {
 // Queries sharing one decoded block; bounds per-worker score scratch at group*document tile floats.
 constexpr size_t fast_code_query_group=32;
-inline float fast_code_score(const FastScanCache& cache,const TieredQQuery& query,size_t doc) {
+inline float fast_code_score(const FastScanCache& cache,const TieredQQuery& query,size_t doc,int fixed_cid=-1) {
   float dot=0;
   for (size_t rank=0;rank<cache.dimensions;++rank) {
     dot+=query.weights[rank]*cache.codebooks[cache.tier_of[rank]][fast_code(cache,doc,rank)];
   }
-  const size_t cid=cache.centroid[doc];
+  const size_t cid=fixed_cid>=0 ? size_t(fixed_cid) : size_t(cache.centroid[doc]);
+  if (cache.compact_meta) {
+    const float cen=query.centroid_scores[cid]+query.correction_weights[cid]*cache.c_lo[cid];
+    const float cw=query.correction_weights[cid]*cache.c_step[cid];
+    const float y=cache.f_lo[cid]+cache.f_step[cid]*float(cache.factor_q[doc]);
+    const float factor=y*y;
+    float score=cen+cw*float(cache.correction_q[doc]);
+    score+=factor*dot;
+    return score;
+  }
   float score=query.centroid_scores[cid];
   score+=query.correction_weights[cid]*cache.correction_at(doc);
   score+=cache.factor_at(doc)*dot;

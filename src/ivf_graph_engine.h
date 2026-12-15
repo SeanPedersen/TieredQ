@@ -56,13 +56,17 @@ class QueryEngine {
   TieredQQuery tq_single_;
   const TieredQQuery* tq_query_ = nullptr;
   float tq_dist_offset_ = 0, tq_dist_scale_ = 1;
+  // Lazy per-manifold query cache when tq_codec->manifolds() > 1 (projects only manifolds hit by rerank candidates).
+  mutable std::vector<TieredQQuery> tq_m_queries_;
+  mutable std::vector<uint8_t> tq_m_ready_;
+  mutable std::vector<float> tq_m_scale_, tq_m_offset_;
   // Per-query state.
   std::vector<int8_t> fine_w_, sketch_w_, nav_w_;
   std::vector<int16_t> sq8_w_;
   float query_norm2_ = 0, sq8_w_scale_ = 1;
   Weights fine_q_, sketch_q_, nav_q_;
   float sketch_offset_ = 0, sketch_scale_ = 0, resid_weight_ = 0;
-  float nav_offset_ = 0, nav_scale_ = 0, nav_resid_weight_ = 0;
+  float nav_t0_step_ = 0, nav_offset_ = 0, nav_scale_ = 0, nav_resid_step_ = 0;
   std::vector<float> pos_score_;
   std::vector<uint32_t> pos_epoch_;
   uint32_t epoch_ = 0;

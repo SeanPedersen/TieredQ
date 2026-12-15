@@ -44,6 +44,7 @@ inline tq::TieredQ train_codec(tq::TieredQConfig config, const float* rows, size
   if (count < minimum_training_rows) throw std::runtime_error("training needs at least 2 rows");
   const auto ids = training_sample_ids(count);
   config.num_centroids = auto_centroids(ids.size());
+  config.expected_rows = count;
   return tq::TieredQ::train_sampled(config, rows, count, ids.data(), ids.size(), training_seed);
 }
 // Trains config on the training sample of count rows read through a loader: the same model as train_codec on the
@@ -54,6 +55,7 @@ inline tq::TieredQ train_codec(tq::TieredQConfig config, const tq::TieredQIVFInd
   std::vector<float> sample(ids.size() * config.dimensions);
   rows(ids.data(), ids.size(), sample.data());
   config.num_centroids = auto_centroids(ids.size());
+  config.expected_rows = count;
   return tq::TieredQ::train(config, sample.data(), ids.size(), training_seed);
 }
 }  // namespace tieredq_python
