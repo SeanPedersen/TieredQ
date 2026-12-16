@@ -57,13 +57,14 @@ Recall@10 uses all 1,000 queries and the supplied exact neighbors. Batch QPS is 
 | [FAISS](https://github.com/facebookresearch/faiss) `IVF1024,PQ96x4fs,Refine(SQ8)` (`np=32,kf=32` / `np=64,kf=64`) | 602 MiB | 829 | 33.0s | 97.8% / 98.7% | 12.7k / 7.9k | 0.40 / 0.62 ms |
 | [PiPNN](https://github.com/ParAlg/PiPNN) (UINT8, `(degree, beam)=(48, 32) / (24, 48)`) | 753 MiB | 1,038 | 110.2s | 97.15% / 97.55% | 25.3k / 21.8k | 0.19 / 0.24 ms |
 | [PiPNN](https://github.com/ParAlg/PiPNN) (FP32, `beam=32 / 48`) | 2,425 MiB | 3,342 | 112.2s | 98.03% / 99.17% | 12.2k / 9.0k | 0.22 / 0.27 ms |
-| [ScaNN](https://github.com/google-research/google-research/tree/master/scann) (AH + INT8, `leaves=48 / 128`) | 848 MiB | 1,168 | 48.9s | 97.06% / 97.34% | 4.5k / 1.9k | 1.38 / 3.02 ms |
+| [ScaNN](https://github.com/google-research/google-research/tree/master/scann) (autopilot, BF16 rerank, `leaves=32 / 48`) | 1,418 MiB | 1,955 | 560.1s | 97.13% / 98.02% | 10.8k / 9.3k | 0.77 / 0.86 ms |
+| [ScaNN](https://github.com/google-research/google-research/tree/master/scann) (tuned AH + BF16 rerank, `leaves=16 / 24`) | 1,263 MiB | 1,740 | 56.9s | 97.23% / 98.13% | 15.9k / 10.4k | 0.42 / 0.54 ms |
 
-At ~97.1% recall, `IVFGraph` SQ8 delivers **2.3×** PiPNN UINT8's batch QPS, **12.8×** ScaNN INT8's batch QPS, and lower single-query latency (**0.14 ms** vs PiPNN's **0.19 ms**), with an **18.1s** build (**6.1×** faster than PiPNN, **2.7×** faster than ScaNN). With `graph_k=0`, build drops to **12.5s** at **37.6k QPS** (`0.16 ms` 1T, 97.54% recall, **670 MiB**).
+At ~97.1% recall, `IVFGraph` SQ8 delivers **2.3×** PiPNN UINT8's batch QPS, **3.6×** tuned ScaNN's batch QPS, and lower single-query latency (**0.14 ms** vs PiPNN's **0.19 ms**), with an **18.1s** build (**6.1×** faster than PiPNN, **3.1×** faster than tuned ScaNN). With `graph_k=0`, build drops to **12.5s** at **37.6k QPS** (`0.16 ms` 1T, 97.54% recall, **670 MiB**).
 
 All methods ran on the same 8-thread i7-8550U host ([benchmark scripts](benchmark/experiments/landmark_ann), [baseline run logs](benchmark/results/landmark-ann-20261215)).
 
-PiPNN uses upstream commit `443a328`, squared L2, one clustering tree with fanout `10,3`, a 1,024-point leaf limit, `alpha=1.13`, and a build degree limit of 64 (FP32 search degree 24; UINT8 dataset-wide scalar quantizer, prequantized queries). ScaNN 1.4.2 uses squared L2, a 1,024-leaf tree trained on 50,000 rows, LUT16 asymmetric hashing (2 dims/block), and INT8 reranking of 128 candidates.
+PiPNN uses upstream commit `443a328`, squared L2, one clustering tree with fanout `10,3`, a 1,024-point leaf limit, `alpha=1.13`, and a build degree limit of 64 (FP32 search degree 24; UINT8 dataset-wide scalar quantizer, prequantized queries). ScaNN 1.4.2 runs its `autopilot` configuration (dot product, BF16 reranking) and a tuned configuration: squared L2, a 1,024-leaf tree trained on 100,000 rows, LUT16 asymmetric hashing (4 dims/block), and BF16 reranking of 64 candidates. The tuned configuration is the fastest of a seven-config sweep at equal recall. ScaNN's INT8 reranking caps Recall@10 near 97.4% on this dataset even though its candidate lists contain every true neighbor ([INT8 run](benchmark/results/landmark-ann-20261215/scann.log)). Tuned ScaNN reaches 99.2% at 8.4k QPS (`leaves=32`, 128 candidates).
 
 On DBpedia-1536 (305k) and SIFT-1M, `IVFGraphIndex(final="sq8")` reaches **1.8–2.9×** and **1.5–1.6×** the throughput of FAISS `IVF1024,PQ{d/8}x4fs,Refine(SQ8)`, respectively.
 

@@ -50,19 +50,31 @@ def run(command, output, log, env):
             raise RuntimeError(f"benchmark failed, see {log_path}") from error
 
 
-def scann_benchmark(data):
+def scann_builder(scann, base, variant):
+    from scann.scann_ops.py.scann_builder import ReorderType
+
+    if variant == "autopilot":
+        builder = scann.scann_ops_pybind.builder(base, K, "dot_product")
+        builder.autopilot(quantize=ReorderType.BFLOAT16)
+        return builder
+    # INT8 reranking caps Recall@10 near 0.974 on this dataset, so the tuned variant reranks in BF16.
+    builder = scann.scann_ops_pybind.builder(base, K, "squared_l2")
+    builder.tree(1024, 64, training_sample_size=100000, training_iterations=10, min_partition_size=20)
+    builder.score_ah(4, training_sample_size=100000)
+    builder.reorder(256, quantize=ReorderType.BFLOAT16)
+    return builder
+
+
+def scann_benchmark(data, variant):
     import scann
     from importlib.metadata import version
 
     base, queries, gt = samples(data)
     if version("scann") != "1.4.2":
         raise RuntimeError("expected scann==1.4.2")
-    builder = scann.scann_ops_pybind.builder(base, K, "squared_l2")
+    builder = scann_builder(scann, base, variant)
     builder.set_n_training_threads(THREADS)
-    builder.tree(1024, 64, training_sample_size=50000, training_iterations=10, min_partition_size=20)
-    builder.score_ah(2, training_sample_size=50000)
-    builder.reorder(256, quantize=True)
-    print(f"ScaNN {version('scann')} training_threads={builder.training_threads}", flush=True)
+    print(f"ScaNN {version('scann')} {variant} training_threads={builder.training_threads}", flush=True)
     print(builder.create_config(), flush=True)
     # Access the input before timing, matching the native loaders.
     np.sum(base[:, ::256])
@@ -71,8 +83,8 @@ def scann_benchmark(data):
     print(f"Build {perf_counter() - start:.3f}s", flush=True)
     searcher.set_num_threads(THREADS)
     print(f"ScaNN query_threads={THREADS}", flush=True)
-    for leaves in (16, 32, 48, 64, 96, 128, 192, 256):
-        for reorder in (128, 256, 512):
+    for leaves in (8, 12, 16, 24, 32, 48, 64, 96, 128):
+        for reorder in (64, 128, 256):
             kwargs = dict(leaves_to_search=leaves, pre_reorder_num_neighbors=reorder)
             searcher.search_batched_parallel(queries[:64], **kwargs)
             times = []
@@ -87,7 +99,7 @@ def scann_benchmark(data):
             ms = (perf_counter() - start) * 1000 / SINGLE_QUERIES
             print(f"leaves={leaves} reorder={reorder} R@10={recall:.4f} "
                   f"QPS={len(queries) / min(times):.1f} latency={ms:.4f}ms", flush=True)
-    artifacts = Path("scann_index")
+    artifacts = Path(f"scann_{variant}_index")
     artifacts.mkdir()
     searcher.serialize(str(artifacts), relative_path=True)
     size = sum(p.stat().st_size for p in artifacts.iterdir())
@@ -131,7 +143,7 @@ def main():
     parser.add_argument("--openblas-dir", type=Path, help="directory with the IVFGraph OpenBLAS runtime")
     parser.add_argument("--methods", nargs="+", choices=METHODS, default=METHODS)
     if sys.argv[1:2] == ["--scann-child"]:
-        scann_benchmark(Path(sys.argv[2]))
+        scann_benchmark(Path(sys.argv[2]), sys.argv[3])
         return
     args = parser.parse_args()
     if "ivfgraph" in args.methods and not args.ivfgraph_binary:
@@ -181,7 +193,9 @@ def main():
             for variant in ("uint8", "fp32"):
                 run_pipnn(args.pipnn_binary.resolve(), output, env, variant)
         else:
-            run([python, Path(__file__).resolve(), "--scann-child", data], output, "scann.log", env)
+            for variant in ("tuned", "autopilot"):
+                run([python, Path(__file__).resolve(), "--scann-child", data, variant],
+                    output, f"scann_{variant}.log", env)
 
 
 if __name__ == "__main__":

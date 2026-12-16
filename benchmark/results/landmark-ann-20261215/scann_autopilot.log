@@ -1,0 +1,89 @@
+== auto_bf16
+num_neighbors: 10
+distance_measure {
+  distance_measure: "DotProductDistance"
+}
+partitioning {
+  num_children: 3803
+  max_clustering_iterations: 10
+  min_cluster_size: 10
+  partitioning_distance {
+    distance_measure: "SquaredL2Distance"
+  }
+  query_spilling {
+    spilling_type: FIXED_NUMBER_OF_CENTERS
+    max_spill_centers: 164
+  }
+  partitioning_type: GENERIC
+  query_tokenization_distance_override {
+    distance_measure: "DotProductDistance"
+  }
+  query_tokenization_type: FLOAT
+  expected_sample_size: 760600
+  single_machine_center_initialization: RANDOM_INITIALIZATION
+}
+hash {
+  asymmetric_hash {
+    projection {
+      projection_type: CHUNK
+      num_blocks: 384
+      num_dims_per_block: 2
+      input_dim: 768
+    }
+    num_clusters_per_block: 16
+    max_clustering_iterations: 10
+    quantization_distance {
+      distance_measure: "SquaredL2Distance"
+    }
+    lookup_type: INT8_LUT16
+    use_residual_quantization: true
+    noise_shaping_threshold: 0.2
+    expected_sample_size: 32000
+    use_global_topn: true
+  }
+}
+exact_reordering {
+  approx_num_neighbors: 317
+  bfloat16 {
+    enabled: true
+  }
+}
+autopilot {
+  tree_ah {
+    incremental_mode: NONE
+    reordering_dtype: BFLOAT16
+  }
+}
+
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1797382256.996336   60122 partitioner_factory_base.cc:58] Size of sampled dataset for training partition: 760600
+I0000 00:00:1797382743.219594   60122 kmeans_tree_partitioner_utils.h:90] PartitionerFactory ran in 8m6.223212787s.
+Build 560.066s
+leaves=  8 reorder= 64 R@10=0.8967 QPS=17164.0 latency=0.5910ms
+leaves=  8 reorder=128 R@10=0.8967 QPS=14475.8 latency=0.6231ms
+leaves=  8 reorder=256 R@10=0.8967 QPS=11633.3 latency=0.6438ms
+leaves= 12 reorder= 64 R@10=0.9290 QPS=12777.1 latency=0.6570ms
+leaves= 12 reorder=128 R@10=0.9290 QPS=12624.9 latency=0.6596ms
+leaves= 12 reorder=256 R@10=0.9290 QPS=11383.7 latency=0.7175ms
+leaves= 16 reorder= 64 R@10=0.9457 QPS=13213.1 latency=0.6717ms
+leaves= 16 reorder=128 R@10=0.9457 QPS=12114.9 latency=0.6808ms
+leaves= 16 reorder=256 R@10=0.9457 QPS=10057.1 latency=0.6988ms
+leaves= 24 reorder= 64 R@10=0.9639 QPS=11829.1 latency=0.7162ms
+leaves= 24 reorder=128 R@10=0.9640 QPS=11056.0 latency=0.7324ms
+leaves= 24 reorder=256 R@10=0.9642 QPS=9752.0 latency=0.7492ms
+leaves= 32 reorder= 64 R@10=0.9713 QPS=10765.9 latency=0.7705ms
+leaves= 32 reorder=128 R@10=0.9714 QPS=10036.3 latency=0.7858ms
+leaves= 32 reorder=256 R@10=0.9716 QPS=9031.5 latency=0.7885ms
+leaves= 48 reorder= 64 R@10=0.9802 QPS=9250.9 latency=0.8582ms
+leaves= 48 reorder=128 R@10=0.9804 QPS=8658.8 latency=0.8685ms
+leaves= 48 reorder=256 R@10=0.9806 QPS=7826.9 latency=0.9432ms
+leaves= 64 reorder= 64 R@10=0.9828 QPS=7631.3 latency=0.9683ms
+leaves= 64 reorder=128 R@10=0.9830 QPS=7635.4 latency=0.9580ms
+leaves= 64 reorder=256 R@10=0.9832 QPS=6980.4 latency=0.9884ms
+leaves= 96 reorder= 64 R@10=0.9858 QPS=5793.8 latency=1.1971ms
+leaves= 96 reorder=128 R@10=0.9860 QPS=6043.2 latency=1.2353ms
+leaves= 96 reorder=256 R@10=0.9862 QPS=5509.9 latency=1.1713ms
+leaves=128 reorder= 64 R@10=0.9873 QPS=5107.2 latency=1.3003ms
+leaves=128 reorder=128 R@10=0.9875 QPS=5179.0 latency=1.3198ms
+leaves=128 reorder=256 R@10=0.9877 QPS=4853.9 latency=1.3683ms
+storage=1487226194 (1418.3 MiB, 1954.9 B/vec)

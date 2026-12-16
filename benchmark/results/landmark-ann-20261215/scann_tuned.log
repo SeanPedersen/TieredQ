@@ -1,0 +1,94 @@
+== l2_bf16_ah4
+
+      num_neighbors: 10
+      distance_measure {distance_measure: "SquaredL2Distance"}
+    
+      partitioning {
+        num_children: 1024
+        min_cluster_size: 20
+        max_clustering_iterations: 10
+        single_machine_center_initialization: RANDOM_INITIALIZATION
+        partitioning_distance {
+          distance_measure: "SquaredL2Distance"
+        }
+        query_spilling {
+          spilling_type: FIXED_NUMBER_OF_CENTERS
+          max_spill_centers: 64
+        }
+        expected_sample_size: 100000
+        query_tokenization_distance_override {distance_measure: "SquaredL2Distance"}
+        partitioning_type: GENERIC
+        query_tokenization_type: FLOAT
+        
+        
+        
+        
+        
+      }
+    
+      hash {
+        asymmetric_hash {
+          lookup_type: INT8_LUT16
+          use_residual_quantization: False
+          use_global_topn: False
+          quantization_distance {
+            distance_measure: "SquaredL2Distance"
+          }
+          num_clusters_per_block: 16
+          projection {
+            
+        input_dim: 768
+        projection_type: CHUNK
+        num_blocks: 192
+        num_dims_per_block: 4
+      
+          }
+          fixed_point_lut_conversion_options {
+            float_to_int_conversion_method: ROUND
+          }
+          noise_shaping_threshold: nan
+          expected_sample_size: 100000
+          max_clustering_iterations: 10
+        }
+      } 
+      exact_reordering {
+        approx_num_neighbors: 256
+        bfloat16 {
+          enabled: True
+          noise_shaping_threshold: nan
+        }
+      }
+    
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1797382841.778408   65700 partitioner_factory_base.cc:58] Size of sampled dataset for training partition: 100000
+W0000 00:00:1797382845.936869   65700 gmm_utils.cc:1026] Could not normalize centroid due to zero norm or empty or zero-weight partition.
+I0000 00:00:1797382856.911390   65700 kmeans_tree_partitioner_utils.h:90] PartitionerFactory ran in 15.132944167s.
+Build 56.922s
+leaves=  8 reorder= 64 R@10=0.9484 QPS=21588.8 latency=0.2497ms
+leaves=  8 reorder=128 R@10=0.9540 QPS=17651.0 latency=0.3155ms
+leaves=  8 reorder=256 R@10=0.9548 QPS=12995.9 latency=0.3179ms
+leaves= 12 reorder= 64 R@10=0.9646 QPS=19188.9 latency=0.3597ms
+leaves= 12 reorder=128 R@10=0.9710 QPS=16654.0 latency=0.3396ms
+leaves= 12 reorder=256 R@10=0.9721 QPS=13555.0 latency=0.4089ms
+leaves= 16 reorder= 64 R@10=0.9723 QPS=15877.1 latency=0.4158ms
+leaves= 16 reorder=128 R@10=0.9789 QPS=11814.9 latency=0.4520ms
+leaves= 16 reorder=256 R@10=0.9801 QPS=9667.8 latency=0.4761ms
+leaves= 24 reorder= 64 R@10=0.9813 QPS=10354.5 latency=0.5413ms
+leaves= 24 reorder=128 R@10=0.9886 QPS=9630.7 latency=0.5538ms
+leaves= 24 reorder=256 R@10=0.9899 QPS=8336.0 latency=0.6191ms
+leaves= 32 reorder= 64 R@10=0.9847 QPS=8576.5 latency=0.6483ms
+leaves= 32 reorder=128 R@10=0.9920 QPS=8434.0 latency=0.6806ms
+leaves= 32 reorder=256 R@10=0.9932 QPS=6576.8 latency=0.6678ms
+leaves= 48 reorder= 64 R@10=0.9874 QPS=6864.8 latency=0.9409ms
+leaves= 48 reorder=128 R@10=0.9948 QPS=5960.2 latency=0.9334ms
+leaves= 48 reorder=256 R@10=0.9960 QPS=5783.3 latency=0.9161ms
+leaves= 64 reorder= 64 R@10=0.9883 QPS=5114.1 latency=1.0844ms
+leaves= 64 reorder=128 R@10=0.9958 QPS=5334.9 latency=1.0834ms
+leaves= 64 reorder=256 R@10=0.9970 QPS=5220.8 latency=1.0806ms
+leaves= 96 reorder= 64 R@10=0.9889 QPS=4144.9 latency=1.4289ms
+leaves= 96 reorder=128 R@10=0.9964 QPS=3947.5 latency=1.4146ms
+leaves= 96 reorder=256 R@10=0.9976 QPS=3701.5 latency=1.4476ms
+leaves=128 reorder= 64 R@10=0.9890 QPS=3266.8 latency=1.7402ms
+leaves=128 reorder=128 R@10=0.9965 QPS=3747.8 latency=1.7109ms
+leaves=128 reorder=256 R@10=0.9977 QPS=3878.6 latency=1.9331ms
+storage=1324012088 (1262.7 MiB, 1740.4 B/vec)
