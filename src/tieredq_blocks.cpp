@@ -10,6 +10,7 @@
 #include "tieredq_fast_fine.h"
 #include "tieredq_fast_tile.h"
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <type_traits>
 
@@ -152,8 +153,17 @@ std::shared_ptr<const tieredq_detail::FastTileWriter> TieredQFastBlocks::make_wr
       codec.config().num_centroids);
 }
 
+std::shared_ptr<const tieredq_detail::FastFine> TieredQFastBlocks::make_fine(const TieredQ& model) {
+  if (!model.fast_prefix_bits()) return nullptr;
+  size_t fine_bytes = 0;
+  auto tiers = tieredq_detail::FastFine::layout(model.tiers_, model.fast_prefix_bits(), fine_bytes);
+  auto prefix = model.prefix_view(tieredq_detail::FastFine::prefix_tiers(tiers));
+  return std::make_shared<const tieredq_detail::FastFine>(
+      tieredq_detail::FastFine{std::move(prefix), std::move(tiers), fine_bytes, nullptr});
+}
+
 TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec)
-    : codec_(tieredq_detail::without_fine_tiers(codec, "TieredQFastBlocks")) {
+    : model_(codec), fine_(make_fine(model_)), codec_(fine_ ? fine_->prefix : model_) {
   if (codec_.manifolds() > 1) bad("TieredQFastBlocks expects a single-manifold codec; pass codec.manifold(m) per manifold");
   const TieredQIndex index(codec_, TieredQIndexMode::full);
   empty_ = index.make_fast_storage(nullptr, 0, false);
@@ -163,7 +173,7 @@ TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec)
 }
 
 TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec, uint32_t format)
-    : codec_(tieredq_detail::without_fine_tiers(codec, "TieredQFastBlocks")), format_(format) {
+    : model_(codec), fine_(make_fine(model_)), codec_(fine_ ? fine_->prefix : model_), format_(format) {
   if (codec_.manifolds() > 1) bad("TieredQFastBlocks expects a single-manifold codec; pass codec.manifold(m) per manifold");
   using namespace tieredq_detail;
   const bool lookup = (format & format_flags) == lookup_format_flag;
@@ -198,6 +208,63 @@ size_t chunk_alignment(const FastScanCache& geometry) {
 }  // namespace
 
 size_t TieredQFastBlocks::range_alignment() const { return chunk_alignment(*empty_); }
+
+size_t TieredQFastBlocks::fine_bytes() const { return fine_ ? fine_->fine_bytes : 0; }
+
+size_t TieredQFastBlocks::fine_candidates(size_t k) {
+  return tieredq_detail::fine_candidate_depth(k, std::numeric_limits<size_t>::max());
+}
+
+void TieredQFastBlocks::split(const uint8_t* model_rows, size_t count, uint8_t* rows, uint8_t* fine_rows) const {
+  if (!fine_) {
+    std::memcpy(rows, model_rows, count * model_.bytes_per_vector());
+    return;
+  }
+  fine_->split(model_, model_rows, count, rows, fine_rows);
+}
+
+void TieredQFastBlocks::join(const uint8_t* rows, const uint8_t* fine_rows, size_t count, uint8_t* model_rows) const {
+  const size_t model_stride = model_.bytes_per_vector(), model_code = model_.code_bytes();
+  if (!fine_) {
+    std::memcpy(model_rows, rows, count * model_stride);
+    return;
+  }
+  using tieredq_detail::read_wide_code;
+  const size_t stride = codec_.bytes_per_vector(), code = codec_.code_bytes();
+  const auto& source = model_.tiers();
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t* row = rows + i * stride;
+    const uint8_t* fine = fine_rows + i * fine_->fine_bytes;
+    uint8_t* out = model_rows + i * model_stride;
+    std::memset(out, 0, model_code);
+    for (size_t ti = 0; ti < fine_->tiers.size(); ++ti) {
+      const auto& t = fine_->tiers[ti];
+      const uint32_t prefix_bits = t.bits - t.fine_bits;
+      for (uint32_t j = 0; j < t.dimensions && t.bits; ++j) {
+        const uint32_t prefix = read_wide_code(row, t.prefix_offset + j * prefix_bits, prefix_bits);
+        const uint32_t low = t.fine_bits ? read_wide_code(fine, t.fine_offset + j * t.fine_bits, t.fine_bits) : 0;
+        tieredq_detail::write_code(out, source[ti].bit_offset + j * t.bits, t.bits, prefix << t.fine_bits | low);
+      }
+    }
+    std::memcpy(out + model_code, row + code, model_stride - model_code);
+  }
+}
+
+// TieredQIndex::score_fine on caller-held rows: the prefix view shares the model's projection, so the scan's weights
+// also score the full-width codes.
+void TieredQFastBlocks::score_fine(const TieredQQuery& weights, const uint8_t* const* rows, const uint8_t* const* fine_rows,
+                                   size_t count, float* scores) const {
+  if (!fine_) bad("score_fine needs a fine-tier model");
+  check_weights(weights);
+  const tieredq_detail::Layout layout{codec_.code_bytes()};
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t* row = rows[i];
+    const uint8_t centroid = row[codec_.code_bytes()];
+    const float dot = fine_->dot(model_.levels_, row, fine_rows[i], weights.weights.data());
+    scores[i] = weights.centroid_scores[centroid] + weights.correction_weights[centroid] * layout.correction(row) +
+                layout.factor(row) * dot;
+  }
+}
 
 void TieredQFastBlocks::write_row(uint8_t* block, size_t capacity, size_t slot, const uint8_t* row) const {
   if (!block || !row) bad("null block buffer");

@@ -55,8 +55,9 @@ struct TieredQConfig {
   // Training-only fine tiers (#26), for fast-target inner product and cosine with a scan cap of at least 6 bits: ranks
   // may take up to max_tier_bits in total, and the fast scan reads only each code's top max_scan_bits (its prefix)
   // before rescoring its candidates exactly, at the same stored bytes. Models get them whenever the allocation codes a
-  // rank wider than the prefix; other targets and metrics ignore the flag. The flat TieredQIndex and
-  // TieredQIVFIndex serve fine-tier models; other indexes reject them, so train their models with fine_tiers off.
+  // rank wider than the prefix; other targets and metrics ignore the flag. The flat TieredQIndex,
+  // TieredQIVFIndex and TieredQFastBlocks serve fine-tier models; other indexes reject them, so train their models with
+  // fine_tiers off.
   bool fine_tiers = true;
   uint32_t max_tier_bits = 12;
   // Training-only: only the top-N PCA ranks may exceed 6 bits (UINT32_MAX disables the restriction).

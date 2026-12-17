@@ -19,6 +19,25 @@ Core TieredQ algorithm:
 
 TieredQ's bit budget was tuned to match RaBitQ and Qdrant TQ+ Recall@10 targets at 1, 2, and 4 bits/dim, averaged over three seeds. TieredQ built faster than TQ+ in all 18 comparisons and faster than RaBitQ on five of six datasets at the 2-bit target and four of six at the 4-bit target. RaBitQ built faster on all six datasets at the 1-bit target. Build time includes training, encoding, and packing, measured with seed 0 and eight codec threads on an i9-7980XE. [`equal-recall.csv`](benchmark/results/issue4-current-20261105/equal-recall.csv) and [`all-timing.csv`](benchmark/results/issue4-current-20261105/all-timing.csv)
 
+### Milvus / knowhere: `IVF_TIEREDQ` (draft)
+
+TieredQ as a knowhere IVF index type ([#79](https://github.com/SeanPedersen/TieredQ/issues/79)), compared with
+knowhere's `IVF_RABITQ`. Both use the same 1024-list partition; k = 10, 1000 queries, one search thread on an 8-core
+Colab VM, one seed. Bytes/row are serialized and include ids, which take 8 B for RaBitQ and 4 B for TieredQ. "TieredQ
+B/row" is what TieredQ needs for the baseline's best recall@10.
+
+| Dataset | Baseline | best R@10 | Baseline B/row | TieredQ B/row | QPS at equal recall |
+| --- | --- | ---: | ---: | ---: | ---: |
+| SIFT-1M | RaBitQ 1 bit | 0.515 | 36.6 | < 27 | 11.2× |
+| SIFT-1M | RaBitQ 2 bit | 0.737 | 60.6 | 35.3 (−42%) | 5.3× |
+| SIFT-1M | RaBitQ 4 bit | 0.911 | 92.6 | 59.5 (−36%) | 0.91× |
+| SIFT-1M | RaBitQ 1 bit + SQ8 refine | 0.852 | 164.6 | 51.0 (−69%) | 1.3× |
+| Landmark-768 | RaBitQ 2 bit | 0.912 | 227.2 | 151.9 (−33%) | 7.5× |
+
+These rows predate fine tiers in the port. With fine tiers, TieredQ's IVF on Landmark at 4 bits reaches 0.984
+recall@10 at 402 B/row, against RaBitQ-4bit's 0.970 at 419 B/row and IVF_SQ8's 0.983 at 780 B/row. The fine-tier
+knowhere rerun is in progress.
+
 ## Install
 
 Install [TieredQ from PyPI](https://pypi.org/project/tieredq/):

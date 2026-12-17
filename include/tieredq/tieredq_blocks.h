@@ -10,6 +10,10 @@
 // - Partly filled blocks (#55) serve engines that place one row at a time: a block laid out for `capacity` documents
 //   (block_bytes(capacity)) is filled slot by slot with write_row and scanned over its first `live` slots, so a list
 //   grows into spare capacity and an engine with fixed-size blocks uses one capacity for all (tile_slots).
+// - Fine-tier models (#26) scan through their prefix view, as the flat and IVF indexes do: codec() is that view and
+//   blocks hold its rows, while each document's remaining fine bits (fine_bytes()) live in the caller's side rows. The
+//   caller scans for fine_candidates(k) candidates and rescores them with score_fine. split / join convert between
+//   model() rows and the two parts.
 #pragma once
 #include "tieredq/tieredq.h"
 #include <cstddef>
@@ -18,7 +22,7 @@
 #include <vector>
 
 namespace tq {
-namespace tieredq_detail { struct FastScanCache; class FastRowReader; class FastTileWriter; }
+namespace tieredq_detail { struct FastScanCache; class FastRowReader; class FastTileWriter; struct FastFine; }
 class TieredQFastBlocks {
  public:
   static constexpr size_t alignment = 64;
@@ -26,6 +30,10 @@ class TieredQFastBlocks {
   explicit TieredQFastBlocks(const TieredQ& codec);
   // A persisted format; rejected when it does not belong to this model.
   TieredQFastBlocks(const TieredQ& codec, uint32_t format);
+  // The model the blocks were made for.
+  const TieredQ& model() const { return model_; }
+  // The model the blocks store and scan: model() itself, or its prefix view for a fine-tier model. Rows in and out of
+  // the blocks (pack, write_row, rows) and scanner weights are this codec's.
   const TieredQ& codec() const { return codec_; }
   uint32_t format() const { return format_; }
   // Document alignment of the scan kernels' chunks on this CPU for this format: score_range starting on a multiple of
@@ -86,7 +94,25 @@ class TieredQFastBlocks {
   void reset(Scanner& scanner, const float* query) const;
   void reset(Scanner& scanner, const TieredQQuery& weights) const;
 
+  // Fine tiers: bytes of each document's fine row, 0 when model() has none (codec() rows are then model() rows and
+  // scanned scores are final).
+  size_t fine_bytes() const;
+  // Readable bytes score_fine may load past each row it reads (prefix and fine rows alike).
+  static constexpr size_t fine_read_slack = 8;
+  // Candidates a scan collects for top-k before score_fine rescoring (the flat and IVF indexes' depth).
+  static size_t fine_candidates(size_t k);
+  // count model() encode() rows -> count codec() rows and count fine rows (fine_bytes() each, zero-padded).
+  void split(const uint8_t* model_rows, size_t count, uint8_t* rows, uint8_t* fine_rows) const;
+  // Exact inverse of split.
+  void join(const uint8_t* rows, const uint8_t* fine_rows, size_t count, uint8_t* model_rows) const;
+  // Model-space scores of count documents from their codec() rows (e.g. rows()) and fine rows, as model().score of
+  // the joined rows estimates them; weights are the scan's own (codec().query_weights of the query). Each row needs
+  // fine_read_slack readable bytes past it. Throws for models without fine tiers.
+  void score_fine(const TieredQQuery& weights, const uint8_t* const* rows, const uint8_t* const* fine_rows, size_t count,
+                  float* scores) const;
+
  private:
+  static std::shared_ptr<const tieredq_detail::FastFine> make_fine(const TieredQ& model);
   Scanner make_scanner(const float* model_query, const TieredQQuery* weights) const;
   void check_weights(const TieredQQuery& weights) const;
   // query in model space: itself for inner product, otherwise lifted into `lifted`.
@@ -95,6 +121,8 @@ class TieredQFastBlocks {
                                                                           const tieredq_detail::FastScanCache& geometry);
   static std::shared_ptr<const tieredq_detail::FastTileWriter> make_writer(
       const TieredQ& codec, const std::shared_ptr<const tieredq_detail::FastScanCache>& geometry);
+  TieredQ model_;
+  std::shared_ptr<const tieredq_detail::FastFine> fine_;  // fine-tier layout and prefix view; null without fine tiers
   TieredQ codec_;
   uint32_t format_ = 0;
   std::shared_ptr<const tieredq_detail::FastScanCache> empty_;  // the format's geometry with no documents

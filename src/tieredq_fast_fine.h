@@ -26,11 +26,6 @@ constexpr size_t fine_candidates_per_k_numerator=3,fine_candidates_per_k_denomin
 // Batch rescoring decodes the distinct candidates of this many queries at a time (bounding its row buffer), in pieces
 // of consecutive documents.
 constexpr size_t fine_rescore_query_chunk=1024,fine_decode_docs=256;
-// Indexes other than the flat TieredQIndex do not serve fine-tier models.
-inline TieredQ without_fine_tiers(TieredQ codec,const char* index) {
-  if (codec.fast_prefix_bits()) bad(std::string(index)+" does not serve fine-tier models; train them with fine_tiers off");
-  return codec;
-}
 inline size_t fine_candidate_depth(size_t k,size_t documents) {
   return std::min(documents,std::max(fine_min_candidates,
       (k*fine_candidates_per_k_numerator+fine_candidates_per_k_denominator-1)/fine_candidates_per_k_denominator));

@@ -92,6 +92,25 @@ The October prototype (`ivf_tieredq`, TieredQ 8440b12) scored lists with `score_
 
 This part is unverified against current zvec. Its source is not on this machine (`/Users/Studio-MacMini/projects/open-source/zvec`).
 
+## Knowhere (Milvus): `IVF_TIEREDQ` (#79)
+
+Upstream issue zilliztech/knowhere#2028 (draft PR pending). The port vendors TieredQ's `include/` and `src/` into
+knowhere's `thirdparty/tieredq` (pinned commit in `VERSION`) and needs no changes to knowhere's Faiss fork:
+
+- `src/index/ivf/tieredq/`: an `IndexIVF` subclass ported from `faiss-tieredq` (encoder, block inverted lists, list
+  scanner, own persistence) plus `ManifoldBlocks`. Each list holds the manifold nearest its centroid, as
+  `TieredQIVFIndex::build_multi_manifold` assigns lists.
+- Parameters: `tq_bits` (fractional bits per dimension, up to 8) and `tq_manifolds` (0 automatic).
+- Codec: TieredQ's defaults, fine tiers included. `TieredQFastBlocks` serves fine-tier models: blocks hold the prefix
+  view, and each row keeps its fine bits beside its list's block. The list scanner rescores the rows that enter a
+  running top `fine_candidates(k)` by prefix score. Fine tiers fixed a Landmark 4-bit tie with RaBitQ: TieredQ's
+  IVF gets 0.9720 recall@10 with them off and 0.9839 with them on, at 402 B/row and the same QPS. There is no refine
+  stage, iterator or mmap yet.
+- SIFT-1M vs knowhere `IVF_RABITQ` at equal recall: 34–40% fewer serialized bytes per row (ids excluded) at 2 and 4
+  bits, and 4–11× QPS up to 2 bits/dim.
+- Open: L2 codecs now train with fine tiers on, which drops the nibble scan cap at ≤2 bits/dim. SIFT 2 bit gets
+  recall@10 0.809 instead of 0.782 at nprobe 32 at equal bytes, but 602 instead of 1494 QPS; a full rerun is pending.
+
 ## Order and effort
 
 1. TieredQ: fixed-capacity tiles, public score mapping, tests (byte-identical scores to `TieredQIVFIndex` on the same

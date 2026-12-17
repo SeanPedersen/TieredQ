@@ -1,6 +1,6 @@
 // Fast mode with fine tiers (#26): refined prefix books, the automatic policy, model round trips, exact rescoring of
 // the scanned prefix candidates at every prefix width, batch/single agreement, rejected targets and indexes, the
-// flat and IVF indexes' agreement, and persistence.
+// flat and IVF indexes' and fast blocks' agreement, and persistence.
 #include "tieredq/tieredq.h"
 #include "tieredq/tieredq_blocks.h"
 #include "tieredq/tieredq_refinement.h"
@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -124,6 +125,62 @@ void ivf_test(const tq::TieredQ& codec,const std::vector<float>& data,const std:
   }
 }
 
+// Fast blocks of a fine-tier model scan its prefix view and rescore like the flat index: split / join round-trip
+// encode() rows, and a block scan rescored with score_fine at fine_candidates(k) returns the flat index's hits.
+void blocks_test(const tq::TieredQ& codec,const std::vector<float>& data,const std::vector<float>& probe,
+                 const std::vector<float>& flat_scores,const std::vector<uint32_t>& flat_ids) {
+  const tq::TieredQFastBlocks blocks(codec);
+  require(blocks.model().serialize()==codec.serialize() && blocks.fine_bytes()>0 && !blocks.codec().fast_prefix_bits(),
+          "fine-tier blocks do not scan a prefix view");
+  const size_t model_stride=codec.bytes_per_vector(),stride=blocks.codec().bytes_per_vector(),fine_stride=blocks.fine_bytes();
+  std::vector<uint8_t> model_rows(rows*model_stride);
+  codec.encode(data.data(),rows,model_rows.data());
+  std::vector<uint8_t> prefix_rows(rows*stride),fine_rows(rows*fine_stride+tq::TieredQFastBlocks::fine_read_slack);
+  blocks.split(model_rows.data(),rows,prefix_rows.data(),fine_rows.data());
+  std::vector<uint8_t> joined(model_rows.size());
+  blocks.join(prefix_rows.data(),fine_rows.data(),rows,joined.data());
+  require(joined==model_rows,"fine-tier blocks split / join changed rows");
+
+  std::vector<uint8_t> block(blocks.block_bytes(rows));
+  blocks.pack(prefix_rows.data(),rows,block.data());
+  const size_t depth=tq::TieredQFastBlocks::fine_candidates(k);
+  std::vector<float> scanned(rows);
+  size_t agree=0;
+  for (size_t q=0;q<queries;++q) {
+    const auto weights=blocks.codec().query_weights(probe.data()+q*dimensions);
+    auto scanner=blocks.scanner(weights);
+    scanner.score(block.data(),rows,scanned.data());
+    std::vector<uint32_t> candidates(rows);
+    std::iota(candidates.begin(),candidates.end(),0u);
+    std::partial_sort(candidates.begin(),candidates.begin()+depth,candidates.end(),
+                      [&](uint32_t a,uint32_t b) { return scanned[a]!=scanned[b] ? scanned[a]>scanned[b] : a<b; });
+    candidates.resize(depth);
+    std::vector<uint8_t> candidate_rows(depth*stride+tq::TieredQFastBlocks::fine_read_slack);
+    blocks.rows(block.data(),rows,candidates.data(),depth,candidate_rows.data());
+    std::vector<const uint8_t*> row_of(depth),fine_of(depth);
+    for (size_t i=0;i<depth;++i) { row_of[i]=candidate_rows.data()+i*stride; fine_of[i]=fine_rows.data()+candidates[i]*fine_stride; }
+    std::vector<float> rescored(depth);
+    blocks.score_fine(weights,row_of.data(),fine_of.data(),depth,rescored.data());
+    codec.map_scores(probe.data()+q*dimensions,rescored.data(),depth);
+    std::vector<size_t> order(depth);
+    std::iota(order.begin(),order.end(),size_t(0));
+    std::partial_sort(order.begin(),order.begin()+k,order.end(),[&](size_t a,size_t b) {
+      return rescored[a]!=rescored[b] ? rescored[a]>rescored[b] : candidates[a]<candidates[b];
+    });
+    // The flat index prepares its weights through its own projection, so scores agree within float rounding.
+    for (size_t i=0;i<k;++i) {
+      const auto match=std::find(flat_ids.begin()+q*k,flat_ids.begin()+(q+1)*k,candidates[order[i]]);
+      if (match==flat_ids.begin()+(q+1)*k) continue;
+      ++agree;
+      const float flat=flat_scores[size_t(match-flat_ids.begin())];
+      require(std::fabs(rescored[order[i]]-flat)<=score_tolerance*(1+std::fabs(flat)),
+              "fine-tier blocks scores differ from the flat index");
+    }
+  }
+  constexpr double min_agreement=0.95;
+  require(double(agree)/double(queries*k)>=min_agreement,"fine-tier blocks hits differ from the flat index");
+}
+
 // Fine-tier fast search of a fast target (nibble prefix scan) or a full target (exact prefix scan): batch equals single
 // search, rescored scores equal the full-width codes' exact scores, and the index round-trips.
 void rescoring_test(uint32_t bits_per_dim,tq::TieredQIndexMode target) {
@@ -159,9 +216,8 @@ void rescoring_test(uint32_t bits_per_dim,tq::TieredQIndexMode target) {
   require(fast.bytes_per_vector()<=codec.code_bytes()+codec.metadata_bytes_per_vector()+dimensions/2,
           "fine-tier fast storage exceeds its code budget");
 
-  // Only the flat and IVF indexes serve fine-tier models.
+  // Refinement tiers extend models without fine tiers only.
   const auto rejects=[](auto&& build) { try { build(); } catch (const std::runtime_error&) { return true; } return false; };
-  require(rejects([&] { tq::TieredQFastBlocks blocks(codec); }),"fast blocks accepted a fine-tier model");
   require(rejects([&] { tq::TieredQRefinement::train(codec,codec.config().code_bits+dimensions,data.data(),rows); }),
           "refinement accepted a fine-tier prefix");
 
@@ -180,7 +236,10 @@ void rescoring_test(uint32_t bits_per_dim,tq::TieredQIndexMode target) {
   // An empty index stores no rows, so its storage is the view's own state alone.
   const size_t basis_bytes=size_t(codec.coded_dimensions())*dimensions*sizeof(uint16_t);
   require(tq::TieredQIndex(codec).storage_bytes()<basis_bytes,"fine-tier prefix view copies the model");
-  if (target==tq::TieredQIndexMode::fast) ivf_test(codec,data,probe,batch_scores,batch_ids);
+  if (target==tq::TieredQIndexMode::fast) {
+    ivf_test(codec,data,probe,batch_scores,batch_ids);
+    blocks_test(codec,data,probe,batch_scores,batch_ids);
+  }
 }
 } // namespace
 
