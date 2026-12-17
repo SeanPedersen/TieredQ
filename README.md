@@ -11,7 +11,7 @@ Core TieredQ algorithm:
 
 - [Blog post](https://seanpedersen.github.io/posts/tieredq/)
 - [Benchmark report](docs/benchmark-report.md)
-- [C++ integration guide](integration.md)
+- [C++ API contract](include/tieredq/tieredq.h): ownership, thread safety, row layout, persistence
 
 ![Recall@10 versus serialized bits per original dimension for TieredQ, RaBitQ and Qdrant TQ+ across six datasets](benchmark/results/issue4-current-20261105/recall-storage.png)
 
@@ -195,7 +195,6 @@ auto index = tq::IVFGraphIndex::build(cfg, rows, count);
 index.search(queries, nq, /*k=*/10, /*effort=*/1.0, scores, ids);
 ```
 
-See [integration.md](integration.md) for memory layouts, threading (`OMP_NUM_THREADS`), ownership, and CMake integration details.
 
 ## Benchmarks
 

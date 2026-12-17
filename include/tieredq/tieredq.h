@@ -1,4 +1,24 @@
-// Runtime-sized TieredQ. Link tieredq (LAPACK/BLAS); no Python dependency.
+// Runtime-sized TieredQ codec (TieredQ) and flat index (TieredQIndex). Include <tieredq/tieredq.h> and link
+// TieredQ::TieredQ (LAPACK/BLAS, optional OpenMP); no Python dependency. Symbols in tq::tieredq_detail and headers under
+// detail/ are private.
+//
+// Contract shared by the public headers:
+// - Ownership: pointer inputs (rows, queries, payloads) are borrowed for the call only; outputs go to caller-owned
+//   buffers sized as documented, or come back as owned values. Inputs and outputs must not overlap. A TieredQQuery
+//   belongs to the model that prepared it and must stay unchanged while it is used for scoring.
+// - Thread safety: const calls on a codec or index may run concurrently, each with its own query, scratch and output
+//   buffers; caches built lazily on first use (encoder state, the query_weights_gemm basis) are built once under
+//   synchronization. Mutations (add, build_fast_scan, assignment, set_query_decoder / clear_query_decoder, destruction)
+//   need external synchronization against all other calls on the same object.
+// - Parallelism: training, encode and batch searches use OpenMP and follow the caller's OpenMP settings
+//   (OMP_NUM_THREADS / omp_set_num_threads). Do not change process-wide BLAS, OpenMP or kernel settings during calls.
+// - Encoded rows (encode, score, decode): code_bytes() packed code bytes, then metadata_bytes: the centroid id (one
+//   byte), the scale and the centroid correction (little-endian binary16 each). bytes_per_vector() is their sum.
+// - Persistence: save/load files carry checksums and are fully validated (format, shapes, trailing bytes) before load
+//   returns. serialize/deserialize bytes are validated the same way but carry no checksum; an engine embedding them
+//   checks integrity in its own container.
+// - Seeding: a seed reproduces training for one toolchain and BLAS backend. Library distributions and BLAS differ across
+//   platforms, so persist trained models instead of retraining to share them.
 #pragma once
 #include <array>
 #include <cstddef>
@@ -192,6 +212,7 @@ class TieredQ {
   // Query preparation scores them as <q, C'[id] + B' (scale * p + offset)> + <q, U'[id]> * corr.
   // It pays off at low bit budgets (about 14–37 B/vector). Past about 70 B the shortlist is already ordered.
   // A model that scans a fine-tier prefix rejects it: the projection has to match the code the index scans.
+  // Setting or clearing it is a mutation despite const: no query preparation may run concurrently.
   struct QueryDecoder {
     std::vector<float> basis;      // model_dimensions() x coded_dimensions(), row-major
     std::vector<float> centroids;  // num_centroids x model_dimensions()
@@ -220,7 +241,7 @@ class TieredQ {
   static bool kernel_available(TieredQKernel kernel);
   void save(const std::string& path) const;
   static TieredQ load(const std::string& path);
-  // Owned model bytes for embedding in an engine's storage container.
+  // Owned model bytes for embedding in an engine's storage container: no checksum, unlike save().
   std::vector<uint8_t> serialize() const;
   static TieredQ deserialize(const std::vector<uint8_t>& data);
  private:
