@@ -307,6 +307,7 @@ void fast_scan_test(unsigned code_bits=384,unsigned max_scan_bits=8) {
   check(std::any_of(rebuilt.begin(),rebuilt.end(),[&](const auto& hit){return hit.id>=n;}),"rebuilt fast scan has no appended hits");
 }
 void tieredq_model_tests(const std::string& prefix);
+void tieredq_decode_tests();
 void tieredq_neon_tests();
 void tieredq_projection_tests();
 void tieredq_lookup_tests();
@@ -336,6 +337,7 @@ int main() {
     auto prefix=(dir/"model").string();
     reject_unsupported_format(prefix);
     tieredq_model_tests(prefix);
+    tieredq_decode_tests();
     tieredq_neon_tests();
     tieredq_search_tests();
     tieredq_fast_mode_tests();

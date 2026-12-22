@@ -5,6 +5,7 @@
 #include "tieredq/tieredq.h"
 #include "ivf_graph_state.h"
 #include "tieredq_blas_threads.h"
+#include "tieredq_decode.h"
 #include "tieredq_fast_fine.h"
 #include "tieredq_fast_scan.h"
 #include "tieredq_heap.h"
@@ -601,34 +602,24 @@ void TieredQ::encode_multi_manifold(const float* rows, size_t count, uint8_t* ou
   }
 }
 
-void TieredQ::decode_multi_manifold(const uint8_t* payload, size_t count, float* rows) const {
-  if (!count) return;
+// Groups a bounded window of rows by manifold; each sub-codec decodes its rows from and to their places.
+void TieredQ::decode_multi_manifold(const uint8_t* payload, size_t count, float* rows, TieredQReconstruction mode,
+                                    float* offsets) const {
+  constexpr size_t window_rows = size_t(1) << 16;
   const size_t d = config_.dimensions, active = manifolds_.size();
   const size_t cb = code_bytes(), stride = bytes_per_vector();
   std::vector<std::vector<uint32_t>> groups(active);
-  for (size_t i = 0; i < count; ++i) {
-    const uint8_t gcid = payload[i * stride + cb];
-    const uint32_t m = manifold_of_centroid(gcid);
-    if (m >= active || local_centroid(gcid) >= manifolds_[m].config().num_centroids) bad("invalid multi-manifold centroid id");
-    groups[m].push_back(uint32_t(i));
-  }
-  for (size_t m = 0; m < active; ++m) {
-    const auto& ids = groups[m];
-    if (ids.empty()) continue;
-    const TieredQ& sub = manifolds_[m];
-    const size_t sub_cb = sub.code_bytes(), sub_stride = sub.bytes_per_vector();
-    std::vector<uint8_t> sub_rows(product(ids.size(), sub_stride));
-    for (size_t i = 0; i < ids.size(); ++i) {
-      const uint8_t* src = payload + size_t(ids[i]) * stride;
-      uint8_t* dst = sub_rows.data() + i * sub_stride;
-      std::memcpy(dst, src, sub_cb);
-      dst[sub_cb] = local_centroid(src[cb]);
-      std::memcpy(dst + sub_cb + 1, src + cb + 1, 4);
+  for (size_t first = 0; first < count; first += window_rows) {
+    const uint8_t* window = payload + first * stride;
+    for (auto& ids : groups) ids.clear();
+    for (size_t i = 0; i < std::min(window_rows, count - first); ++i) {
+      const uint32_t m = manifold_of_centroid(window[i * stride + cb]);
+      if (m >= active) bad("invalid multi-manifold centroid id");
+      groups[m].push_back(uint32_t(i));
     }
-    std::vector<float> dec(product(ids.size(), d));
-    sub.decode(sub_rows.data(), ids.size(), dec.data());
-    for (size_t i = 0; i < ids.size(); ++i)
-      std::copy_n(dec.data() + i * d, d, rows + size_t(ids[i]) * d);
+    for (size_t m = 0; m < active; ++m)
+      manifolds_[m].decode_rows({window, stride, cb, uint32_t(m * local_centroids_stride_), groups[m].data(), groups[m].size(),
+                                 rows + first * d, offsets ? offsets + first : nullptr}, mode);
   }
 }
 

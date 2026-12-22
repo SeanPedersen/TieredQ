@@ -14,6 +14,7 @@ fn main() {
         .flag("-ffp-contract=off")
         .flag("-Wno-misleading-indentation")
         .file(root.join("src/tieredq.cpp"))
+        .file(root.join("src/tieredq_decode.cpp"))
         .file("src/bridge.cpp")
         .compile("tieredq_bridge");
     println!("cargo:rustc-link-lib=openblas");
