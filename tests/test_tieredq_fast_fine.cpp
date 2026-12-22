@@ -63,8 +63,9 @@ uint32_t widest(const tq::TieredQ& codec) {
   return out;
 }
 
-// Training adds fine tiers to steep spectra at the automatic prefix width unless switched off: fast targets over the
-// additive prefix, ip full targets (exact fast scores) over the 8-bit Lloyd-Max prefix. L2 ignores the flag.
+// Training adds fine tiers to steep spectra at the automatic prefix width unless switched off: fast IP/cosine
+// targets over the additive prefix, full IP/cosine targets (exact fast scores) and L2 targets over the 8-bit
+// Lloyd-Max prefix.
 void policy_test() {
   std::mt19937 random(26);
   const auto steep=decaying_rows(rows,random);
@@ -82,9 +83,13 @@ void policy_test() {
           "full-target training skipped fine tiers");
   require(!train(steep,tq::tieredq_detail::widest_code_bits,false,tq::TieredQIndexMode::full).fast_prefix_bits(),
           "full-target fine tiers switched off were added");
-  for (auto target:{tq::TieredQIndexMode::fast,tq::TieredQIndexMode::full})
-    require(!train(steep,tq::tieredq_detail::widest_code_bits,true,target,tq::TieredQMetric::l2).fast_prefix_bits(),
-            "fine tiers reached an L2 target");
+  for (auto target:{tq::TieredQIndexMode::fast,tq::TieredQIndexMode::full}) {
+    const auto l2=train(steep,tq::tieredq_detail::widest_code_bits,true,target,tq::TieredQMetric::l2);
+    require(l2.fast_prefix_bits()==tq::tieredq_detail::widest_code_bits && widest(l2)>tq::tieredq_detail::widest_code_bits,
+            "L2 training skipped fine tiers");
+    require(!train(steep,tq::tieredq_detail::widest_code_bits,false,target,tq::TieredQMetric::l2).fast_prefix_bits(),
+            "L2 fine tiers switched off were added");
+  }
 }
 
 // IVF over a fine-tier model: probing every list scans and rescores like the flat index, so its hits equal the flat
@@ -183,12 +188,15 @@ void blocks_test(const tq::TieredQ& codec,const std::vector<float>& data,const s
 
 // Fine-tier fast search of a fast target (nibble prefix scan) or a full target (exact prefix scan): batch equals single
 // search, rescored scores equal the full-width codes' exact scores, and the index round-trips.
-void rescoring_test(uint32_t bits_per_dim,tq::TieredQIndexMode target) {
+void rescoring_test(uint32_t bits_per_dim,tq::TieredQIndexMode target,tq::TieredQMetric metric=tq::TieredQMetric::inner_product) {
   std::mt19937 random(26);
   const auto data=decaying_rows(rows,random),probe=decaying_rows(queries,random);
-  const auto codec=train(data,bits_per_dim,true,target);
-  const uint32_t prefix=target==tq::TieredQIndexMode::fast ? bits_per_dim : tq::tieredq_detail::widest_code_bits;
-  require(codec.fast_prefix_bits()==prefix && widest(codec)>prefix+2,"fixture allocates no tier 3 bits past its prefix");
+  const auto codec=train(data,bits_per_dim,true,target,metric);
+  const uint32_t prefix=(target==tq::TieredQIndexMode::fast && metric!=tq::TieredQMetric::l2)
+                            ? bits_per_dim
+                            : tq::tieredq_detail::widest_code_bits;
+  require(codec.fast_prefix_bits()==prefix && widest(codec)>prefix+(metric==tq::TieredQMetric::l2 ? 0u : 2u),
+          "fixture allocates no fine tier past its prefix");
   require(codec.config().code_bits<=bits_per_dim*dimensions,"fine-tier model exceeds its code budget");
 
   tq::TieredQIndex fast(codec),full(codec,tq::TieredQIndexMode::full);
@@ -241,6 +249,37 @@ void rescoring_test(uint32_t bits_per_dim,tq::TieredQIndexMode target) {
     blocks_test(codec,data,probe,batch_scores,batch_ids);
   }
 }
+// High-bit L2 regression (#80): 8-bit/dim scale selection must stay quantized (not collapse to the smallest scale)
+// and yield strictly lower L2 distance RMSE than 6-bit/dim both with and without fine tiers.
+void high_bit_l2_monotonicity_test() {
+  std::mt19937 random(80);
+  const auto data=decaying_rows(rows,random,0.96);
+  const auto probe=decaying_rows(queries,random,0.96);
+  auto rmse_of=[&](uint32_t bits_per_dim,bool fine) {
+    const auto codec=train(data,bits_per_dim,fine,tq::TieredQIndexMode::fast,tq::TieredQMetric::l2);
+    std::vector<uint8_t> codes(rows*codec.bytes_per_vector());
+    codec.encode(data.data(),rows,codes.data());
+    std::vector<float> scores(rows);
+    double sum_sq=0;
+    for (size_t q=0;q<queries;++q) {
+      const float* qv=probe.data()+q*dimensions;
+      const auto prepared=codec.query(qv);
+      codec.score(codes.data(),rows,prepared,scores.data());
+      codec.map_scores(qv,scores.data(),rows);
+      for (size_t i=0;i<rows;++i) {
+        double d2=0;
+        for (uint32_t j=0;j<dimensions;++j) { const double e=double(qv[j])-data[i*dimensions+j]; d2+=e*e; }
+        const double err=double(scores[i])-(-d2);
+        sum_sq+=err*err;
+      }
+    }
+    return std::sqrt(sum_sq/double(queries*rows));
+  };
+  for (bool fine:{false,true}) {
+    const double rmse6=rmse_of(6,fine),rmse8=rmse_of(8,fine);
+    require(rmse8<rmse6,"8-bit/dim L2 distance RMSE regressed above 6-bit/dim (#80)");
+  }
+}
 } // namespace
 
 void tieredq_fast_fine_tests() {
@@ -249,4 +288,6 @@ void tieredq_fast_fine_tests() {
   for (uint32_t bits_per_dim=tq::tieredq_detail::additive_wide_max_bits;bits_per_dim<=tq::tieredq_detail::widest_code_bits;++bits_per_dim)
     rescoring_test(bits_per_dim,tq::TieredQIndexMode::fast);
   rescoring_test(tq::tieredq_detail::widest_code_bits,tq::TieredQIndexMode::full);
+  rescoring_test(tq::tieredq_detail::widest_code_bits,tq::TieredQIndexMode::fast,tq::TieredQMetric::l2);
+  high_bit_l2_monotonicity_test();
 }
