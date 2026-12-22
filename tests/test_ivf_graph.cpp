@@ -3,6 +3,7 @@
 // (zero-padded PCA); scores are minus the final store's squared distances; the scalar and native kernels agree;
 // serialization round-trips bit for bit and rejects corruption; short results are padded; builds are deterministic
 // on both build paths; invalid configs and search widths are rejected.
+#include "portable_normal.h"
 #include "tieredq/ivf_graph.h"
 #include "../src/ivf_graph_kernels.h"
 #include <algorithm>
@@ -28,30 +29,6 @@ template <class F> bool rejects(F&& action) {
   return false;
 }
 constexpr size_t k = 10;
-
-// Box-Muller over mt19937: std::normal_distribution differs between libstdc++ and libc++, which would give each
-// platform different test data (and different recall); mt19937's output is fixed by the standard.
-class PortableNormal {
- public:
-  float operator()(std::mt19937& random) {
-    if (has_spare_) {
-      has_spare_ = false;
-      return spare_;
-    }
-    constexpr double two_pi = 6.283185307179586;
-    constexpr double inverse_range = 1.0 / 4294967296.0;
-    const double uniform_open = (double(random()) + 0.5) * inverse_range;
-    const double angle = two_pi * double(random()) * inverse_range;
-    const double radius = std::sqrt(-2.0 * std::log(uniform_open));
-    spare_ = float(radius * std::sin(angle));
-    has_spare_ = true;
-    return float(radius * std::cos(angle));
-  }
-
- private:
-  float spare_ = 0;
-  bool has_spare_ = false;
-};
 
 // Gaussian mixture: centres spread wide, members close, so the coarse/fine partition matters.
 std::vector<float> clustered_rows(size_t count, size_t dims, uint32_t seed) {
