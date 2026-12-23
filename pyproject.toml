@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "tieredq"
-version = "0.2.0"
+version = "0.3.0"
 description = "Trained exhaustive in-memory vector index with variance-aware bit allocation"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -31,7 +31,7 @@ cmake.build-type = "Release"
 wheel.packages = ["python/tieredq"]
 build-dir = "build/{wheel_tag}"
 install.components = ["python"]
-sdist.exclude = ["benchmark/**", "dist/**", ".github/**", "uv.lock", "faiss-tieredq/**"]
+sdist.exclude = ["benchmark/**", "ann-prototypes/**", ".codegraph/**", "dist/**", ".github/**", "uv.lock", "faiss-tieredq/**"]
 
 [tool.scikit-build.cmake.define]
 TIEREDQ_TESTS = "OFF"
