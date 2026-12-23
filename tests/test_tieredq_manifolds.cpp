@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -172,12 +174,34 @@ void test_auto_selector_and_ivf_graph() {
   const auto iso_model = tq::TieredQ::train(iso_cfg, iso.data(), 4096, 42);
   require(iso_model.manifolds() == 1, "automatic selector should keep M=1 on isotropic Gaussian");
 
+  // High-dimensional isotropic Gaussian (d large relative to per-manifold rows): the held-out gate must not
+  // overfit sample covariance noise like the old in-sample gate did on GloVe (#85).
+  {
+    constexpr size_t hd = 160, hn = 4096;
+    std::vector<float> iso_hi(hn * hd);
+    for (float& v : iso_hi) v = nd(rng);
+    tq::TieredQConfig hi_cfg;
+    hi_cfg.dimensions = uint32_t(hd);
+    hi_cfg.code_bits = uint32_t(hd * 2);
+    hi_cfg.metric = tq::TieredQMetric::cosine;
+    hi_cfg.manifolds = 0;
+    hi_cfg.expected_rows = 1000000;
+    const auto hi_model = tq::TieredQ::train(hi_cfg, iso_hi.data(), hn, 42);
+    require(hi_model.manifolds() == 1, "automatic selector should keep M=1 on high-d isotropic Gaussian");
+  }
+
   // Strong multi-manifold sample with large expected_rows: automatic selector must activate M > 1.
   const auto structured = make_manifold_data(4096, d, 4, 31);
   tq::TieredQConfig st_cfg = iso_cfg;
   st_cfg.expected_rows = 100000;
   const auto st_model = tq::TieredQ::train(st_cfg, structured.data(), 4096, 42);
   require(st_model.manifolds() > 1, "automatic selector should activate M>1 on strong multi-manifold data");
+
+  // Same structured data under tiny expected_rows: below min_auto_rows stays at M == 1.
+  tq::TieredQConfig small_cfg = iso_cfg;
+  small_cfg.expected_rows = 4096;
+  const auto small_model = tq::TieredQ::train(small_cfg, structured.data(), 4096, 42);
+  require(small_model.manifolds() == 1, "automatic selector should keep M=1 when expected_rows is small");
 
   // IVFGraphIndex with final_stage == tieredq (verifies compact 2B metadata + v5 roundtrip + search).
   tq::IVFGraphConfig gcfg;
@@ -198,6 +222,65 @@ void test_auto_selector_and_ivf_graph() {
   grest.search(structured.data(), 1, 10, sp, sc2.data(), id2.data());
   require(id1 == id2, "IVFGraphIndex compact 2B tieredq serialize/deserialize mismatch");
 }
+
+#if defined(__linux__)
+size_t read_rss_anon_bytes() {
+  std::ifstream in("/proc/self/status");
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.rfind("RssAnon:", 0) == 0) {
+      std::istringstream ss(line.substr(8));
+      size_t kb = 0;
+      ss >> kb;
+      return kb * 1024;
+    }
+  }
+  return 0;
+}
+
+void test_load_rss_trimmed() {
+  // Verify streaming load + release_freed_heap keeps loaded RSS near actual storage (no full-bucket heap leak).
+  constexpr size_t n = 32768, d = 64;
+  const auto data = make_manifold_data(n, d, 4, 71);
+  tq::TieredQConfig cfg;
+  cfg.dimensions = uint32_t(d);
+  cfg.code_bits = uint32_t(d * 2);
+  cfg.metric = tq::TieredQMetric::l2;
+  cfg.fine_tiers = false;
+  cfg.manifolds = 4;
+
+  const auto tmp_dir = std::filesystem::temp_directory_path();
+  const std::string flat_path = (tmp_dir / "tq_mm_rss_flat.tq").string();
+  const std::string ivf_path = (tmp_dir / "tq_mm_rss_ivf.tq").string();
+  {
+    const auto codec = tq::TieredQ::train(cfg, data.data(), 4096, 7);
+    tq::TieredQIndex flat(codec, tq::TieredQIndexMode::fast);
+    flat.add(data.data(), n);
+    flat.save(flat_path);
+    tq::TieredQIVFIndex ivf(codec, 32, 7);
+    ivf.build(data.data(), n);
+    ivf.save(ivf_path);
+  }
+  const size_t flat_before = read_rss_anon_bytes();
+  {
+    const auto loaded = tq::TieredQIndex::load(flat_path);
+    const size_t after = read_rss_anon_bytes();
+    const size_t expected = loaded.storage_bytes() + loaded.codec().memory_bytes();
+    const size_t growth = after > flat_before ? after - flat_before : 0;
+    require(growth <= expected + (size_t(4) << 20), "flat multi-manifold load kept excessive freed heap");
+  }
+  const size_t ivf_before = read_rss_anon_bytes();
+  {
+    const auto loaded = tq::TieredQIVFIndex::load(ivf_path);
+    const size_t after = read_rss_anon_bytes();
+    const size_t expected = loaded.storage_bytes();
+    const size_t growth = after > ivf_before ? after - ivf_before : 0;
+    require(growth <= expected + (size_t(4) << 20), "IVF multi-manifold load kept excessive freed heap");
+  }
+  std::remove(flat_path.c_str());
+  std::remove(ivf_path.c_str());
+}
+#endif
 }  // namespace
 
 void tieredq_manifolds_tests() {
@@ -205,4 +288,7 @@ void tieredq_manifolds_tests() {
   test_metric_end_to_end(tq::TieredQMetric::cosine);
   test_metric_end_to_end(tq::TieredQMetric::l2);
   test_auto_selector_and_ivf_graph();
+#if defined(__linux__)
+  test_load_rss_trimmed();
+#endif
 }

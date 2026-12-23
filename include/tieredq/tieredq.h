@@ -625,7 +625,7 @@ class TieredQIVFIndex {
                                   float* scores, uint32_t* ids, TieredQPruning pruning, TieredQRouting routing) const;
   std::vector<uint32_t> probe_lists_multi_manifold(const float* query, size_t nprobe, TieredQRouting routing) const;
   void write_multi_manifold(tieredq_detail::Writer& writer) const;
-  static TieredQIVFIndex read_multi_manifold(TieredQ model, tieredq_detail::Reader& reader);
+  template<class Reader> static TieredQIVFIndex read_multi_manifold(TieredQ model, Reader& reader);
   std::vector<TieredQHit> search_hits(const float* query, const TieredQQuery* weights, size_t k, size_t nprobe,
                                       TieredQPruning pruning, TieredQRouting routing) const;
   void search_rows(const float* queries, const TieredQQuery* weights, size_t rows, size_t k, size_t nprobe,
