@@ -1,6 +1,6 @@
 # TieredQ: Variance-Aware Bit Allocation
 
-TieredQ is a vector quantization algorithm that dynamically allocates bits per PCA dimension for high recall at low memory footprints. It centers and rotates vectors into a PCA basis, then greedily allocates 0–8 (or up to 12) bits per principal component to minimize quantization error - matching recall per bit at ~36–52% less RAM and disk than RaBitQ and TurboQuant at 1–4 bits/dim.
+TieredQ is a vector quantization algorithm that dynamically allocates bits per PCA dimension for high recall at low memory footprints. It centers and rotates vectors into a PCA basis, then greedily allocates 0–12 bits per principal component to minimize quantization error - matching recall per bit at ~36–52% less RAM and disk than RaBitQ and TurboQuant at 1–4 bits/dim.
 
 Also includes highly optimized ANN indexes (IVFGraph) that beat [FAISS](https://github.com/facebookresearch/faiss) IVF-PQ+SQ8, [PiPNN](https://github.com/ParAlg/PiPNN) and [ScaNN](https://github.com/google-research/google-research/tree/master/scann) on both build time and QPS at equal recall.
 
