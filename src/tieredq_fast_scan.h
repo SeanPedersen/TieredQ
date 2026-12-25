@@ -27,10 +27,11 @@ namespace tq::tieredq_detail {
 constexpr size_t fast_list_alignment = 32;
 
 // The project_fast_queries layout of a query's weights, centroid scores and correction weights.
+// Narrow bit-split models (#86) pass full-model weights (size >= cache.dimensions); Pass 1 consumes the leading prefix.
 inline std::vector<float> fast_query_output(const FastScanCache& cache,const TieredQQuery& q) {
-  if (q.weights.size()!=cache.dimensions || q.centroid_scores.size()!=q.correction_weights.size())
+  if (q.weights.size()<cache.dimensions || q.centroid_scores.size()!=q.correction_weights.size())
     throw std::runtime_error("TieredQ: prepared query weight shape mismatch");
-  std::vector<float> output(q.weights);
+  std::vector<float> output(q.weights.begin(),q.weights.begin()+ptrdiff_t(cache.dimensions));
   output.insert(output.end(),q.centroid_scores.begin(),q.centroid_scores.end());
   output.insert(output.end(),q.correction_weights.begin(),q.correction_weights.end());
   return output;

@@ -25,7 +25,8 @@ std::shared_ptr<tieredq_detail::FastScanCache> TieredQIndex::make_fast_storage(
     auto projection=tieredq_detail::build_fast_query_projection(codec.model_dimensions(),
         tieredq_detail::FastQueryBasis::from(codec),codec.mean_);
     return tieredq_detail::build_fast_lookup_cache(codec.levels_,codec.tiers_,std::move(projection),
-        count,codec.bytes_per_vector(),codec.code_bytes(),codec.config().num_centroids,rows,codec.sigma_,compact_meta);
+        count,codec.bytes_per_vector(),codec.code_bytes(),codec.config().num_centroids,rows,codec.sigma_,compact_meta,
+        fine_tiers_ ? fine_tiers_->prefix_books : std::vector<std::vector<float>>{});
   }
   return tieredq_detail::build_fast_scan_cache(codec.levels_,codec.tiers_,codec.coded_dimensions(),
       count,codec.bytes_per_vector(),codec.code_bytes(),codec.config().num_centroids,level_max,rows,compact_meta);
@@ -248,11 +249,29 @@ TieredQIndex::TieredQIndex(TieredQ codec,TieredQIndexMode mode)
     manifold_ids_=tieredq_detail::EliasFanoLists::encode({},active);
     return;
   }
-  if (!fast_mode_ || !codec_.fast_prefix_bits()) return;
+  if (!fast_mode_) return;
+  const auto split_bits=tieredq_detail::FastFine::plan_split_prefix(
+      codec_.tiers_,codec_.levels_,codec_.sigma_,codec_.config(),codec_.has_query_decoder());
+  if (!split_bits.empty()) {
+    size_t fine_bytes=0;
+    auto tiers=tieredq_detail::FastFine::layout_per_tier(codec_.tiers_,split_bits,fine_bytes);
+    auto prefix_books=tieredq_detail::FastFine::build_prefix_books(tiers,codec_.levels_);
+    auto prefix=codec_.prefix_view(tieredq_detail::FastFine::prefix_tiers(tiers,true));
+    auto fine=std::make_shared<tieredq_detail::FastFine>(
+        tieredq_detail::FastFine{std::move(prefix),std::move(tiers),fine_bytes,nullptr,std::move(prefix_books),true});
+    fine_tiers_=fine;
+    const auto geometry=make_fast_storage(nullptr,0);
+    const TieredQ& view=fine->prefix;
+    fine->reader=std::make_shared<const tieredq_detail::FastRowReader>(*geometry,view.levels_,view.tiers_,
+        view.coded_dimensions(),view.code_bytes(),view.bytes_per_vector());
+    return;
+  }
+  if (!codec_.fast_prefix_bits()) return;
   size_t fine_bytes=0;
   auto tiers=tieredq_detail::FastFine::layout(codec_.tiers_,codec_.fast_prefix_bits(),fine_bytes);
   auto prefix=codec_.prefix_view(tieredq_detail::FastFine::prefix_tiers(tiers));
-  auto fine=std::make_shared<tieredq_detail::FastFine>(tieredq_detail::FastFine{std::move(prefix),std::move(tiers),fine_bytes,nullptr});
+  auto fine=std::make_shared<tieredq_detail::FastFine>(
+      tieredq_detail::FastFine{std::move(prefix),std::move(tiers),fine_bytes,nullptr,{},false});
   fine_tiers_=fine;
   const auto geometry=make_fast_storage(nullptr,0);
   const TieredQ& view=fine->prefix;
@@ -326,10 +345,56 @@ void fast_search(const tieredq_detail::FastScanCache& cache,const TieredQ& codec
 std::vector<TieredQHit> TieredQIndex::search_fast(const float* vector,size_t k) const {
   if (!k || !size()) return {};
   if (!manifold_buckets_.empty()) {
-    const size_t found=std::min(k,size());
+    const size_t found=std::min(k,size()),active=manifold_buckets_.size();
+    bool shared_fine=true;
+    size_t depth=found;
+    for (size_t m=0;m<active;++m) {
+      if (!manifold_buckets_[m].size()) continue;
+      if (!manifold_buckets_[m].fine_tiers_ || !manifold_buckets_[m].fast_) { shared_fine=false; break; }
+      depth=std::max(depth,manifold_buckets_[m].fine_tiers_->candidate_depth(found,size()));
+    }
+    if (shared_fine) {
+      struct ManifoldCand { float score; uint32_t manifold, local_id; };
+      std::vector<std::vector<TieredQQuery>> weights(active);
+      std::vector<ManifoldCand> pool;
+      pool.reserve(active*depth);
+      for (size_t m=0;m<active;++m) {
+        if (!manifold_buckets_[m].size()) continue;
+        auto cands=manifold_buckets_[m].scan_fine_candidates(vector,depth,weights[m]);
+        for (const auto& h:cands) pool.push_back({h.score,uint32_t(m),h.id});
+      }
+      const size_t keep=std::min(depth,pool.size());
+      std::partial_sort(pool.begin(),pool.begin()+keep,pool.end(),[](const ManifoldCand& a,const ManifoldCand& b) {
+        return a.score!=b.score ? a.score>b.score : (a.manifold!=b.manifold ? a.manifold<b.manifold : a.local_id<b.local_id);
+      });
+      pool.resize(keep);
+      std::vector<std::vector<TieredQHit>> survivors(active);
+      for (const auto& c:pool) survivors[c.manifold].push_back({c.score,c.local_id});
+      std::vector<ManifoldCand> rescored;
+      rescored.reserve(keep);
+      for (size_t m=0;m<active;++m) {
+        if (survivors[m].empty()) continue;
+        manifold_buckets_[m].rescore_fine_hits(vector,weights[m][0],survivors[m]);
+        for (const auto& h:survivors[m]) rescored.push_back({h.score,uint32_t(m),h.id});
+      }
+      const size_t out_n=std::min(found,rescored.size());
+      std::partial_sort(rescored.begin(),rescored.begin()+out_n,rescored.end(),
+          [](const ManifoldCand& a,const ManifoldCand& b) {
+            return a.score!=b.score ? a.score>b.score : (a.manifold!=b.manifold ? a.manifold<b.manifold : a.local_id<b.local_id);
+          });
+      std::vector<TieredQHit> merged;
+      merged.reserve(out_n);
+      for (size_t i=0;i<out_n;++i) {
+        uint32_t gid=0;
+        manifold_ids_.ids(&rescored[i].manifold,&rescored[i].local_id,1,&gid);
+        merged.push_back({rescored[i].score,gid});
+      }
+      keep_best(merged,found);
+      return merged;
+    }
     std::vector<TieredQHit> merged;
-    merged.reserve(manifold_buckets_.size()*found);
-    for (size_t m=0;m<manifold_buckets_.size();++m) {
+    merged.reserve(active*found);
+    for (size_t m=0;m<active;++m) {
       if (!manifold_buckets_[m].size()) continue;
       const auto hits=manifold_buckets_[m].search_fast(vector,found);
       const uint32_t mid=uint32_t(m);
@@ -347,11 +412,52 @@ std::vector<TieredQHit> TieredQIndex::search_fast(const float* vector,size_t k) 
   for (auto& hit:hits) finish_scores(vector,&hit.score,1);
   return hits;
 }
+std::vector<TieredQHit> TieredQIndex::scan_fine_candidates(const float* query,size_t depth,
+    std::vector<TieredQQuery>& weights) const {
+  const ModelQueries model(codec_,query,1);
+  weights=fine_query_weights(model.data,1);
+  std::vector<TieredQHit> hits;
+  fast_search(*fast_,scan_codec(),model.data,1,std::min(depth,size()),
+      [&](size_t,std::vector<TieredQHit> found) { hits=std::move(found); },&weights);
+  for (auto& h:hits) finish_scores(query,&h.score,1);
+  return hits;
+}
+void TieredQIndex::rescore_fine_hits(const float* query,const TieredQQuery& weights,
+    std::vector<TieredQHit>& hits) const {
+  if (hits.empty()) return;
+  const size_t stride=fine_tiers_->prefix.bytes_per_vector();
+  std::vector<uint8_t> rows(product(hits.size(),stride)+tieredq_detail::fine_read_slack);
+  const size_t pieces=omp_in_parallel() ? 1 : std::max<size_t>(1,std::min(hits.size(),size_t(omp_get_max_threads())));
+  #pragma omp parallel for schedule(static) if(pieces>1)
+  for (ptrdiff_t piece=0;piece<ptrdiff_t(pieces);++piece) {
+    const size_t begin=hits.size()*size_t(piece)/pieces,end=hits.size()*(size_t(piece)+1)/pieces;
+    thread_local std::vector<uint32_t> docs; thread_local std::vector<const uint8_t*> row_of;
+    docs.resize(end-begin); row_of.resize(end-begin);
+    for (size_t i=begin;i<end;++i) { docs[i-begin]=hits[i].id; row_of[i-begin]=rows.data()+i*stride; }
+    fine_tiers_->reader->read(*fast_,docs.data(),docs.size(),rows.data()+begin*stride);
+    score_fine(weights,hits.data()+begin,end-begin,row_of.data());
+  }
+  for (auto& h:hits) finish_scores(query,&h.score,1);
+}
+void TieredQIndex::scan_batch_fine_candidates(const float* queries,size_t rows,size_t depth,
+    std::vector<TieredQQuery>& weights,std::vector<std::vector<TieredQHit>>& candidates) const {
+  const ModelQueries model(codec_,queries,rows);
+  if (rows>=8 && codec_.model_dimensions()>=256 && !codec_.has_query_decoder())
+    weights=codec_.query_weights_gemm(queries,rows);
+  else weights=fine_query_weights(model.data,rows);
+  candidates.assign(rows,{});
+  fast_search(*fast_,scan_codec(),model.data,rows,std::min(depth,size()),
+      [&](size_t row,std::vector<TieredQHit> found) { candidates[row]=std::move(found); },&weights);
+  const size_t d=codec_.config().dimensions;
+  #pragma omp parallel for schedule(static) if(rows>1 && !omp_in_parallel())
+  for (size_t r=0;r<rows;++r)
+    for (auto& h:candidates[r]) finish_scores(queries+r*d,&h.score,1);
+}
 std::vector<TieredQHit> TieredQIndex::search_fast_model(const float* vector,size_t k) const {
   if (!fast_) return fast_mode_ ? std::vector<TieredQHit>{} : search_model(vector,k,TieredQKernel::automatic);
   std::vector<TieredQHit> result;
   const size_t found=std::min(k,size());
-  const size_t depth=fine_tiers_ ? tieredq_detail::fine_candidate_depth(found,size()) : found;
+  const size_t depth=fine_tiers_ ? fine_tiers_->candidate_depth(found,size()) : found;
   if (!fine_tiers_) {
     fast_search(*fast_,codec_,vector,1,depth,[&](size_t,std::vector<TieredQHit> hits) { result=std::move(hits); });
     return result;
@@ -387,7 +493,8 @@ void TieredQIndex::score_fine(const TieredQQuery& weights,TieredQHit* hits,size_
   }
 }
 std::vector<TieredQQuery> TieredQIndex::fine_query_weights(const float* queries,size_t rows) const {
-  if (!fast_->lookup || codec_.has_query_decoder()) return codec_.model_query_weights(queries,rows);
+  if (!fast_->lookup || codec_.has_query_decoder() || scan_codec().coded_dimensions()!=codec_.coded_dimensions())
+    return codec_.model_query_weights(queries,rows);
   // Lookup scans project with their own map (faster than model_query_weights for one row); its outputs
   // are the rank weights, then centroid scores and correction weights, which rescoring needs as well. Tiles of
   // queries project in parallel, as the scan's own preparation does.
@@ -452,6 +559,69 @@ void TieredQIndex::search_batch_fast(const float* queries,size_t rows,size_t k,
   if (!queries || !scores || !ids) bad("null search buffer");
   if (!manifold_buckets_.empty()) {
     const size_t found=std::min(k,size()), active=manifold_buckets_.size();
+    bool shared_fine=true;
+    size_t depth=found;
+    for (size_t m=0;m<active;++m) {
+      if (!manifold_buckets_[m].size()) continue;
+      if (!manifold_buckets_[m].fine_tiers_ || !manifold_buckets_[m].fast_) { shared_fine=false; break; }
+      depth=std::max(depth,manifold_buckets_[m].fine_tiers_->candidate_depth(found,size()));
+    }
+    if (shared_fine) {
+      std::vector<std::vector<TieredQQuery>> weights(active);
+      std::vector<std::vector<std::vector<TieredQHit>>> b_cands(active);
+      for (size_t m=0;m<active;++m) {
+        if (!manifold_buckets_[m].size()) continue;
+        manifold_buckets_[m].scan_batch_fine_candidates(queries,rows,depth,weights[m],b_cands[m]);
+      }
+      // Shared global candidate pool across manifolds before Pass-2 rescoring cuts rescore work by Mx (#86).
+      std::vector<std::vector<std::vector<TieredQHit>>> survivors(active,std::vector<std::vector<TieredQHit>>(rows));
+      struct ManifoldCand { float score; uint32_t manifold, local_id; };
+#pragma omp parallel for schedule(static) if(rows>1 && !omp_in_parallel())
+      for (size_t r=0;r<rows;++r) {
+        std::vector<ManifoldCand> pool;
+        pool.reserve(active*depth);
+        for (size_t m=0;m<active;++m) {
+          if (b_cands[m].empty()) continue;
+          for (const auto& h:b_cands[m][r]) pool.push_back({h.score,uint32_t(m),h.id});
+        }
+        const size_t keep=std::min(depth,pool.size());
+        std::partial_sort(pool.begin(),pool.begin()+keep,pool.end(),[](const ManifoldCand& a,const ManifoldCand& b) {
+          return a.score!=b.score ? a.score>b.score : (a.manifold!=b.manifold ? a.manifold<b.manifold : a.local_id<b.local_id);
+        });
+        for (size_t i=0;i<keep;++i) survivors[pool[i].manifold][r].push_back({pool[i].score,pool[i].local_id});
+      }
+      b_cands.clear();
+      const size_t d=codec_.config().dimensions;
+      for (size_t m=0;m<active;++m) {
+        if (!manifold_buckets_[m].size()) continue;
+        manifold_buckets_[m].rescore_candidates(weights[m].data(),survivors[m],depth);
+#pragma omp parallel for schedule(static) if(rows>1 && !omp_in_parallel())
+        for (size_t r=0;r<rows;++r)
+          for (auto& h:survivors[m][r]) manifold_buckets_[m].finish_scores(queries+r*d,&h.score,1);
+      }
+#pragma omp parallel for schedule(static) if(rows>1 && !omp_in_parallel())
+      for (size_t r=0;r<rows;++r) {
+        std::vector<ManifoldCand> merged;
+        merged.reserve(depth);
+        for (size_t m=0;m<active;++m)
+          for (const auto& h:survivors[m][r]) merged.push_back({h.score,uint32_t(m),h.id});
+        const size_t out_n=std::min(found,merged.size());
+        std::partial_sort(merged.begin(),merged.begin()+out_n,merged.end(),
+            [](const ManifoldCand& a,const ManifoldCand& b) {
+              return a.score!=b.score ? a.score>b.score : (a.manifold!=b.manifold ? a.manifold<b.manifold : a.local_id<b.local_id);
+            });
+        std::vector<TieredQHit> top;
+        top.reserve(out_n);
+        for (size_t i=0;i<out_n;++i) {
+          uint32_t gid=0;
+          manifold_ids_.ids(&merged[i].manifold,&merged[i].local_id,1,&gid);
+          top.push_back({merged[i].score,gid});
+        }
+        keep_best(top,found);
+        for (size_t i=0;i<found;++i) { scores[r*found+i]=top[i].score; ids[r*found+i]=top[i].id; }
+      }
+      return;
+    }
     std::vector<std::vector<float>> b_scores(active);
     std::vector<std::vector<uint32_t>> b_ids(active);
     std::vector<size_t> b_k(active,0);
@@ -481,6 +651,24 @@ void TieredQIndex::search_batch_fast(const float* queries,size_t rows,size_t k,
     return;
   }
   const ModelQueries model(codec_,queries,rows);
+  if (fine_tiers_ && fast_ && rows>=8 && codec_.model_dimensions()>=256 && !codec_.has_query_decoder()) {
+    const size_t found=std::min(k,size());
+    const size_t depth=fine_tiers_->candidate_depth(found,size());
+    std::vector<std::vector<TieredQHit>> candidates(rows);
+    const auto weights=codec_.query_weights_gemm(queries,rows);
+    fast_search(*fast_,scan_codec(),model.data,rows,depth,
+        [&](size_t row,std::vector<TieredQHit> hits) { candidates[row]=std::move(hits); },&weights);
+    rescore_candidates(weights.data(),candidates,found);
+    const size_t d=codec_.config().dimensions;
+    for (size_t row=0;row<rows;++row) {
+      for (size_t hit=0;hit<candidates[row].size();++hit) {
+        scores[row*found+hit]=candidates[row][hit].score;
+        ids[row*found+hit]=candidates[row][hit].id;
+      }
+      finish_scores(queries+row*d,scores+row*found,candidates[row].size());
+    }
+    return;
+  }
   search_batch_fast_model(model.data,rows,k,scores,ids);
   const size_t found=std::min(k,size()),d=codec_.config().dimensions;
   for (size_t row=0;row<rows;++row) finish_scores(queries+row*d,scores+row*found,found);
@@ -489,7 +677,7 @@ void TieredQIndex::search_batch_fast_model(const float* queries,size_t rows,size
     float* scores,uint32_t* ids) const {
   if (!fast_) { search_batch_model(queries,rows,k,scores,ids); return; }
   const size_t found=std::min(k,size());
-  const size_t depth=fine_tiers_ ? tieredq_detail::fine_candidate_depth(found,size()) : found;
+  const size_t depth=fine_tiers_ ? fine_tiers_->candidate_depth(found,size()) : found;
   auto write=[&](size_t row,const std::vector<TieredQHit>& hits) {
     for (size_t hit=0;hit<hits.size();++hit) {
       scores[row*found+hit]=hits[hit].score;

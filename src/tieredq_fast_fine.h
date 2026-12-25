@@ -1,15 +1,17 @@
-// Fine tiers in fast indexes (#26): codes wider than the model's fast prefix width, whose top prefix bits are an
-// additive fast code. The fast scan stores and scores only those prefixes, through a prefix view of the model (its
-// tiers clipped to the prefix width, everything else shared); the remaining fine bits of every document sit in one
-// packed side row. A search scans to a deeper candidate depth and rescores those candidates exactly from prefix
-// codes plus fine bits.
+// Fine tiers in fast indexes (#26, #86): splits one unified TieredQ code into a fast-scanned prefix stored in the
+// nibble-lookup cache and the remaining fine bits packed into a compact side row, with zero duplicate code or
+// metadata bytes. Supports both legacy uniform wide prefixes (codec.fast_prefix_bits() > 0) and automatic per-tier
+// prefix splits (p_t in {0, 1, 2, 4}) with exact Gaussian conditional-expectation prefix codebooks.
 #pragma once
 #include "tieredq/tieredq.h"
 #include "tieredq_fast_rows.h"
 #include "tieredq_io.h"
 #include "tieredq_layout.h"
+#include "tieredq_lookup_layout.h"
+#include "tieredq_train_codebook.h"
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <omp.h>
@@ -23,6 +25,9 @@ namespace tq::tieredq_detail {
 // and OpenAI at 4 and 8 bits/dim keep k = 10 recall from 16).
 constexpr size_t fine_min_candidates=24;
 constexpr size_t fine_candidates_per_k_numerator=3,fine_candidates_per_k_denominator=2;
+// Narrow per-tier split prefixes (1-2 bits/dim) rescore a deeper shortlist so Pass 2 recovers full-code recall (#86).
+constexpr size_t split_min_candidates=192;
+constexpr size_t split_candidates_per_k_multiplier=4;
 // Batch rescoring decodes the distinct candidates of this many queries at a time (bounding its row buffer), in pieces
 // of consecutive documents.
 constexpr size_t fine_rescore_query_chunk=1024,fine_decode_docs=256;
@@ -38,25 +43,169 @@ inline uint32_t read_field(const uint8_t* data,uint32_t offset,uint32_t mask) {
   return uint32_t(window>>(offset%CHAR_BIT))&mask;
 }
 
+struct PrefixBookStats {
+  std::vector<float> levels;
+  double distortion = 1.0;
+};
+
+// Exact unit-Gaussian conditional expectation E[Z | code >> (b - p) = c] and distortion of the top p bits of any
+// sorted b-bit codebook. Works unchanged on Lloyd-Max, additive, or refined codebooks.
+inline PrefixBookStats prefix_book_from_levels(const std::vector<float>& full_levels,uint32_t prefix_bits) {
+  if (!prefix_bits) return {{},1.0};
+  const size_t full_size=full_levels.size();
+  const size_t prefix_size=size_t(1)<<prefix_bits;
+  if (prefix_size>=full_size) return {full_levels,distortion(full_levels)};
+  const size_t sub=full_size/prefix_size;
+  PrefixBookStats out;
+  out.levels.resize(prefix_size);
+  double dist=0.0;
+  for (size_t cp=0;cp<prefix_size;++cp) {
+    const size_t lo_idx=cp*sub,hi_idx=(cp+1)*sub;
+    const double lo=lo_idx ? 0.5*(double(full_levels[lo_idx-1])+double(full_levels[lo_idx])) : -INFINITY;
+    const double hi=hi_idx<full_size ? 0.5*(double(full_levels[hi_idx-1])+double(full_levels[hi_idx])) : INFINITY;
+    const double mass=cdf(hi)-cdf(lo);
+    const double first=pdf(lo)-pdf(hi);
+    const double mu=mass>1e-15 ? first/mass : 0.5*(double(full_levels[lo_idx])+double(full_levels[hi_idx-1]));
+    out.levels[cp]=float(mu);
+    dist+=mass+xpdf(lo)-xpdf(hi)-2.0*mu*first+mu*mu*mass;
+  }
+  out.distortion=std::max(0.0,dist);
+  return out;
+}
+
 struct FastFine {
-  // One model tier: its prefix field in prefix rows and, for fine tiers, its fine field in fine rows.
-  struct Tier { uint32_t start, dimensions, bits, prefix_offset, fine_bits, fine_offset; };
+  // One model tier: its prefix field in prefix rows (prefix_bits may be 0 for tail tiers) and fine field in fine rows.
+  struct Tier { uint32_t start, dimensions, bits, prefix_bits, prefix_offset, fine_bits, fine_offset; };
   TieredQ prefix;              // the scan's model view
   std::vector<Tier> tiers;
   size_t fine_bytes = 0;       // per document
   // Prefix-row decoding tables of the prefix view's fast storage geometry, which the model alone determines.
   std::shared_ptr<const FastRowReader> reader;
+  // Per-prefix-tier conditional-expectation codebooks for narrow splits (empty for legacy uniform fine tiers).
+  std::vector<std::vector<float>> prefix_books;
+  bool narrow_split = false;
+
+  size_t candidate_depth(size_t k,size_t documents) const {
+    if (!narrow_split) return fine_candidate_depth(k,documents);
+    return std::min(documents,std::max(split_min_candidates,k*split_candidates_per_k_multiplier));
+  }
 
   static std::vector<Tier> layout(const std::vector<TieredQTier>& model_tiers,uint32_t prefix_width,size_t& fine_bytes) {
     std::vector<Tier> tiers; uint32_t prefix_offset=0,fine_offset=0;
     for (const auto& t:model_tiers) {
       const uint32_t prefix_bits=std::min(t.bits,prefix_width),fine_bits=t.bits-prefix_bits;
-      tiers.push_back({t.start,t.dimensions,t.bits,prefix_offset,fine_bits,fine_offset});
+      tiers.push_back({t.start,t.dimensions,t.bits,prefix_bits,prefix_offset,fine_bits,fine_offset});
       prefix_offset+=t.dimensions*prefix_bits; fine_offset+=t.dimensions*fine_bits;
     }
     fine_bytes=(fine_offset+CHAR_BIT-1)/CHAR_BIT;
     return tiers;
   }
+
+  static std::vector<Tier> layout_per_tier(const std::vector<TieredQTier>& model_tiers,
+                                           const std::vector<uint32_t>& prefix_bits_per_tier,size_t& fine_bytes) {
+    std::vector<Tier> tiers; uint32_t prefix_offset=0,fine_offset=0;
+    for (size_t i=0;i<model_tiers.size();++i) {
+      const auto& t=model_tiers[i];
+      const uint32_t pbits=prefix_bits_per_tier[i],fbits=t.bits-pbits;
+      tiers.push_back({t.start,t.dimensions,t.bits,pbits,prefix_offset,fbits,fine_offset});
+      prefix_offset+=t.dimensions*pbits; fine_offset+=t.dimensions*fbits;
+    }
+    fine_bytes=(fine_offset+CHAR_BIT-1)/CHAR_BIT;
+    return tiers;
+  }
+
+  // Spectrum-adaptive RD planner for zero-extra-RAM two-stage nibble splitting (#86).
+  // Assigns p_t in {0, 1, 2, 4} (monotonically non-increasing across tiers) using exact conditional-expectation
+  // distortion of the model's unmodified codebooks. Returns empty when 1-pass scanning is already preferred.
+  static std::vector<uint32_t> plan_split_prefix(const std::vector<TieredQTier>& model_tiers,
+                                                 const std::vector<std::vector<float>>& levels,
+                                                 const std::vector<float>& sigma,
+                                                 const TieredQConfig& config,
+                                                 bool has_query_decoder) {
+    if (!config.fine_tiers || config.target_mode==TieredQIndexMode::full || has_query_decoder) return {};
+    if (model_tiers.empty() || sigma.size()<16 || config.code_bits<64) return {};
+    const bool needs_lookup=!fast_lookup_supported(model_tiers,levels);
+    const uint32_t model_dims=uint32_t(config.dimensions+(config.metric==TieredQMetric::l2 ? 1 : 0));
+    // Already-nibble-scannable models only benefit from two-stage splitting once their code payload is wide enough
+    // (>= 512 bits and > 2 bits/dim) to outweigh Pass-2 rescoring and metadata epilogue overhead.
+    if (!needs_lookup && (config.code_bits<512u || config.code_bits<=2*model_dims)) return {};
+
+    const size_t ntiers=model_tiers.size();
+    std::vector<double> tier_var(ntiers,0.0);
+    std::vector<std::array<double,5>> dist(ntiers);
+    std::vector<double> full_dist(ntiers,0.0);
+    double v_total=0.0,v_full=0.0;
+    for (size_t i=0;i<ntiers;++i) {
+      const auto& t=model_tiers[i];
+      double sum_sq=0.0;
+      for (uint32_t j=0;j<t.dimensions;++j) {
+        const double s=sigma[t.start+j];
+        sum_sq+=s*s;
+      }
+      tier_var[i]=sum_sq/double(t.dimensions);
+      const auto& book=levels[t.bits];
+      full_dist[i]=distortion(book);
+      dist[i][0]=1.0;
+      dist[i][1]=prefix_book_from_levels(book,std::min<uint32_t>(1u,t.bits)).distortion;
+      dist[i][2]=t.bits>=2 ? prefix_book_from_levels(book,2u).distortion : dist[i][1];
+      dist[i][3]=dist[i][2];
+      dist[i][4]=t.bits>=4 ? prefix_book_from_levels(book,4u).distortion : dist[i][2];
+      v_total+=double(t.dimensions)*tier_var[i];
+      v_full+=double(t.dimensions)*tier_var[i]*full_dist[i];
+    }
+
+    // Target relative residual variance:
+    // - Steep spectra (DBPedia-1536, Landmark-768, SIFT-128) stop near 1.0-1.5 b/d;
+    // - Flat spectra (GloVe-100) spread ~2.0 b/d across all coordinates.
+    constexpr double target_residual=0.12;
+    const uint32_t total_bits=config.code_bits;
+    const uint32_t min_prefix_bits=std::min<uint32_t>(
+        total_bits,std::max<uint32_t>(model_dims,std::min<uint32_t>(192u,total_bits*3/5)));
+    const uint32_t hard_cap_bits=std::max<uint32_t>(min_prefix_bits,(total_bits*6)/10);
+
+    std::vector<uint32_t> p(ntiers,0);
+    uint32_t used=0;
+    double v_cur=v_total;
+    auto next_width=[](uint32_t cur,uint32_t cap) -> uint32_t {
+      if (cur==0) return cap>=1 ? 1u : 0u;
+      if (cur==1) return cap>=2 ? 2u : 0u;
+      if (cur==2) return cap>=4 ? 4u : 0u;
+      return 0u;
+    };
+    while (true) {
+      const double rel=v_total>0 ? (v_cur-v_full)/v_total : 0.0;
+      if (rel<=target_residual && used>=min_prefix_bits) break;
+      size_t best_i=ntiers;
+      double best_gain=-1.0;
+      uint32_t best_next=0;
+      for (size_t i=0;i<ntiers;++i) {
+        if (!p[i] && i>0 && !p[i-1]) continue;
+        const uint32_t cap=std::min<uint32_t>(lookup_code_bits,model_tiers[i].bits);
+        const uint32_t nxt=next_width(p[i],cap);
+        if (!nxt) continue;
+        const uint32_t step_bits=model_tiers[i].dimensions*(nxt-p[i]);
+        if (used>=model_dims && used+step_bits>hard_cap_bits) continue;
+        if (used+step_bits>total_bits) continue;
+        const double gain=tier_var[i]*(dist[i][p[i]]-dist[i][nxt])/double(nxt-p[i]);
+        if (gain>best_gain) { best_gain=gain; best_i=i; best_next=nxt; }
+      }
+      if (best_i==ntiers || best_gain<=0.0) break;
+      const uint32_t d=model_tiers[best_i].dimensions;
+      v_cur-=double(d)*tier_var[best_i]*(dist[best_i][p[best_i]]-dist[best_i][best_next]);
+      used+=d*(best_next-p[best_i]);
+      p[best_i]=best_next;
+    }
+    if (!used || used>=total_bits) return {};
+    // Enforce contiguous leading active ranks (p_t > 0 must precede p_t == 0).
+    bool seen_zero=false;
+    for (size_t i=0;i<ntiers;++i) {
+      if (!p[i]) seen_zero=true;
+      else if (seen_zero) return {};
+    }
+    if (!needs_lookup && used*10>total_bits*6) return {};
+    return p;
+  }
+
   // Loaded fine rows leave every bit past the last fine field zero.
   void validate_fine_rows(const uint8_t* rows,size_t count) const {
     const auto& last=tiers.back();
@@ -64,17 +213,26 @@ struct FastFine {
     if (!used) return;
     for (size_t i=0;i<count;++i) if (rows[(i+1)*fine_bytes-1]>>used) bad("nonzero fine-row padding");
   }
-  // Prefix tiers merge equal widths: clipped fine tiers join the prefix-width tier, as fast layouts hold one tier per
-  // width.
-  // Ranks and prefix fields of neighbouring tiers are contiguous, so a merged tier reads exactly the same codes.
-  static std::vector<TieredQTier> prefix_tiers(const std::vector<Tier>& tiers) {
+  // Prefix tiers for legacy uniform fine tiers merge equal widths; narrow splits keep each active tier separate so
+  // each tier carries its exact conditional-expectation prefix codebook.
+  static std::vector<TieredQTier> prefix_tiers(const std::vector<Tier>& tiers,bool keep_separate=false) {
     std::vector<TieredQTier> out;
     for (const auto& t:tiers) {
-      const uint32_t bits=t.bits-t.fine_bits;
-      if (!out.empty() && out.back().bits==bits) out.back().dimensions+=t.dimensions;
-      else out.push_back({t.start,t.dimensions,bits,0,t.prefix_offset});
+      if (!t.prefix_bits) continue;
+      if (!keep_separate && !out.empty() && out.back().bits==t.prefix_bits) out.back().dimensions+=t.dimensions;
+      else out.push_back({t.start,t.dimensions,t.prefix_bits,0,t.prefix_offset});
     }
     return out;
+  }
+
+  static std::vector<std::vector<float>> build_prefix_books(const std::vector<Tier>& tiers,
+                                                            const std::vector<std::vector<float>>& full_levels) {
+    std::vector<std::vector<float>> books;
+    for (const auto& t:tiers) {
+      if (!t.prefix_bits) continue;
+      books.push_back(prefix_book_from_levels(full_levels[t.bits],t.prefix_bits).levels);
+    }
+    return books;
   }
 
   // Copies total_bits starting at src_bit into zeroed dst starting at dst_bit (used for contiguous non-fine tiers).
@@ -115,7 +273,7 @@ struct FastFine {
     const size_t nonfine_src_bit=contiguous_nonfine ? source[first_nonfine].bit_offset : 0;
     const size_t nonfine_dst_bit=contiguous_nonfine ? tiers[first_nonfine].prefix_offset : 0;
     for (size_t ti=first_nonfine;ti<tiers.size() && contiguous_nonfine;++ti) {
-      if (tiers[ti].fine_bits || source[ti].bit_offset!=nonfine_src_bit+nonfine_bits ||
+      if (tiers[ti].fine_bits || !tiers[ti].prefix_bits || source[ti].bit_offset!=nonfine_src_bit+nonfine_bits ||
           tiers[ti].prefix_offset!=nonfine_dst_bit+nonfine_bits) {
         contiguous_nonfine=false;
       } else {
@@ -132,8 +290,12 @@ struct FastFine {
       if (fine_bytes) std::memset(fine,0,fine_bytes);
       for (size_t ti=0;ti<per_code_tiers;++ti) {
         const auto& t=tiers[ti];
-        const uint32_t pbits=t.bits-t.fine_bits, fmask=(1u<<t.fine_bits)-1;
+        const uint32_t pbits=t.prefix_bits,fmask=(1u<<t.fine_bits)-1;
         const uint32_t s_off=source[ti].bit_offset;
+        if (!pbits) {
+          copy_bit_range(row,s_off,fine,t.fine_offset,size_t(t.dimensions)*t.bits);
+          continue;
+        }
         for (uint32_t j=0;j<t.dimensions;++j) {
           const uint32_t code=read_wide_code(row,s_off+j*t.bits,t.bits);
           write_code(out,t.prefix_offset+j*pbits,pbits,code>>t.fine_bits);
@@ -145,28 +307,59 @@ struct FastFine {
     }
   }
 
+  // Reassembles full-width model payload rows from prefix rows and fine rows (exact inverse of split).
+  void join(const TieredQ& model,const uint8_t* prefix_rows,const uint8_t* fine_rows,size_t count,
+            uint8_t* model_rows) const {
+    const size_t model_stride=model.bytes_per_vector(),model_code=model.code_bytes();
+    const size_t prefix_stride=prefix.bytes_per_vector(),prefix_code=prefix.code_bytes();
+    const auto& source=model.tiers();
+    for (size_t i=0;i<count;++i) {
+      const uint8_t* row=prefix_rows+i*prefix_stride;
+      const uint8_t* fine=fine_rows+i*fine_bytes;
+      uint8_t* out=model_rows+i*model_stride;
+      std::memset(out,0,model_code);
+      for (size_t ti=0;ti<tiers.size();++ti) {
+        const auto& t=tiers[ti];
+        if (!t.prefix_bits) {
+          copy_bit_range(fine,t.fine_offset,out,source[ti].bit_offset,size_t(t.dimensions)*t.bits);
+          continue;
+        }
+        for (uint32_t j=0;j<t.dimensions;++j) {
+          const uint32_t hi=read_wide_code(row,t.prefix_offset+j*t.prefix_bits,t.prefix_bits);
+          const uint32_t lo=t.fine_bits ? read_wide_code(fine,t.fine_offset+j*t.fine_bits,t.fine_bits) : 0;
+          write_code(out,source[ti].bit_offset+j*t.bits,t.bits,(hi<<t.fine_bits)|lo);
+        }
+      }
+      std::memcpy(out+model_code,row+prefix_code,model_stride-model_code);
+    }
+  }
+
   // sum_r weights[r] * level(code_r) of one document at full width: the codec's per-row dot before its factor.
   // Both rows need fine_read_slack readable bytes past their end.
   float dot(const std::vector<std::vector<float>>& levels,const uint8_t* prefix_row,const uint8_t* fine_row,
             const float* weights) const {
     float sum=0;
     for (const auto& t:tiers) {
-      const uint32_t prefix_bits=t.bits-t.fine_bits,prefix_mask=(1u<<prefix_bits)-1,fine_mask=(1u<<t.fine_bits)-1;
+      const uint32_t pbits=t.prefix_bits,prefix_mask=(1u<<pbits)-1,fine_mask=(1u<<t.fine_bits)-1;
       const float* book=levels[t.bits].data(); const float* w=weights+t.start;
-      if (prefix_bits==CHAR_BIT && t.prefix_offset%CHAR_BIT==0) {
+      if (!pbits) {
+        for (uint32_t j=0;j<t.dimensions;++j) sum+=w[j]*book[read_field(fine_row,t.fine_offset+j*t.fine_bits,fine_mask)];
+        continue;
+      }
+      if (pbits==CHAR_BIT && t.prefix_offset%CHAR_BIT==0) {
         // Byte prefixes (8-bit prefix width).
-        const uint8_t* prefix=prefix_row+t.prefix_offset/CHAR_BIT;
-        if (!t.fine_bits) { for (uint32_t j=0;j<t.dimensions;++j) sum+=w[j]*book[prefix[j]]; continue; }
+        const uint8_t* p=prefix_row+t.prefix_offset/CHAR_BIT;
+        if (!t.fine_bits) { for (uint32_t j=0;j<t.dimensions;++j) sum+=w[j]*book[p[j]]; continue; }
         for (uint32_t j=0;j<t.dimensions;++j)
-          sum+=w[j]*book[uint32_t(prefix[j])<<t.fine_bits|read_field(fine_row,t.fine_offset+j*t.fine_bits,fine_mask)];
+          sum+=w[j]*book[uint32_t(p[j])<<t.fine_bits|read_field(fine_row,t.fine_offset+j*t.fine_bits,fine_mask)];
         continue;
       }
       if (!t.fine_bits) {
-        for (uint32_t j=0;j<t.dimensions;++j) sum+=w[j]*book[read_field(prefix_row,t.prefix_offset+j*prefix_bits,prefix_mask)];
+        for (uint32_t j=0;j<t.dimensions;++j) sum+=w[j]*book[read_field(prefix_row,t.prefix_offset+j*pbits,prefix_mask)];
         continue;
       }
       for (uint32_t j=0;j<t.dimensions;++j)
-        sum+=w[j]*book[read_field(prefix_row,t.prefix_offset+j*prefix_bits,prefix_mask)<<t.fine_bits|
+        sum+=w[j]*book[read_field(prefix_row,t.prefix_offset+j*pbits,prefix_mask)<<t.fine_bits|
                        read_field(fine_row,t.fine_offset+j*t.fine_bits,fine_mask)];
     }
     return sum;

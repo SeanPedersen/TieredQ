@@ -1306,10 +1306,28 @@ TieredQ TieredQ::prefix_view(std::vector<TieredQTier> tiers) const {
   view.config_.dimensions=config_.dimensions; view.config_.num_centroids=config_.num_centroids;
   view.config_.rotate_tiers=config_.rotate_tiers; view.config_.metric=config_.metric;
   view.config_.code_bits=0;
-  for (const auto& t:tiers) view.config_.code_bits+=t.dimensions*t.bits;
+  size_t scan_dims=0;
+  for (const auto& t:tiers) {
+    view.config_.code_bits+=t.dimensions*t.bits;
+    scan_dims=std::max<size_t>(scan_dims,size_t(t.start)+t.dimensions);
+  }
+  const size_t full_dims=coded_dimensions();
   view.tiers_=std::move(tiers);
   view.fast_prefix_bits_=0;
   view.levels_.resize(tieredq_detail::widest_code_bits+1);
+  if (scan_dims<full_dims) {
+    // basis_half_ is rank-panel-major so the leading scan_dims ranks share the parent's SharedVector with zero copy.
+    view.mean_.resize(scan_dims);
+    view.sigma_.resize(scan_dims);
+    if (!basis_.empty()) {
+      const size_t d=model_dimensions();
+      std::vector<float> trimmed(product(d,scan_dims));
+      for (size_t j=0;j<d;++j) std::copy_n(basis_.data()+j*full_dims,scan_dims,trimmed.data()+j*scan_dims);
+      view.basis_=std::move(trimmed);
+    }
+    view.prepare_serving();
+    return view;
+  }
   view.validate_model(); view.prepare_serving();
   return view;
 }

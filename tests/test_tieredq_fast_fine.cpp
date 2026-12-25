@@ -280,6 +280,55 @@ void high_bit_l2_monotonicity_test() {
     require(rmse8<rmse6,"8-bit/dim L2 distance RMSE regressed above 6-bit/dim (#80)");
   }
 }
+
+// Zero-RAM per-tier bit-split (#86): L2 4-bit/dim single- and multi-manifold indexes keep compact storage, agree
+// between single/batch/exact search, round-trip through v6 persistence, and recover exact rows in IVF document_rows.
+void narrow_split_l2_test() {
+  std::mt19937 random(86);
+  const auto data=decaying_rows(rows,random,0.93);
+  const auto probe=decaying_rows(queries,random,0.93);
+  for (uint32_t manifolds:{1u,2u}) {
+    tq::TieredQConfig cfg{dimensions,4u*dimensions,centroids};
+    cfg.metric=tq::TieredQMetric::l2; cfg.manifolds=manifolds; cfg.fine_tiers=true;
+    const auto codec=tq::TieredQ::train(cfg,data.data(),rows,0);
+    tq::TieredQIndex fast(codec,tq::TieredQIndexMode::fast),full(codec,tq::TieredQIndexMode::full);
+    fast.add(data.data(),rows); full.add(data.data(),rows);
+    require(fast.bytes_per_vector()<=codec.code_bytes()+codec.metadata_bytes_per_vector()+2,
+            "narrow L2 split exceeded zero-RAM storage budget");
+    std::vector<float> b_scores(queries*k); std::vector<uint32_t> b_ids(queries*k);
+    fast.search_batch(probe.data(),queries,k,b_scores.data(),b_ids.data());
+    size_t agree=0;
+    for (size_t q=0;q<queries;++q) {
+      const auto sh=fast.search(probe.data()+q*dimensions,k);
+      const auto eh=full.search(probe.data()+q*dimensions,k);
+      require(sh.size()==k,"narrow L2 split returned wrong hit count");
+      for (size_t i=0;i<k;++i) {
+        require(sh[i].id==b_ids[q*k+i] && std::fabs(sh[i].score-b_scores[q*k+i])<=score_tolerance*(1+std::fabs(sh[i].score)),
+                "narrow L2 split single and batch differ");
+        if (std::any_of(eh.begin(),eh.end(),[&](const tq::TieredQHit& h) { return h.id==sh[i].id; })) ++agree;
+      }
+    }
+    require(double(agree)/double(queries*k)>=0.95,"narrow L2 split drifted from exact top-k");
+    const auto path=std::filesystem::temp_directory_path()/("tieredq-narrow-split-"+std::to_string(getpid())+"-"+std::to_string(manifolds));
+    fast.save(path.string());
+    const auto loaded=tq::TieredQIndex::load(path.string());
+    std::filesystem::remove(path);
+    require(loaded.bytes_per_vector()==fast.bytes_per_vector(),"narrow L2 split changed bytes_per_vector on reload");
+    std::vector<float> l_scores(queries*k); std::vector<uint32_t> l_ids(queries*k);
+    loaded.search_batch(probe.data(),queries,k,l_scores.data(),l_ids.data());
+    require(l_ids==b_ids && l_scores==b_scores,"narrow L2 split changed hits on reload");
+    if (manifolds==1u) {
+      tq::TieredQIVFIndex ivf(codec,4u); ivf.build(data.data(),rows);
+      std::vector<uint32_t> docs(16);
+      const auto id_docs=ivf.id_documents();
+      for (size_t i=0;i<docs.size();++i) docs[i]=id_docs[i];
+      std::vector<uint8_t> recovered(docs.size()*codec.bytes_per_vector());
+      ivf.document_rows(docs.data(),docs.size(),recovered.data());
+      const auto expected=codec.encode(data.data(),docs.size());
+      require(recovered==expected,"narrow L2 split IVF document_rows did not match encoded rows");
+    }
+  }
+}
 } // namespace
 
 void tieredq_fast_fine_tests() {
@@ -290,4 +339,5 @@ void tieredq_fast_fine_tests() {
   rescoring_test(tq::tieredq_detail::widest_code_bits,tq::TieredQIndexMode::full);
   rescoring_test(tq::tieredq_detail::widest_code_bits,tq::TieredQIndexMode::fast,tq::TieredQMetric::l2);
   high_bit_l2_monotonicity_test();
+  narrow_split_l2_test();
 }

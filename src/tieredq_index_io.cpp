@@ -12,7 +12,11 @@ std::vector<uint8_t> TieredQIndex::fast_payload() const {
   auto storage=fast_ ? fast_ : make_fast_storage(nullptr,0);
   const bool implicit=storage->centroid.empty() && storage->count;
   uint32_t version=tieredq_detail::fast_payload_version,flags=0;
-  if (storage->compact_meta) {
+  if (fine_tiers_ && fine_tiers_->narrow_split) {
+    version=tieredq_detail::fast_narrow_split_version;
+    flags=tieredq_detail::fast_flag_fine_tiers;
+    if (storage->compact_meta) flags|=tieredq_detail::fast_flag_compact_meta;
+  } else if (storage->compact_meta) {
     version=tieredq_detail::fast_compact_meta_version;
     if (implicit && !fine_tiers_) flags|=tieredq_detail::fast_flag_implicit_centroid;
     if (fine_tiers_) flags|=tieredq_detail::fast_flag_fine_tiers;

@@ -426,6 +426,11 @@ class TieredQIndex {
   // Exact scores of scanned candidates; rows[i] is hits[i]'s prefix row (fine_read_slack readable bytes past each).
   void score_fine(const TieredQQuery& weights, TieredQHit* hits, size_t count, const uint8_t* const* rows) const;
   static void keep_best(std::vector<TieredQHit>& hits, size_t k);
+  // Pass-1 candidate scan and Pass-2 exact rescore helpers shared by single-manifold and cross-manifold fine search.
+  std::vector<TieredQHit> scan_fine_candidates(const float* query, size_t depth, std::vector<TieredQQuery>& weights) const;
+  void rescore_fine_hits(const float* query, const TieredQQuery& weights, std::vector<TieredQHit>& hits) const;
+  void scan_batch_fine_candidates(const float* queries, size_t rows, size_t depth, std::vector<TieredQQuery>& weights,
+                                  std::vector<std::vector<TieredQHit>>& candidates) const;
   // Rescores every query's scanned candidates exactly and keeps each one's best k: decodes the distinct candidates of
   // a chunk of queries once, in document order (hits.id are fast-storage documents).
   void rescore_candidates(const TieredQQuery* weights, std::vector<std::vector<TieredQHit>>& candidates,

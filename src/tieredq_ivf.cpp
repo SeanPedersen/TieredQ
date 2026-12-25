@@ -488,7 +488,7 @@ void TieredQIVFIndex::search_rows(const float* queries,const TieredQQuery* weigh
   std::vector<TieredQQuery> fine_weights;
   if (fine && !weights) fine_weights=documents_.fine_query_weights(model_queries,rows);
   const TieredQQuery* query_weights=fine && !weights ? fine_weights.data() : weights;
-  const size_t depth=fine ? tieredq_detail::fine_candidate_depth(found,size_) : found;
+  const size_t depth=fine ? documents_.fine_tiers_->candidate_depth(found,size_) : found;
   std::vector<std::vector<TieredQHit>> candidates(fine ? rows : 0);
   // Hits in stored documents -> the row's ids and scores in the metric's units; unfilled slots are marked.
   auto emit=[&](size_t row,const std::vector<TieredQHit>& hits) {

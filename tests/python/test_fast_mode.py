@@ -138,9 +138,26 @@ def test_mid_width_models_store_packed_codes(code_bits, tmp_path):
 
 def test_l2_wide_models_keep_packed_codes():
     rows = np.random.default_rng(29).normal(size=(INITIAL_ROWS, DIMENSIONS)).astype(np.float32)
-    index = TieredQIndex(dimensions=DIMENSIONS, code_bits=DIMENSIONS * 5, mode="fast", metric="l2")
+    index = TieredQIndex(dimensions=DIMENSIONS, code_bits=DIMENSIONS * 5, mode="fast", metric="l2", fine_tiers=False)
     index.add(rows)
     assert index.bytes_per_vector == -(-index.code_bits // CODE_WORD_BITS) * CODE_WORD_BYTES + FAST_METADATA_BYTES
+
+
+def test_l2_wide_models_use_zero_ram_split():
+    rng = np.random.default_rng(29)
+    rows = rng.normal(size=(INITIAL_ROWS, DIMENSIONS)).astype(np.float32)
+    queries = rng.normal(size=(16, DIMENSIONS)).astype(np.float32)
+    split = TieredQIndex(dimensions=DIMENSIONS, code_bits=DIMENSIONS * 5, mode="fast", metric="l2")
+    exact = TieredQIndex(dimensions=DIMENSIONS, code_bits=DIMENSIONS * 5, mode="full", metric="l2")
+    split.add(rows)
+    exact.add(rows)
+    packed_bpv = -(-split.code_bits // CODE_WORD_BITS) * CODE_WORD_BYTES + FAST_METADATA_BYTES
+    assert split.bytes_per_vector <= packed_bpv + 1
+    s_scores, s_ids = split.search(queries, k=10)
+    e_scores, e_ids = exact.search(queries, k=10)
+    overlap = sum(len(set(s_ids[i].tolist()) & set(e_ids[i].tolist())) for i in range(len(queries))) / (len(queries) * 10)
+    assert overlap >= 0.95
+    assert np.allclose(s_scores[:, 0], e_scores[:, 0], rtol=1e-2, atol=1e-2)
 
 
 def rewrite_payload_checksum(data):

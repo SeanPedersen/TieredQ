@@ -1401,7 +1401,7 @@ void TieredQIVFIndex::search_rows_multi_manifold(const float* queries, size_t ro
           const TieredQIndex& docs = manifold_docs_[m];
           const auto& cache = *docs.fast_;
           const size_t local_k = std::min(found, docs.size());
-          const size_t depth = state.fine ? tieredq_detail::fine_candidate_depth(local_k, docs.size()) : local_k;
+          const size_t depth = state.fine ? docs.fine_tiers_->candidate_depth(local_k, docs.size()) : local_k;
           TopK local_top(depth);
           for (uint32_t l : m_sel[slot]) {
             const int fixed_cid = coarse_lists_ == 0 ? int(list_local_cid_[l]) : -1;

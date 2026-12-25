@@ -10,19 +10,50 @@ template<class Reader> void TieredQIndex::read_fast_payload(Reader& reader,size_
   using namespace tieredq_detail;
   if (!fast_mode_ || count_) bad("fast payload needs an empty fast index");
   const uint32_t version=reader.u32();
-  const bool compact_meta=version==fast_compact_meta_version;
+  const bool narrow_payload=version==fast_narrow_split_version;
+  bool compact_meta=version==fast_compact_meta_version;
   bool implicit_centroid=false;
-  if (compact_meta) {
+  bool payload_has_fine=false;
+  if (narrow_payload) {
+    const uint32_t flags=reader.u32();
+    if (flags&~(fast_flag_implicit_centroid|fast_flag_fine_tiers|fast_flag_compact_meta)) bad("invalid fast payload flags");
+    payload_has_fine=(flags&fast_flag_fine_tiers)!=0;
+    compact_meta=(flags&fast_flag_compact_meta)!=0;
+    implicit_centroid=(flags&fast_flag_implicit_centroid)!=0;
+    if (!payload_has_fine || !fine_tiers_ || !fine_tiers_->narrow_split) bad("fast payload narrow-split mismatch");
+    if (implicit_centroid) bad("unexpected implicit-centroid fast payload");
+  } else if (compact_meta) {
     const uint32_t flags=reader.u32();
     if (flags&~(fast_flag_implicit_centroid|fast_flag_fine_tiers)) bad("invalid fast payload flags");
-    const bool has_fine=(flags&fast_flag_fine_tiers)!=0;
-    if (has_fine!=bool(fine_tiers_)) bad("fast payload fine-tier mismatch");
+    payload_has_fine=(flags&fast_flag_fine_tiers)!=0;
     implicit_centroid=(flags&fast_flag_implicit_centroid)!=0;
-    if (implicit_centroid && (!allow_implicit_centroid || fine_tiers_)) bad("unexpected implicit-centroid fast payload");
   } else {
-    implicit_centroid=!fine_tiers_ && allow_implicit_centroid && version==fast_implicit_centroid_version;
-    if (!implicit_centroid && version!=(fine_tiers_ ? fine_payload_version : fast_payload_version))
+    payload_has_fine=version==fine_payload_version;
+    implicit_centroid=!payload_has_fine && allow_implicit_centroid && version==fast_implicit_centroid_version;
+    if (!implicit_centroid && !payload_has_fine && version!=fast_payload_version)
       bad("unsupported fast payload version");
+  }
+  if (!narrow_payload) {
+    if (!payload_has_fine) {
+      if (fine_tiers_ && fine_tiers_->narrow_split) fine_tiers_.reset();
+      if (fine_tiers_) bad("fast payload fine-tier mismatch");
+      if (implicit_centroid && !allow_implicit_centroid) bad("unexpected implicit-centroid fast payload");
+    } else {
+      // Legacy uniform fine-tier payload (v3 or v5 with fine flag): switch from auto narrow-split to uniform prefix.
+      if (!codec_.fast_prefix_bits()) bad("fast payload fine-tier mismatch");
+      if (!fine_tiers_ || fine_tiers_->narrow_split) {
+        size_t fine_bytes=0;
+        auto tiers=FastFine::layout(codec_.tiers_,codec_.fast_prefix_bits(),fine_bytes);
+        auto prefix=codec_.prefix_view(FastFine::prefix_tiers(tiers));
+        auto fine=std::make_shared<FastFine>(FastFine{std::move(prefix),std::move(tiers),fine_bytes,nullptr,{},false});
+        fine_tiers_=fine;
+        const auto geometry=make_fast_storage(nullptr,0);
+        const TieredQ& view=fine->prefix;
+        fine->reader=std::make_shared<const FastRowReader>(*geometry,view.levels_,view.tiers_,
+            view.coded_dimensions(),view.code_bytes(),view.bytes_per_vector());
+      }
+      if (implicit_centroid) bad("unexpected implicit-centroid fast payload");
+    }
   }
   const TieredQ& codec=scan_codec();
   const uint32_t kind=reader.u32(),level_max=reader.u32();
