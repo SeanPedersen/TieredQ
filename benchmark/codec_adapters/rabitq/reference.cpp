@@ -1,5 +1,7 @@
 // Independent direct caller of the official IVF API for adapter parity checks.
-#include <rabitqlib/index/ivf/ivf.hpp>
+#include <index/ivf/ivf.hpp>
+#include <omp.h>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -29,8 +31,11 @@ int main(int argc, char** argv) {
     std::vector<float> centroid(d,0);
     for (size_t i=0;i<n;++i) for (size_t j=0;j<d;++j) centroid[j]+=base[i*d+j]/n;
     std::vector<uint32_t> assignments(n,0), ids(nq*top_k);
-    rabitqlib::ivf::IVF index(n,d,1,bits,metric);
-    index.construct(base.data(),centroid.data(),assignments.data(),false);
+    const char* seed = std::getenv("BENCH_SEED");
+    rabitqlib::ivf::IVF index(d,1,bits,metric,seed ? std::stoul(seed) : 0,
+                              rabitqlib::RotatorType::FhtKacRotator);
+    index.set_centroids(centroid.data());
+    index.add(base.data(),n,assignments.data(),false);
     for (size_t i=0;i<nq;++i) index.search(queries.data()+i*d,top_k,1,ids.data()+i*top_k,true);
     std::ofstream output(argv[3],std::ios::binary);
     if (!output.write(reinterpret_cast<const char*>(ids.data()),ids.size()*sizeof(uint32_t)))

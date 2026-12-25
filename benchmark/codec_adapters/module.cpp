@@ -67,7 +67,7 @@ class Index {
       encode_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
       return;
     }
-    rq_ = std::make_unique<benchmark::RaBitQFlat>(base.data(),count_,width_,bits,l2);
+    rq_ = std::make_unique<benchmark::RaBitQFlat>(base.data(),count_,width_,bits,l2,static_cast<uint32_t>(seed));
     encode_s_ = rq_->encode_seconds();
   }
   double encode_seconds() const { return encode_s_; }

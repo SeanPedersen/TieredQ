@@ -125,12 +125,18 @@ void sq8_codes_equal_fp32_test(TieredQMetric metric) {
   constexpr size_t nprobe=3;
   std::vector<float> expected_scores(rows*k),scores(rows*k);
   std::vector<uint32_t> expected(rows*k),ids(rows*k);
+  const auto same_scores=[&] {
+    if (metric!=TieredQMetric::cosine) return scores==expected_scores;
+    // The SQ8 scan applies the inverse length after the dot product.
+    return std::equal(scores.begin(),scores.end(),expected_scores.begin(),
+                      [](float a,float b) { return std::abs(a-b)<=1e-6f; });
+  };
   fp32.knn_graph(k,nprobe,expected_scores.data(),expected.data());
   sq8.knn_graph(k,nprobe,scores.data(),ids.data());
-  require(ids==expected && scores==expected_scores,"SQ8 knn_graph differs from FP32 of the decoded rows");
+  require(ids==expected && same_scores(),"SQ8 knn_graph differs from FP32 of the decoded rows");
   fp32.search(store.decoded.data(),rows,k,nprobe,expected_scores.data(),expected.data());
   sq8.search(store.decoded.data(),rows,k,nprobe,scores.data(),ids.data());
-  require(ids==expected && scores==expected_scores,"SQ8 search differs from FP32 of the decoded rows");
+  require(ids==expected && same_scores(),"SQ8 search differs from FP32 of the decoded rows");
   require(sq8.storage_bytes()*2<fp32.storage_bytes(),"SQ8 storage is not smaller");
 }
 
@@ -248,7 +254,7 @@ void tieredq_ivf_flat_tests() {
   for (auto metric:{TieredQMetric::l2,TieredQMetric::inner_product,TieredQMetric::cosine}) exhaustive_test(metric);
   graph_equals_search_test();
   probes_test();
-  for (auto metric:{TieredQMetric::l2,TieredQMetric::inner_product}) sq8_codes_equal_fp32_test(metric);
+  for (auto metric:{TieredQMetric::l2,TieredQMetric::inner_product,TieredQMetric::cosine}) sq8_codes_equal_fp32_test(metric);
   for (auto metric:{TieredQMetric::l2,TieredQMetric::inner_product,TieredQMetric::cosine}) sq8_from_float_test(metric);
   sq8_tiled_lists_test();
   padding_and_rejects_test();

@@ -60,8 +60,8 @@ class TieredQIVFFlatIndex {
   // Trains the lists on rows (count x dimensions) and stores them; replaces earlier content. Ids are row numbers.
   void build(const float* rows, size_t count);
   // The same from an SQ8 store (count x dimensions int8 codes, row = codes * scales + offsets, dimensions values each),
-  // decoded a chunk at a time, so no FP32 copy of the base is made. sq8 storage keeps the codes as given (cosine
-  // re-encodes the normalized rows); fp32 storage keeps the decoded rows.
+  // decoded a chunk at a time, so no FP32 copy of the base is made. sq8 storage keeps the codes as given and caches
+  // inverse decoded lengths for cosine scoring. fp32 storage keeps the decoded rows normalized for cosine.
   void build(const int8_t* codes, size_t count, const float* scales, const float* offsets);
   // Lists for the next builds from given centroids (lists x dimensions, row-major) instead of k-means, e.g. from
   // another clustering method; train_s then stays 0. Cleared by clear_centroids().

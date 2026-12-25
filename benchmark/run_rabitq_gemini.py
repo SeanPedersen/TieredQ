@@ -22,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "build-adapters"))
 from measure import recall  # noqa: E402
+from setup_adapters import REVISION  # noqa: E402
 import codec_native  # noqa: E402
 
 TOP_K = 10
@@ -171,7 +172,7 @@ def write_provenance(out, data, manifest, corpus_ids, query_ids, truth, argument
         "python": sys.version, "cpu": command(["lscpu"]), "ram": command(["free", "-b"]),
         "compiler": command(["c++", "--version"]), "affinity": sorted(os.sched_getaffinity(0)),
         "seed_environment": os.environ.get("BENCH_SEED"),
-        "rabitq_revision": command(["git", "-C", str(HERE / ".deps/RaBitQ-Library"), "rev-parse", "HEAD"]),
+        "rabitq_revision": REVISION,
         "arguments": arguments,
     })
     (provenance / "processes.txt").write_text(command(["ps", "-eo", "pid,pcpu,pmem,comm", "--sort=-pcpu"]))
@@ -312,7 +313,7 @@ def readme(out, rows):
     meta = json.loads((out / "meta.json").read_text())
     lines += [
         "",
-        "RaBitQ uses the repository's official pinned RaBitQ-Library adapter: flat row-position storage, no IVF container, FHT/Kac rotation, native HACC split-batch kernels with extra-bit bound pruning, and the seeded rotation overlay. One-bit rows store no extra-bit payload; 2/4-bit rows store 1/3 extra bits per dimension. Build time covers rotation, global mean and native encode/pack; saving the flat representation is measured separately.",
+        "RaBitQ uses the repository's official pinned RaBitQ-Library adapter: flat row-position storage, no IVF container, FHT/Kac rotation, native HACC split-batch kernels with extra-bit bound pruning, and the native rotation seed. One-bit rows store no extra-bit payload; 2/4-bit rows store 1/3 extra bits per dimension. Build time covers rotation, global mean and native encode/pack; saving the flat representation is measured separately.",
         "",
         f"Anchor construction wall time: {meta['anchor_wall_s']:.2f} s. Search matrix and artifact capture: {meta['search_matrix_wall_s']:.2f} s. Storage is max(saved flat bytes, adapter serving bytes); the existing adapter does not expose a load path, so reload identity is not tested. Search timings include rotation, full scan, extra-bit scoring and top-k.",
         "",

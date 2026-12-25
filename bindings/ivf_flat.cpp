@@ -132,7 +132,7 @@ void bind_ivf_flat(nb::module_& module) {
          "Trains the lists on rows (float32, rows x dimensions) or an SQ8 store (codes= int8 rows x dimensions,\n"
          "e.g. a numpy memmap, with float32 scales= and offsets=: row = codes * scales + offsets, decoded a chunk\n"
          "at a time) and stores them; replaces earlier content. 'sq8' storage keeps given codes as they are\n"
-         "(cosine re-encodes the normalized rows).")
+         "(cosine uses cached inverse lengths of the decoded rows).")
       .def("set_centroids", &PythonIVFFlatIndex::set_centroids, "centroids"_a.noconvert(),
            nb::call_guard<nb::gil_scoped_release>(),
            "Lists for the next builds from these centroids (float32, lists x dimensions; normalized ones for\n"

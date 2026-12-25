@@ -8,6 +8,16 @@ import codec_native
 
 
 class NativeTests(unittest.TestCase):
+    def test_rabitq_high_accuracy_across_chunks(self):
+        # A 1024-dimensional AVX2 chunk can overflow before signed widening.
+        os.environ["BENCH_SEED"] = "0"
+        base = np.random.default_rng(42).standard_normal((128, 1536)).astype(np.float32)
+        base /= np.linalg.norm(base, axis=1, keepdims=True)
+        index = codec_native.Index(base, 2, 0, False, False)
+        ids = np.empty((len(base), 1), dtype=np.uint32)
+        index.search(base, ids, 2)
+        np.testing.assert_array_equal(ids[:, 0], np.arange(len(base)))
+
     def test_batched_search_matches_serial_and_storage_exists(self):
         rng = np.random.default_rng(10)
         base = rng.normal(size=(129, 128)).astype(np.float32)

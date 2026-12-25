@@ -1,9 +1,12 @@
 // Flat RaBitQ storage and orchestration over official native codec kernels; IDs are row positions.
 #pragma once
-#include <rabitqlib/index/estimator.hpp>
-#include <rabitqlib/quantization/rabitq.hpp>
-#include <rabitqlib/utils/buffer.hpp>
-#include <rabitqlib/utils/rotator.hpp>
+#include <rabitqlib/core/estimator.hpp>
+#include <rabitqlib/core/rotator.hpp>
+#include <rabitqlib/fastscan/encoder.hpp>
+#include <rabitqlib/fastscan/estimator.hpp>
+#include <rabitqlib/utils/space.hpp>
+#include <rabitqlib/utils/tools.hpp>
+#include <index/common/search_buffer.hpp>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -30,7 +33,7 @@ class AlignedBuffer {
 class RaBitQFlat {
   using Clock = std::chrono::steady_clock;
   static constexpr size_t batch_size = rabitqlib::fastscan::kBatchSize;
-  static constexpr size_t rotation_alignment = 64;
+  static constexpr auto rotation = rabitqlib::RotatorType::FhtKacRotator;
   static constexpr std::array<char,8> magic = {'R','Q','F','L','A','T','0','1'};
   static constexpr size_t header_fields = 5;
   static constexpr size_t header_bytes = magic.size()+header_fields*sizeof(uint64_t);
@@ -47,7 +50,7 @@ class RaBitQFlat {
   explicit RaBitQFlat(const Header& fields)
       : count_(fields[0]), dimensions_(fields[1]), padded_(fields[2]), extra_bits_(fields[3]),
         metric_(static_cast<rabitqlib::MetricType>(fields[4])),
-        rotator_(rabitqlib::choose_rotator<float>(dimensions_,rabitqlib::RotatorType::FhtKacRotator,padded_)),
+        rotator_(rabitqlib::rotator_impl::make_rotator_for_loading(dimensions_,rotation,padded_)),
         center_(padded_), binary_(((count_+batch_size-1)/batch_size)*binary_stride()),
         extra_(count_*extra_stride()), extra_ip_(rabitqlib::select_excode_ipfunc(extra_bits_)) {}
 
@@ -56,11 +59,11 @@ class RaBitQFlat {
 
  public:
   static constexpr bool high_accuracy = true;
-  RaBitQFlat(const float* base,size_t count,size_t dimensions,size_t bits,bool l2)
+  RaBitQFlat(const float* base,size_t count,size_t dimensions,size_t bits,bool l2,uint32_t seed)
       : count_(count), dimensions_(dimensions),
-        padded_(rabitqlib::round_up_to_multiple(dimensions,rotation_alignment)), extra_bits_(bits-1),
+        padded_(rabitqlib::rotator_impl::padding_requirement(dimensions,rotation)), extra_bits_(bits-1),
         metric_(l2 ? rabitqlib::METRIC_L2 : rabitqlib::METRIC_IP),
-        rotator_(rabitqlib::choose_rotator<float>(dimensions,rabitqlib::RotatorType::FhtKacRotator,padded_)),
+        rotator_(rabitqlib::choose_rotator<float>(dimensions,rotation,padded_,seed)),
         center_(padded_), binary_(((count+batch_size-1)/batch_size)*binary_stride()),
         extra_(count*extra_stride()), extra_ip_(rabitqlib::select_excode_ipfunc(extra_bits_)) {
     if (rotator_->size()!=padded_) throw std::runtime_error("Unexpected native rotation padding");
@@ -96,8 +99,8 @@ class RaBitQFlat {
     for (size_t first=0;first<count_;first+=batch_size) {
       const size_t block=first/batch_size, rows=std::min(batch_size,count_-first);
       std::array<float,batch_size> estimates,lower,first_bit_ip;
-      rabitqlib::split_batch_estdist(binary_.data()+block*binary_stride(),query,padded_,
-          estimates.data(),lower.data(),first_bit_ip.data(),high_accuracy);
+      rabitqlib::split_batch_estdist(binary_.data()+block*binary_stride(),query,
+          estimates.data(),lower.data(),first_bit_ip.data());
       float cutoff=top.top_dist();
       for (size_t row=0;row<rows;++row) {
         if (!extra_bits_) {

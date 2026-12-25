@@ -49,10 +49,8 @@ def build(full_score, stages=False):
     text = text.replace("    tieredq_detail::search_fast_tiles(prepared", "    profile.prepared();\n    tieredq_detail::search_fast_tiles(prepared")
     text = text.replace("  tieredq_detail::search_fast_tiles(prepared,cache.count,k,1", "  profile.prepared();\n  tieredq_detail::search_fast_tiles(prepared,cache.count,k,1")
     path.write_text(f'#include "{header}"\n' + text)
-    rq = root/"rabitq"
     from setup_adapters import prepare
-    overlay = prepare(HERE/".deps", full_score=full_score)
-    shutil.copytree(overlay/"include", rq/"include", dirs_exist_ok=True)
+    rq = prepare(HERE/".deps", full_score=full_score, destination=root/"rabitq")
     flat = (HERE/"codec_adapters/rabitq/rabitq_flat.h").read_text()
     flat = replace_once(flat, "void search(const float* vector,size_t k,uint32_t* ids) const {", "void search(const float* vector,size_t k,uint32_t* ids) const {\n    bench_profile::Span profile;")
     flat = replace_once(flat, "query.set_g_add(distance,center_ip);", "query.set_g_add(distance,center_ip);\n    profile.prepared();")

@@ -4,7 +4,7 @@ Run on Linux x86-64 with AVX2/AVX-512, C++20, LAPACK/BLAS, OpenMP, Git, curl
 and uv installed. Python 3.12 dependencies are isolated from the main package.
 Both codecs compile with the same compiler and `-O3 -march=native -ffp-contract=off`.
 The nanobind module uses `NOMINSIZE`: otherwise nanobind appends `-Os`, silently
-penalizing header-only RaBitQ while TieredQ's separate library retains `-O3`.
+reducing the optimization level of the adapter while the libraries retain `-O3`.
 The runner audits the effective options in `compile_commands.json` for both codecs
 and refuses measurements unless the last optimization flag is `-O3`. The module
 also rejects size optimization at compile time. Actual commands are saved in metadata.
@@ -76,19 +76,19 @@ kernels. `encode_vps` times native add/encode/pack separately from training. RaB
 encoding includes native batch packing; rotation setup and global mean computation precede this timer.
 
 RaBitQ pins official RaBitQ-Library commit
-`ced3763857e7e4e48553951bf66fabc8517bc4f0`, the reference repo's submodule revision.
+`d0fc40162632e77ef9c28539f1b762f9103db246`. CMake builds the upstream core, FastScan and index libraries.
 The measured adapter constructs **no IVF/ANN container**. It owns native 32-vector
 packed code blocks, the native correction/bound factor arrays, extra-bit codes,
 the global mean in rotated coordinates, and the FHT/Kac rotation. Row positions
 are implicit IDs: there is no stored ID array, posting list or cluster directory.
 It calls official `quantize_split_batch`, `split_batch_estdist` and
-`split_distance_boosting` kernels, using the default high-accuracy (HACC) lookup.
+`split_distance_boosting` kernels, using the high-accuracy (HACC) lookup.
 Encoding batches and query batches use OpenMP; query-level batching gives both codecs the same 1/8
 worker counts without nested workers. This official revision targets x86;
 this harness does not claim ARM portability.
 
-An exact, checked replacement in a separate include overlay seeds the FHT rotation
-with `BENCH_SEED` instead of `random_device`. Native bound-based extra-bit scoring
+The adapter passes the benchmark seed directly to the upstream rotation constructor.
+Native bound-based extra-bit scoring
 is preserved: all vectors' 1-bit codes are scanned and the official kernel decides
 which extra-bit codes can affect top-k. There is no partition or probe selection. This is the default serving comparison.
 

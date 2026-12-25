@@ -69,7 +69,7 @@ def sq8_store(seed=4):
     return codes, scales, offsets, codes * scales + offsets
 
 
-@pytest.mark.parametrize("metric", ["l2", "ip"])
+@pytest.mark.parametrize("metric", ["l2", "ip", "cosine"])
 def test_sq8_codes_equal_fp32_of_decoded(metric):
     codes, scales, offsets, decoded = sq8_store()
     fp32 = built(decoded, metric)
@@ -77,11 +77,35 @@ def test_sq8_codes_equal_fp32_of_decoded(metric):
     sq8.build(codes=codes, scales=scales, offsets=offsets)
     assert sq8.storage == "sq8" and fp32.storage == "fp32"
     np.testing.assert_array_equal(sq8.list_assignment(), fp32.list_assignment())
-    for left, right in zip(sq8.knn_graph(K, nprobe=3), fp32.knn_graph(K, nprobe=3)):
-        np.testing.assert_array_equal(left, right)
-    for left, right in zip(sq8.search(decoded, K, nprobe=3), fp32.search(decoded, K, nprobe=3)):
-        np.testing.assert_array_equal(left, right)
+    # Scaling the dot product instead of each coordinate changes FP32 rounding.
+    for search in (lambda index: index.knn_graph(K, nprobe=3),
+                   lambda index: index.search(decoded, K, nprobe=3)):
+        scores, ids = search(sq8)
+        expected_scores, expected_ids = search(fp32)
+        np.testing.assert_array_equal(ids, expected_ids)
+        if metric == "cosine":
+            np.testing.assert_allclose(scores, expected_scores, atol=1e-6, rtol=0)
+        else:
+            np.testing.assert_array_equal(scores, expected_scores)
     assert sq8.storage_bytes * 2 < fp32.storage_bytes
+
+
+def test_cosine_sq8_zero_row_and_rebuild_from_float():
+    codes, scales, offsets, decoded = sq8_store()
+    offsets.fill(0)
+    codes[0].fill(0)
+    index = TieredQIVFFlatIndex(DIMENSIONS, lists=1, metric="cosine", storage="sq8")
+    index.build(codes=codes, scales=scales, offsets=offsets)
+    scores, ids = index.search(decoded[:1], ROWS, nprobe=1)
+    assert scores[ids == 0].item() == 0
+
+    # A float rebuild trains its own grid and must discard the supplied rows' norms.
+    data = rows(8)
+    index.build(data)
+    fresh = TieredQIVFFlatIndex(DIMENSIONS, lists=1, metric="cosine", storage="sq8")
+    fresh.build(data)
+    for left, right in zip(index.search(data[:8], K, nprobe=1), fresh.search(data[:8], K, nprobe=1)):
+        np.testing.assert_array_equal(left, right)
 
 
 @pytest.mark.parametrize("metric", ["l2", "cosine"])

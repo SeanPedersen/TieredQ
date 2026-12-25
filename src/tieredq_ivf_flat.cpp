@@ -132,7 +132,8 @@ struct TieredQIVFFlatIndex::State {
   std::vector<float> vectors;       // fp32 storage: rows grouped by list (normalized for cosine)
   std::vector<int8_t> codes;        // sq8 storage: the same rows as codes
   SQ8Codec codec;
-  std::vector<float> half_norms;    // |x|^2 / 2 per stored (decoded) row (l2), else 0: closeness = q.x - half_norm
+  bool scale_cosine=false;
+  std::vector<float> score_factors;     // L2 bias |x|^2 / 2, supplied cosine SQ8 multiplier 1/|x|, otherwise zero
   std::vector<uint32_t> ids;        // row number per stored row
   std::vector<size_t> offsets;      // list l holds stored rows [offsets[l], offsets[l + 1])
   std::vector<float> given_centroids;  // set_centroids(): lists x d, used by build instead of k-means
@@ -141,8 +142,9 @@ struct TieredQIVFFlatIndex::State {
   size_t lists() const { return coarse ? coarse->lists : 0; }
   bool l2() const { return config.metric==TieredQMetric::l2; }
   bool sq8() const { return config.storage==TieredQIVFFlatStorage::sq8; }
-  RowReader stored() const {
-    if (sq8()) return {dimensions,nullptr,codes.data(),&codec};
+  // Graph queries need unit rows for routing. List scans instead scale the dot products.
+  RowReader stored(bool as_queries=false) const {
+    if (sq8()) return {dimensions,nullptr,codes.data(),&codec,as_queries && scale_cosine};
     return {dimensions,vectors.data()};
   }
 
@@ -183,7 +185,7 @@ struct TieredQIVFFlatIndex::State {
       auto cursor=offsets;
       for (size_t r=0;r<count;++r) ids[cursor[labels[r]]++]=uint32_t(r);
     }
-    half_norms.resize(count);
+    score_factors.resize(count);
     if (sq8()) store_codes(input,given); else store_vectors(input);
     stats.store_s=seconds_since(started);
   }
@@ -213,13 +215,14 @@ struct TieredQIVFFlatIndex::State {
     for (size_t pos=0;pos<count;++pos) {
       float* row=vectors.data()+pos*d;
       input.copy(ids[pos],row);
-      half_norms[pos]=l2() ? dot(row,row,d)/2 : 0.0f;
+      score_factors[pos]=l2() ? dot(row,row,d)/2 : 0.0f;
     }
   }
 
   void store_codes(const RowReader& input,const SQ8Codec* given) {
     const size_t d=dimensions,count=size();
     vectors=std::vector<float>();
+    scale_cosine=given && input.unit_rows;
     codec=given ? *given : trained_codec(input,count);
     codes.resize(product(count,d));
 #pragma omp parallel
@@ -230,12 +233,13 @@ struct TieredQIVFFlatIndex::State {
         int8_t* code=codes.data()+pos*d;
         if (given) std::copy_n(input.codes+size_t(ids[pos])*d,d,code);
         else { input.copy(ids[pos],row.data()); codec.encode(row.data(),code); }
-        if (!l2()) continue;
-        codec.decode(code,1,row.data());
-        half_norms[pos]=dot(row.data(),row.data(),d)/2;
+        if (l2() || scale_cosine) {
+          codec.decode(code,1,row.data());
+          const float squared=dot(row.data(),row.data(),d);
+          score_factors[pos]=l2() ? squared/2 : (squared>0 ? 1/std::sqrt(squared) : 0);
+        } else score_factors[pos]=0;
       }
     }
-    if (!l2()) std::fill(half_norms.begin(),half_norms.end(),0.0f);
   }
 
   SQ8Codec trained_codec(const RowReader& input,size_t count) const {
@@ -346,11 +350,11 @@ struct TieredQIVFFlatIndex::State {
               const uint32_t self=query_ids ? query_ids[grouped[begin+member]] : missing_id;
               TopK best{work.best_scores.data()+member*k,work.best_ids.data()+member*k,k};
               const float* row=work.closeness.data()+i*m;
-              const float* bias=half_norms.data()+tile_first;
+              const float* factors=score_factors.data()+tile_first;
               const uint32_t* row_ids=ids.data()+tile_first;
               float threshold=best.threshold();
               for (size_t j=0;j<m;++j) {
-                const float score=row[j]-bias[j];
+                const float score=scale_cosine ? row[j]*factors[j] : row[j]-factors[j];
                 if (!(score>threshold) || row_ids[j]==self) continue;
                 best.insert(score,row_ids[j]);
                 threshold=best.threshold();
@@ -406,8 +410,7 @@ void TieredQIVFFlatIndex::build(const int8_t* codes,size_t count,const float* sc
   const SQ8Codec input_codec{std::vector<float>(scales,scales+d),std::vector<float>(offsets,offsets+d)};
   RowReader rows{d,nullptr,codes,&input_codec};
   rows.unit_rows=state_->config.metric==TieredQMetric::cosine;
-  const bool keep_codes=state_->sq8() && !rows.unit_rows;
-  state_->build(rows,count,keep_codes ? &input_codec : nullptr);
+  state_->build(rows,count,state_->sq8() ? &input_codec : nullptr);
 }
 
 void TieredQIVFFlatIndex::set_centroids(const float* centroids,size_t lists) {
@@ -433,7 +436,7 @@ void TieredQIVFFlatIndex::search(const float* queries,size_t rows,size_t k,size_
 void TieredQIVFFlatIndex::knn_graph(size_t k,size_t nprobe,float* scores,uint32_t* ids) const {
   const tieredq_detail::BlasThreadCap blas_cap(int(state_->config.blas_threads));
   // Stored rows are the queries; each excludes itself and answers its own row number.
-  state_->join(state_->stored(),state_->size(),k,nprobe,state_->ids.data(),scores,ids);
+  state_->join(state_->stored(true),state_->size(),k,nprobe,state_->ids.data(),scores,ids);
 }
 
 size_t TieredQIVFFlatIndex::size() const { return state_->size(); }
@@ -454,7 +457,7 @@ const std::vector<float>& TieredQIVFFlatIndex::centroids() const { return state_
 size_t TieredQIVFFlatIndex::storage_bytes() const {
   const State& s=*state_;
   return s.vectors.capacity()*sizeof(float)+s.codes.capacity()+s.codec.allocated_bytes()+
-         s.half_norms.capacity()*sizeof(float)+s.ids.capacity()*sizeof(uint32_t)+
+         s.score_factors.capacity()*sizeof(float)+s.ids.capacity()*sizeof(uint32_t)+
          s.offsets.capacity()*sizeof(size_t)+s.centroids.capacity()*sizeof(float)+
          (s.coarse ? s.coarse->allocated_bytes() : 0);
 }
