@@ -2,7 +2,7 @@
 
 TieredQ is a vector quantization algorithm designed for high recall at low memory usage. It centers vectors, rotates them into a PCA basis, then greedily allocates 0–12 bits per principal component to minimize quantization error.
 
-We tested TieredQ against quantizers using 1–8 bits/dim. Across six datasets, TieredQ matched or exceeded [RaBitQ](https://github.com/VectorDB-NTU/RaBitQ-Library) and [TurboQuant+](https://github.com/qdrant/qdrant/tree/222b2e44ab1c3f17e8246396ead6558e45041df7/lib/quantization/src/turboquant)’s recall@10 at 1, 2, and 4 bits/dim while using 34% less serving RAM and 36% less disk space on average. On DBpedia, TieredQ uses 34% less storage than 7-bit RaBitQ and 41% less than SQ8 (at matched recall@10 99.47%).
+TieredQ matched or exceeded [RaBitQ](https://github.com/VectorDB-NTU/RaBitQ-Library) and [TurboQuant+](https://github.com/qdrant/qdrant/tree/222b2e44ab1c3f17e8246396ead6558e45041df7/lib/quantization/src/turboquant)’s recall@10 at 1, 2, and 4 bits/dim while using 34% less serving RAM and 36% less disk space on average. On DBpedia, TieredQ uses 34% less storage than 7-bit RaBitQ and 41% less than SQ8 (at matched recall@10 99.47%).
 
 Also includes highly optimized ANN indexes (IVFGraph) that beat [FAISS](https://github.com/facebookresearch/faiss) IVF-PQ+SQ8, [PiPNN](https://github.com/ParAlg/PiPNN) and [ScaNN](https://github.com/google-research/google-research/tree/master/scann) on both build time and QPS at equal recall.
 
