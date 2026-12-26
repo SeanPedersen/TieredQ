@@ -27,7 +27,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
-DATASETS = ["sift", "glove", "openai", "gemini", "openai1m", "msmarco1m", "msmarco1m-doc"]
+DATASETS = ["sift", "glove", "openai", "gemini", "openai1m", "msmarco1m", "msmarco1m-doc", "landmark"]
 # Second query set scored on the same base and index (#22: real vs doc queries); storage does not depend on it.
 COMPANION_QUERIES = {"msmarco1m": "msmarco1m-doc"}
 CODECS = ["tieredq", "rabitq"]

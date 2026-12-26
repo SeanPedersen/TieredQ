@@ -15,7 +15,9 @@ Core TieredQ algorithm:
 - [Benchmark report](docs/benchmark-report.md)
 - [C++ API contract](include/tieredq/tieredq.h): ownership, thread safety, row layout, persistence
 
-![Recall@10 versus serialized bits per original dimension for TieredQ, RaBitQ and Qdrant TQ+ across six datasets](benchmark/results/issue4-current-20261105/recall-storage.png)
+![Recall@10 versus index size in bits per original dimension for TieredQ, RaBitQ and Qdrant TQ+ on SIFT, GloVe, Landmark-Nomic, DBpedia-Gemini, DBpedia-OpenAI and MS MARCO](benchmark/results/recall-storage-20261226/recall-storage.png)
+
+Means over three seeds; the dotted line marks 0.95 recall. [Data and method](benchmark/results/recall-storage-20261226/README.md)
 
 ### Build time at equal recall
 

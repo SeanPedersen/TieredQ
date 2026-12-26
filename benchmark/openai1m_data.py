@@ -16,7 +16,7 @@ SAMPLED_ROWS = 101_000
 
 
 def digest(array):
-    return hashlib.sha256(array.tobytes()).hexdigest()
+    return hashlib.sha256(np.ascontiguousarray(array)).hexdigest()
 
 
 def query_row_ids(rows, query_count):

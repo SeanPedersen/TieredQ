@@ -1,0 +1,22 @@
+{
+  "sift": {
+    "base": "ac8e11ed111b09e882bcf0ef1a77ebdd36c89f495bce8fd596603f69c35148e6",
+    "queries": "bd4faea0cbb6d80054ef3b7554cef8298001ee9c15ce798352b86bc1a206d598"
+  },
+  "glove1m": {
+    "base": "7b0329c856ff4928b9059284cafec636a1c3978502617877754eb11bf9597bfd",
+    "queries": "39bbfe76c243fb3628e3fd002feaea49cd547416ac9474d476e1a3eb293a78d2"
+  },
+  "gemini": {
+    "base": "89744af8576116555f3e8ac384b1d318c5f3da192ebd193a76f03606b007fa1a",
+    "queries": "fa594bfbaebf5a68681f42b8570c6908df94db48f114e117e6e6185eda49d6b9"
+  },
+  "openai1m": {
+    "base": "c0cb448ee4bf4d43531081fa42350420c5c1c2f2e4f6309e0a32e1fd33af2472",
+    "queries": "59f90bed24086c0a74d4d80a626a8945e6718ab373807063b089d4a4477ef1cd"
+  },
+  "msmarco1m": {
+    "base": "1b146689d3c1662d076ec6c3ae636014d57774f8749789cba95fd00f8ea52a80",
+    "queries": "520416980a3713e1560de172b98b66126b649ff72c727adfc1200ca7ed11597a"
+  }
+}

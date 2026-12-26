@@ -42,6 +42,10 @@ The <1h acceptance bound requires a measured full run; smoke results cannot esta
 - OpenAI3-1536 1M (`openai1m`, [openai1m_data.py](openai1m_data.py)): the same 1,000 held-out
   queries (bit-identical) against all 999,000 other rows of that dataset, in source order. The
   float64 column streams in Arrow chunks into normalized float32; the 6.1 GB cache needs that much RAM per process.
+- GloVe-200 1M (`glove1m`, [glove1m_data.py](glove1m_data.py)): the 100K subset extended to 1M rows from the same
+  seed-42 stream, same queries.
+- Landmark-Nomic-768 (`landmark`, [landmark_data.py](landmark_data.py)): all 760,757 rows and 1,000 queries of the VIBE
+  file, cosine; recomputed truth must agree with the supplied neighbors.
 - MS MARCO-1M (`msmarco1m` / `msmarco1m-doc`, [msmarco1m_data.py](msmarco1m_data.py)): Cohere embed-english-v3.0
   passages with real dev questions or held-out passages as queries on one base (#22).
   `python msmarco1m_data.py train-queries DATA OUT` exports a seed-42 sample of 20,000 train questions (disjoint from
@@ -140,6 +144,12 @@ FP32 arrays and transient query/top-k scratch. This conservative TieredQ measure
 and serialized RaBitQ measure are not process RSS; allocator bookkeeping is excluded.
 Per-row native representations are fixed-stride for each built configuration, so
 mean and p95 code bits per vector coincide; shared overhead is amortized over N.
+
+### Recall versus index size
+
+`experiments/recall_storage/` measures recall and saved size only, on a fixed budget grid, and draws the README plot.
+It needs one process and one CSV per dataset, so datasets and seeds can run on separate machines. Latest results:
+[`results/recall-storage-20261226`](results/recall-storage-20261226/README.md).
 
 ### Separate disk and RAM
 

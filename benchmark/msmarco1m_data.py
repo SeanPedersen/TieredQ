@@ -28,7 +28,7 @@ TRUTH_BASE_CHUNK = 65_536
 
 
 def digest(array):
-    return hashlib.sha256(np.ascontiguousarray(array).tobytes()).hexdigest()
+    return hashlib.sha256(np.ascontiguousarray(array)).hexdigest()
 
 
 def fetch(root, path):
