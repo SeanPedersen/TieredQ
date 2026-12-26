@@ -1,10 +1,11 @@
 // Exact codec rows of documents held in fast storage (#23): fast layouts keep codes only in their scan layout - nibble
-// lookup groups (narrow models), packed code words (wide tiers) or int8 levels (NEON) - and each is
+// lookup groups or signed int8 levels - and each is
 // inverted here, for IVF list recovery and for TieredQFastBlocks::unpack.
 #pragma once
 #include "tieredq/tieredq.h"
 #include "tieredq_fast_storage.h"
 #include <array>
+#include <climits>
 #include <numeric>
 
 namespace tq::tieredq_detail {
@@ -24,12 +25,6 @@ inline void write_metadata(const FastScanCache& cache,size_t doc,size_t code_byt
     store(layout.factor_offset(),cache.factor[doc]);
     store(layout.correction_offset(),cache.correction[doc]);
   }
-}
-
-inline void read_code_words(const FastScanCache& cache,size_t doc,size_t code_bytes,uint8_t* row) {
-  const size_t words=cache.code_words(),stored=std::min(code_bytes,words*fast_code_word_bytes);
-  for (size_t byte=0;byte<stored;++byte)
-    row[byte]=std::bit_cast<uint8_t>(cache.levels[fast_code_word_position(words,doc,byte/fast_code_word_bytes)+byte%fast_code_word_bytes]);
 }
 
 // Nibble-lookup decoding flattened once per call: each group's slots as (rank, nibble shift, mask, part shift), then
@@ -163,7 +158,7 @@ class FastRowReader {
                 const std::vector<TieredQTier>& tiers,size_t ranks,size_t code_bytes,size_t stride)
       : tiers_(tiers),ranks_(ranks),code_bytes_(code_bytes),stride_(stride) {
     if (geometry.lookup) fast_rows::build_lookup_program(*geometry.lookup,ranks,program_);
-    else if (!geometry.code_lookup()) inverse_=fast_rows::level_inverse(geometry,levels,tiers);
+    else inverse_=fast_rows::level_inverse(geometry,levels,tiers);
   }
   FastRowReader(const FastRowReader&)=delete;
   FastRowReader& operator=(const FastRowReader&)=delete;
@@ -196,8 +191,6 @@ class FastRowReader {
         }
       }
       for (size_t i=0;i<count;++i) read_lookup_codes(program_,gathered.data()+i,count,packed,rows+i*stride_);
-    } else if (cache.code_lookup()) {
-      for (size_t i=0;i<count;++i) read_code_words(cache,docs[i],code_bytes_,rows+i*stride_);
     } else {
       for (size_t i=0;i<count;++i) read_level_codes(cache,tiers_,inverse_,docs[i],rows+i*stride_);
     }

@@ -20,8 +20,8 @@ void require(bool condition, const char* message) { if (!condition) throw std::r
 constexpr uint32_t dimensions = 64, centroids = 8;
 constexpr size_t training_rows = 512;
 constexpr size_t counts[] = {1, 17, 100, 256, 300, 513};
-// Candidate formats: levels (x86 / ARM ranges), packed code words and nibble lookups (see tieredq_blocks.cpp).
-constexpr uint32_t candidate_formats[] = {63u << 8 | 1, 127u << 8 | 1, 0u << 8 | 1, 2u};
+// Candidate formats: levels (x86 / ARM ranges), nibble lookups (see tieredq_blocks.cpp).
+constexpr uint32_t candidate_formats[] = {63u << 8 | 1, 127u << 8 | 1, 2u};
 
 std::vector<float> normal_rows(size_t rows, uint32_t seed) {
   std::mt19937 random(seed); std::normal_distribution<float> normal;
@@ -118,7 +118,7 @@ void check_block_ivf_parity(tq::TieredQMetric metric, const std::vector<float>& 
                            const std::vector<float>& query) {
   constexpr size_t live = 200;
   auto config = tq::TieredQConfig::target_code_bits(dimensions, dimensions * 2);
-  config.num_centroids = centroids; config.fine_tiers = false; config.metric = metric;
+  config.num_centroids = centroids; config.fine_tiers = false; config.max_scan_bits = 4; config.metric = metric;
   const auto codec = tq::TieredQ::train(config, training.data(), training_rows);
   tq::TieredQIVFIndex ivf(codec, 1);
   std::vector<float> center(dimensions, 0.0f);
@@ -181,15 +181,63 @@ void check_format(const tq::TieredQ& codec, const tq::TieredQFastBlocks& blocks,
     }
   }
 }
+
+void check_wide_blocks(const tq::TieredQ& model, const std::vector<float>& data, const std::vector<float>& query) {
+  constexpr size_t count = 17;
+  const tq::TieredQFastBlocks blocks(model);
+  require(blocks.format() == 2 && blocks.fine_bytes() > 0, "wide blocks need lookup and fine rows");
+  require(model.coded_dimensions() >= blocks.codec().coded_dimensions(), "prefix gained dimensions");
+  for (const auto& tier : blocks.codec().tiers()) require(tier.bits <= 4, "prefix exceeds a nibble");
+  const auto encoded = model.encode(data.data(), count);
+  const size_t stride = blocks.codec().bytes_per_vector(), suffix = blocks.fine_bytes();
+  std::vector<uint8_t> prefix(count * stride), fine(count * suffix + blocks.fine_read_slack);
+  blocks.split(encoded.data(), count, prefix.data(), fine.data());
+  std::vector<uint8_t> packed(blocks.block_bytes(count)), written(packed.size());
+  blocks.pack(prefix.data(), count, packed.data());
+  for (size_t i = 0; i < count; ++i)
+    blocks.write_row(written.data(), count, i, prefix.data() + i * stride);
+  require(written == packed, "wide slot writes differ from pack");
+  std::vector<uint32_t> ids(count);
+  std::iota(ids.begin(), ids.end(), 0u);
+  std::vector<uint8_t> selected(count * stride + blocks.fine_read_slack), joined(encoded.size());
+  blocks.rows(written.data(), count, ids.data(), count, selected.data());
+  blocks.join(selected.data(), fine.data(), count, joined.data());
+  require(joined == encoded, "wide rows lost prefix or suffix bits");
+  const auto weights = model.query_weights(query.data());
+  std::vector<float> scores(count), exact(count);
+  blocks.scanner(weights).score(packed.data(), count, scores.data());
+  std::vector<const uint8_t*> prefixes(count), suffixes(count);
+  for (size_t i = 0; i < count; ++i) {
+    require(std::isfinite(scores[i]), "nonfinite prefix score");
+    prefixes[i] = selected.data() + i * stride;
+    suffixes[i] = fine.data() + i * suffix;
+  }
+  blocks.score_fine(weights, prefixes.data(), suffixes.data(), count, scores.data());
+  model.score(encoded.data(), count, model.query(query.data()), exact.data());
+  for (size_t i = 0; i < count; ++i)
+    require(std::fabs(scores[i] - exact[i]) <= 1e-4f * (1 + std::fabs(exact[i])), "wide fine score differs");
+}
 }  // namespace
 
 void tieredq_blocks_tests() {
   const auto training = normal_rows(training_rows, 3), data = normal_rows(counts[std::size(counts) - 1], 5), query = normal_rows(1, 7);
-  for (uint32_t bits_per_dim : {1u, 2u, 4u}) {
+  for (uint32_t bits_per_dim : {1u, 2u, 4u, 6u}) {
     auto config = tq::TieredQConfig::target_code_bits(dimensions, dimensions * bits_per_dim);
     config.num_centroids = centroids; config.fine_tiers = false;
+    if (bits_per_dim <= 4) config.max_scan_bits = 4;
     const auto codec = tq::TieredQ::train(config, training.data(), training_rows);
     const tq::TieredQFastBlocks native(codec);
+    bool rejected_legacy = false;
+    try { const tq::TieredQFastBlocks legacy(codec, 1u); }
+    catch (const std::runtime_error& e) {
+      rejected_legacy = std::string(e.what()).ends_with("does not fit this model");
+    }
+    require(rejected_legacy, "zero-range level format accepted");
+    if (bits_per_dim == 6) {
+      check_wide_blocks(codec, data, query);
+      continue;
+    }
+    require(native.format() == 2 && !native.fine_bytes(), "narrow model did not use direct lookup");
     check_format(codec, native, data, query, true);
     check_partial_blocks(codec, native, data, query);
     check_reset(codec, native, data, query);
@@ -203,7 +251,9 @@ void tieredq_blocks_tests() {
         check_partial_blocks(codec, portable, data, query);
         check_reset(codec, portable, data, query);
       }
-      catch (const std::runtime_error& e) { if (!std::string(e.what()).ends_with("does not fit this model") && !std::string(e.what()).ends_with("identify this model's codes")) throw; }
+      catch (const std::runtime_error& e) {
+        if (bits_per_dim == 1 || !std::string(e.what()).ends_with("identify this model's codes")) throw;
+      }
     }
   }
   for (auto metric : {tq::TieredQMetric::inner_product, tq::TieredQMetric::cosine, tq::TieredQMetric::l2})

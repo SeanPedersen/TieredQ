@@ -30,7 +30,7 @@ class FastTileWriter {
   FastTileWriter(std::shared_ptr<const FastScanCache> geometry_storage,const std::vector<std::vector<float>>& books,
                  const std::vector<TieredQTier>& tiers,size_t code_bytes,size_t centroids)
       : storage_(std::move(geometry_storage)),geometry_(*storage_),tiers_(tiers),code_bytes_(code_bytes),centroids_(centroids) {
-    if (geometry_.lookup || geometry_.code_lookup()) return;
+    if (geometry_.lookup) return;
     // The quantization build_fast_scan_cache applies to each tier's codebook.
     levels_.resize(tiers.size());
     for (size_t ti=0;ti<tiers.size();++ti) {
@@ -78,10 +78,6 @@ class FastTileWriter {
       return {block*pairs*lookup_block_docs+slot%lookup_block_docs,
               block==placement.tail_block ? placement.tail_docs : lookup_block_docs,1,pairs};
     }
-    if (geometry_.code_lookup()) {
-      const size_t words=geometry_.code_words();
-      return {fast_code_word_position(words,slot,0),fast_scan_group_bytes,fast_code_word_bytes,words};
-    }
     return {fast_level_position(geometry_.groups,slot,0),fast_scan_group_bytes,fast_scan_coordinates_per_group,geometry_.groups};
   }
 
@@ -93,7 +89,6 @@ class FastTileWriter {
     block[placement.padded*2*sizeof(uint16_t)+slot]=row[code_bytes_];
     uint8_t* codes=block+placement.code_offset;
     if (geometry_.lookup) write_lookup(codes,placement,slot,row);
-    else if (geometry_.code_lookup()) write_code_words(codes,slot,row);
     else write_levels(codes,slot,row);
   }
 
@@ -112,15 +107,6 @@ class FastTileWriter {
       const size_t shift=g%lookup_pair_groups*lookup_code_bits;
       uint8_t& pair=first[g/lookup_pair_groups*stride];
       pair=uint8_t((pair&~((lookup_table_entries-1)<<shift))|(code<<shift));
-    }
-  }
-  // store_code_row's bytes: the packed row with bits past code_bits cleared.
-  void write_code_words(uint8_t* codes,size_t slot,const uint8_t* row) const {
-    const size_t words=geometry_.code_words(),code_bits=geometry_.code_bits;
-    for (size_t byte=0;byte<words*fast_code_word_bytes;++byte) {
-      const size_t bit=byte*CHAR_BIT;
-      const uint8_t value=bit<code_bits ? uint8_t(row[byte]&((1u<<std::min<size_t>(CHAR_BIT,code_bits-bit))-1)) : 0;
-      codes[fast_code_word_position(words,slot,byte/fast_code_word_bytes)+byte%fast_code_word_bytes]=value;
     }
   }
   void write_levels(uint8_t* codes,size_t slot,const uint8_t* row) const {

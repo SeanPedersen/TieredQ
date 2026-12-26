@@ -12,7 +12,6 @@
 #define TQ_X86 1
 #include "tieredq_scan_int8_avx512.h"
 #include "tieredq_scan_int8_avx2.h"
-#include "tieredq_range_checkpoint_avx512.h"
 #include "tieredq_lookup_range_avx512.h"
 #include "tieredq_lookup_range_avx2.h"
 #endif
@@ -64,11 +63,7 @@ auto fast_search_queries(const FastScanCache& cache,const TieredQ& codec,const f
           const auto outputs=project_fast_queries(cache.lookup->projection,first,count,FastQueryBasis::from(codec));
           for (size_t row=0;row<count;++row) out[row].lookup=fast_lookup_query(*cache.lookup,outputs[row]);
         });
-  if (!cache.code_lookup()) return prepare_search_queries(queries,rows,codec.model_dimensions(),prepare);
-  auto weights=codec.model_query_weights(queries,rows);
-  std::vector<Prepared> prepared(rows);
-  for (size_t row=0;row<rows;++row) prepared[row].codes=std::move(weights[row]);
-  return prepared;
+  return prepare_search_queries(queries,rows,codec.model_dimensions(),prepare);
 }
 
 // Query-to-centroid scores of a prepared query, whichever representation its backend filled.
@@ -76,8 +71,7 @@ template<class Prepared>
 const std::vector<float>& prepared_centroid_scores(const Prepared& query) {
   if constexpr (requires { query.lookup.centroid_scores; })
     if (!query.lookup.centroid_scores.empty()) return query.lookup.centroid_scores;
-  if (!query.centroid_scores.empty()) return query.centroid_scores;
-  return query.codes.centroid_scores;
+  return query.centroid_scores;
 }
 
 // Whether this backend has a pruned nibble-table scan and the prefix leaves a suffix (see lookup_prefix_sections).
@@ -117,7 +111,7 @@ void with_fast_scan(const FastScanCache& cache,const TieredQ& codec,const float*
       scan_fast_neon_tile_cid(cache,prepared,count,first,documents,scores,stride,fixed_cid);
     };
     run(fast_search_queries(cache,codec,queries,rows,prepare,from_weights,weights),
-        cache.code_lookup() ? fast_code_query_group : fast_scan_query_tile_neon,scan);
+        fast_scan_query_tile_neon,scan);
     return;
   }
 #endif
@@ -130,8 +124,7 @@ void with_fast_scan(const FastScanCache& cache,const TieredQ& codec,const float*
       if (backend==FastScanBackend::avx512) scan_fast_avx512_tile_cid(cache,prepared,count,first,documents,scores,stride,fixed_cid);
       else scan_fast_avx2_tile_cid(cache,prepared,count,first,documents,scores,stride,fixed_cid);
     };
-    const size_t query_tile=cache.code_lookup() ? fast_code_query_group :
-        backend==FastScanBackend::avx512 ? fast_scan_query_tile_x86 : fast_scan_query_tile_avx2;
+    const size_t query_tile=backend==FastScanBackend::avx512 ? fast_scan_query_tile_x86 : fast_scan_query_tile_avx2;
     run(fast_search_queries(cache,codec,queries,rows,prepare,from_weights,weights),query_tile,scan);
     return;
   }

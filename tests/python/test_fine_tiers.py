@@ -57,21 +57,18 @@ def test_full_mode_ignores_fine_tiers():
     assert index.fast_prefix_bits == 0
 
 
-def test_exact_fast_scores_use_lloyd_max_fine_tiers(tmp_path):
+def test_wide_default_and_full_cache():
+    bits = BITS_PER_DIM * DIMENSIONS
+    with pytest.raises(TypeError):
+        TieredQIndex(DIMENSIONS, bits, exact_fast_scores=True)
     vectors, queries = steep_rows(ROWS, 26), steep_rows(QUERIES, 27)
-    exact = TieredQIndex(DIMENSIONS, BITS_PER_DIM * DIMENSIONS, exact_fast_scores=True)
-    plain = TieredQIndex(DIMENSIONS, BITS_PER_DIM * DIMENSIONS, exact_fast_scores=True, fine_tiers=False)
-    exact.add(vectors)
-    plain.add(vectors)
-    assert exact.fast_prefix_bits == LLOYD_MAX_PREFIX_BITS and plain.fast_prefix_bits == 0
-    scores, ids = exact.search(queries, K)
-    for row, query in enumerate(queries):
-        single_scores, single_ids = exact.search(query[None, :], K)
-        np.testing.assert_array_equal(single_ids[0], ids[row])
-        np.testing.assert_array_equal(single_scores[0], scores[row])
-    path = str(tmp_path / "exact-fine.tq")
-    exact.save(path)
-    loaded = TieredQIndex.load(path)
-    assert loaded.fast_prefix_bits == LLOYD_MAX_PREFIX_BITS
-    for actual, reference in zip(loaded.search(queries, K), (scores, ids)):
-        np.testing.assert_array_equal(actual, reference)
+    for mode in ("fast", "full"):
+        index = TieredQIndex(DIMENSIONS, bits) if mode == "fast" else TieredQIndex(DIMENSIONS, bits, mode=mode)
+        index.add(vectors)
+        index.build_fast_scan()
+        scores, ids = index.search_fast(queries, K)
+        assert ids.shape == (QUERIES, K) and np.isfinite(scores).all()
+        for row, query in enumerate(queries):
+            single_scores, single_ids = index.search_fast(query, K)
+            np.testing.assert_array_equal(single_ids, ids[row])
+            np.testing.assert_array_equal(single_scores, scores[row])

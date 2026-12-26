@@ -73,15 +73,13 @@ template<class Reader> void TieredQIndex::read_fast_payload(Reader& reader,size_
   }
   const TieredQ& codec=scan_codec();
   const uint32_t kind=reader.u32(),level_max=reader.u32();
-  const bool byte_codes=kind==fast_byte_code_kind;
-  const bool code_lookup=byte_codes || kind==fast_packed_code_kind;
-  if (kind!=fast_lookup_kind && kind!=fast_levels_kind && !code_lookup) bad("invalid fast payload kind");
+  if (kind==fast_byte_code_kind || kind==fast_packed_code_kind) bad("unsupported legacy packed/byte fast payload");
+  if (kind!=fast_lookup_kind && kind!=fast_levels_kind) bad("invalid fast payload kind");
   const bool lookup=kind==fast_lookup_kind;
   if ((lookup && (level_max || !fast_lookup_supported(codec.tiers_))) ||
-      (code_lookup && level_max!=fast_code_lookup_levels) ||
-      (!lookup && !code_lookup && level_max!=x86_fast_level_max && level_max!=arm_fast_level_max)) bad("invalid fast level configuration");
+      (!lookup && level_max!=x86_fast_level_max && level_max!=arm_fast_level_max)) bad("invalid fast level configuration");
   auto storage=make_fast_storage(nullptr,0,lookup,int(level_max),compact_meta);
-  read_fast_storage(reader,*storage,rows,codec.config().num_centroids,byte_codes,implicit_centroid,compact_meta);
+  read_fast_storage(reader,*storage,rows,codec.config().num_centroids,implicit_centroid,compact_meta);
   if (fine_tiers_ && !external_fine_) {
     // Room for the read slack up front, so appending it does not reallocate (a transient copy of every fine row).
     fine_.reserve(product(rows,fine_tiers_->fine_bytes)+fine_read_slack);

@@ -43,7 +43,7 @@ TieredQIVFIndex built(const TieredQ& codec,const std::vector<float>& data) {
   return index;
 }
 
-// Narrow, additive and wide models cover the nibble lookup (with split codes) and the packed code-word layouts.
+// Narrow and additive models scan lookup rows directly. Wide models rejoin lookup prefixes and fine rows.
 void document_rows_test(uint32_t code_bits,TieredQIndexMode mode) {
   const auto data=clustered_rows(rows,seed);
   const auto codec=train(data,code_bits,TieredQMetric::inner_product,mode);

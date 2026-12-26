@@ -3,7 +3,6 @@
 #pragma once
 #include "tieredq_scan_int8.h"
 #include "tieredq_fast_dispatch.h"
-#include "tieredq_scan_codes_neon.h"
 #include "tieredq_scan_lookup_neon.h"
 #include <arm_neon.h>
 #include <omp.h>
@@ -17,7 +16,6 @@
 namespace tq::tieredq_detail {
 inline bool fast_scan_available() { return native_fast_scan_available(); }
 struct FastScanQuery {
-  TieredQQuery codes;
   FastScanLookupQuery lookup;
   std::vector<int8x16_t> qvecs;
   std::vector<float> centroid_scores, correction_weights;
@@ -27,7 +25,6 @@ struct FastScanQuery {
 inline FastScanQuery fast_scan_query(const FastScanCache& cache, const TieredQQuery& q) {
   if (q.weights.size() != cache.dimensions)
     throw std::runtime_error("TieredQ: int8 query weight shape mismatch");
-  if (cache.code_lookup()) { FastScanQuery prepared; prepared.codes=q; return prepared; }
   float peak = 0;
   for (size_t r=0; r<cache.dimensions; ++r) {
     const size_t ti = cache.tier_of[r];
@@ -177,11 +174,6 @@ inline void scan_fast_neon_levels(const FastScanCache& cache,const FastScanQuery
 }
 inline void scan_fast_neon_tile_cid(const FastScanCache& cache,const FastScanQuery* queries,
     size_t query_count,size_t first,size_t count,float* scores,size_t stride,int fixed_cid) {
-  if (cache.code_lookup()) {
-    scan_codes_neon_tile(cache,query_count,first,count,scores,stride,
-        [&](size_t row)->const TieredQQuery& {return queries[row].codes;},fixed_cid);
-    return;
-  }
   if (cache.lookup) {
     scan_lookup_query_group(query_count,first,count,scores,stride,[&](size_t row,size_t begin,size_t documents,float* out) {
       scan_fast_lookup_neon_range_cid(cache,queries[row].lookup,begin,documents,out,fixed_cid);

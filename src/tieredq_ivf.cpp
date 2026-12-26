@@ -726,14 +726,6 @@ void TieredQIVFIndex::search_rows(const float* queries,const TieredQQuery* weigh
     }
     documents_.finish_scores(queries+row*d,scores+row*found,hits.size());
   };
-#ifdef TQ_X86
-  const size_t code_prefix_tiers=pruning.prefix_tiers==TieredQPruning::automatic_prefix ?
-      tieredq_detail::fast_range_prefix_tiers : pruning.prefix_tiers;
-  const bool range=tieredq_detail::fast_scan_backend(cache)==tieredq_detail::FastScanBackend::avx512 &&
-      tieredq_detail::fast_range_checkpoint_supported(cache,scan_model.tiers(),code_prefix_tiers);
-  const size_t prefix_rank=range ? scan_model.tiers()[code_prefix_tiers].start : 0;
-  const auto segments=range ? tieredq_detail::code_table_segments(cache) : std::vector<tieredq_detail::CodeTableSegment>();
-#endif
   const bool lookup_range=tieredq_detail::lookup_range_scan_supported(cache,scan_model.tiers(),pruning.prefix_tiers,
       pruning.confidence);
   tieredq_detail::with_fast_scan(cache,scan_model,model_queries,rows,[&](const auto& prepared,size_t,auto scan) {
@@ -775,24 +767,6 @@ void TieredQIVFIndex::search_rows(const float* queries,const TieredQQuery* weigh
           }
         };
         bool scanned=false;
-#ifdef TQ_X86
-        // Range checkpoint: documents whose prefix score bound cannot reach the threshold skip their suffix tiers
-        // and score -inf; every other score is exact, so with the exact bound hits equal the unpruned scan.
-        if constexpr (requires { prepared[row].codes.weights; }) if (range) {
-          const auto& query=prepared[row].codes;
-          // Bind inside the OpenMP region so Clang can capture this in the nested scan lambda.
-          const auto& query_segments=segments;
-          const tieredq_detail::CentroidTiles centroids(cache,1,[&](size_t)->const TieredQQuery& { return query; });
-          tieredq_detail::FastRangeCheckpoint checkpoint{prefix_rank,tieredq_detail::prepare_fast_range_bounds(cache,scan_model.tiers(),
-              query,code_prefix_tiers,pruning.confidence),0};
-          scan_lists([&](size_t first,size_t documents,float* out,float threshold,int fixed_cid) {
-            checkpoint.threshold=threshold;
-            tieredq_detail::scan_range_code_blocks_avx512(cache,query_segments,query.weights.data(),centroids.scores(0),
-                centroids.corrections(0),first,documents,out,checkpoint,fixed_cid);
-          });
-          scanned=true;
-        }
-#endif
         // The same checkpoint on nibble byte tables: rejected chunks score -inf, the rest equal the unpruned scan.
         if constexpr (requires { prepared[row].lookup.tables; }) if (lookup_range) {
           const auto& query=prepared[row].lookup;

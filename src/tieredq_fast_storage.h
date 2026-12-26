@@ -1,9 +1,7 @@
 // Fast-only representation ownership, transactional append and versioned cache persistence.
-// Code-lookup caches persist packed code rows; legacy byte-per-coordinate payloads are repacked on load.
 #pragma once
 #include "tieredq_io.h"
 #include "tieredq_scan_lookup_x86.h"
-#include <climits>
 
 namespace tq::tieredq_detail {
 // Version 3 payloads (#26) hold fine-tier indexes: version 2's prefix storage, then every document's fine bits.
@@ -21,9 +19,7 @@ inline size_t fast_storage_bytes(const FastScanCache& cache) {
       cache.factor_q.capacity()+cache.correction_q.capacity()+
       (cache.f_lo.capacity()+cache.f_step.capacity()+cache.c_lo.capacity()+cache.c_step.capacity())*sizeof(float)+
       cache.cal_seen.capacity()+cache.centroid.capacity()+(cache.lookup ? cache.lookup->allocated_bytes() : 0);
-  bytes+=cache.code_offset.capacity()*sizeof(uint32_t)+cache.level_scale.capacity()*sizeof(float)+cache.tier_of.capacity();
-  bytes+=cache.codebooks.capacity()*sizeof(std::vector<float>);
-  for (const auto& book:cache.codebooks) bytes+=book.capacity()*sizeof(float);
+  bytes+=cache.level_scale.capacity()*sizeof(float)+cache.tier_of.capacity();
   return bytes;
 }
 inline size_t fast_vector_bytes(const FastScanCache& cache) {
@@ -54,7 +50,7 @@ inline void append_fast_rows(FastScanCache& cache,const std::vector<std::vector<
   const size_t blocks=(total+block_docs-1)/block_docs,padded=blocks*block_docs;
   const Layout layout{code_bytes};
   std::vector<std::vector<int8_t>> levels(tiers.size());
-  if (!cache.lookup && !cache.code_lookup()) for (size_t ti=0;ti<tiers.size();++ti) {
+  if (!cache.lookup) for (size_t ti=0;ti<tiers.size();++ti) {
     const auto& book=books[tiers[ti].bits]; levels[ti].resize(book.size());
     for (size_t code=0;code<book.size();++code)
       levels[ti][code]=int8_t(std::clamp<long>(std::lround(book[code]/cache.level_scale[ti]),-cache.level_max,cache.level_max));
@@ -104,17 +100,6 @@ inline void append_fast_rows(FastScanCache& cache,const std::vector<std::vector<
   }
   if (cache.lookup) {
     pack_lookup_rows(*cache.lookup, rows, stride, base_doc, count);
-  } else if (cache.code_lookup()) {
-    const size_t lead = (base_doc % fast_scan_block_docs) ? std::min(count, fast_scan_block_docs - (base_doc % fast_scan_block_docs)) : 0;
-    for (size_t i = 0; i < lead; ++i) store_code_row(cache, base_doc + i, rows + i * stride);
-    const size_t rest = count - lead;
-    const size_t nblk = (rest + fast_scan_block_docs - 1) / fast_scan_block_docs;
-#pragma omp parallel for schedule(static) if(nblk > 1 && !omp_in_parallel())
-    for (size_t b = 0; b < nblk; ++b) {
-      const size_t i0 = lead + b * fast_scan_block_docs;
-      const size_t n = std::min(fast_scan_block_docs, rest - b * fast_scan_block_docs);
-      for (size_t j = 0; j < n; ++j) store_code_row(cache, base_doc + i0 + j, rows + (i0 + j) * stride);
-    }
   } else {
     const size_t lead = (base_doc % fast_scan_block_docs) ? std::min(count, fast_scan_block_docs - (base_doc % fast_scan_block_docs)) : 0;
     auto write_levels = [&](size_t i) {
@@ -165,7 +150,7 @@ inline std::vector<uint8_t> serialize_fast_storage(const FastScanCache& cache,ui
       writer.data.push_back(width);
     }
   }
-  writer.u32(cache.lookup ? fast_lookup_kind : cache.code_lookup() ? fast_packed_code_kind : fast_levels_kind);
+  writer.u32(cache.lookup ? fast_lookup_kind : fast_levels_kind);
   writer.u32(cache.lookup ? 0 : uint32_t(cache.level_max));
   if (compact) {
     const uint32_t k=uint32_t(cache.f_lo.size());
@@ -185,30 +170,8 @@ inline std::vector<uint8_t> serialize_fast_storage(const FastScanCache& cache,ui
   if (cache.lookup) write_fast_bytes(writer,cache.lookup->codes); else write_fast_bytes(writer,cache.levels);
   return std::move(writer.data);
 }
-// Legacy payloads store one byte per coordinate in 4-coordinate groups; padding documents are dropped.
-inline void repack_byte_codes(FastScanCache& cache,const std::vector<int8_t>& bytes) {
-  std::vector<uint8_t> row((cache.code_bits+CHAR_BIT-1)/CHAR_BIT);
-  for (size_t doc=0;doc<cache.blocks*fast_scan_block_docs;++doc) {
-    std::fill(row.begin(),row.end(),0);
-    for (size_t rank=0;rank<cache.dimensions;++rank) {
-      const uint8_t code=uint8_t(bytes[fast_level_position(cache.groups,doc,rank)]);
-      const size_t width=fast_code_width(cache,rank);
-      if (code>>width) bad("invalid fast code");
-      write_code(row.data(),cache.code_offset[rank],unsigned(width),code);
-    }
-    if (doc<cache.count) store_code_row(cache,doc,row.data());
-  }
-}
-// Packed words hold no bits past code_bits, and padding documents are all zero.
-inline void validate_packed_codes(const FastScanCache& cache) {
-  for (size_t doc=0;doc<cache.blocks*fast_scan_block_docs;++doc) for (size_t word=0;word<cache.code_words();++word) {
-    const size_t used=doc<cache.count ? std::min(fast_code_word_bits,cache.code_bits-word*fast_code_word_bits) : 0;
-    const uint64_t allowed=(uint64_t(1)<<used)-1;
-    if (load_code_word(cache.levels.data()+fast_code_word_position(cache.code_words(),doc,word))&~allowed) bad("nonzero fast code padding");
-  }
-}
 // Parses directly into the cache; R is an in-memory Reader or a file StreamReader.
-template<class R> void read_fast_storage(R& reader,FastScanCache& cache,size_t count,size_t centroids,bool byte_codes=false,
+template<class R> void read_fast_storage(R& reader,FastScanCache& cache,size_t count,size_t centroids,
                                          bool implicit_centroid=false,bool compact_meta=false) {
   const size_t block_docs=cache.lookup ? lookup_block_docs : fast_scan_block_docs;
   cache.count=count;cache.blocks=(count+block_docs-1)/block_docs;
@@ -245,15 +208,9 @@ template<class R> void read_fast_storage(R& reader,FastScanCache& cache,size_t c
     cache.centroid={};
   }
   if (cache.lookup) read_fast_bytes(reader,cache.lookup->codes,product(product(cache.blocks,cache.lookup->pairs()),block_docs));
-  else if (byte_codes) {
-    std::vector<int8_t> bytes;
-    read_fast_bytes(reader,bytes,product(product(cache.blocks,cache.groups),fast_scan_group_bytes));
-    cache.levels.assign(product(cache.blocks,cache.level_block_bytes()),0);
-    repack_byte_codes(cache,bytes);
-  } else {
+  else {
     read_fast_bytes(reader,cache.levels,product(cache.blocks,cache.level_block_bytes()));
-    if (cache.code_lookup()) validate_packed_codes(cache);
-    else if (std::any_of(cache.levels.begin(),cache.levels.end(),[&](int value){return value<-cache.level_max || value>cache.level_max;})) bad("invalid fast level");
+    if (std::any_of(cache.levels.begin(),cache.levels.end(),[&](int value){return value<-cache.level_max || value>cache.level_max;})) bad("invalid fast level");
   }
 }
 } // namespace tq::tieredq_detail

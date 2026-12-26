@@ -166,15 +166,13 @@ struct FastFine {
     uint64_t realized=0;
     for (const auto& t:model_tiers) realized+=uint64_t(t.dimensions)*t.bits;
     if (target_prefix_bits>=realized) return {};
-    if (!target_prefix_bits) {
-    if (!config.fine_tiers || config.target_mode==TieredQIndexMode::full || has_query_decoder) return {};
-    if (model_tiers.empty() || sigma.size()<16 || config.code_bits<64) return {};
-    }
     const bool needs_lookup=!fast_lookup_supported(model_tiers);
     const uint32_t model_dims=uint32_t(config.dimensions+(config.metric==TieredQMetric::l2 ? 1 : 0));
-    // Already-nibble-scannable models only benefit from two-stage splitting once their code payload is wide enough
-    // (>= 512 bits and > 2 bits/dim) to outweigh Pass-2 rescoring and metadata epilogue overhead.
-    if (!target_prefix_bits && !needs_lookup && (config.code_bits<512u || config.code_bits<=2*model_dims)) return {};
+    if (!target_prefix_bits && !needs_lookup) {
+      if (!config.fine_tiers || config.target_mode==TieredQIndexMode::full || has_query_decoder) return {};
+      if (sigma.size()<16 || config.code_bits<64) return {};
+      if (config.code_bits<512u || config.code_bits<=2*model_dims) return {};
+    }
 
     const size_t ntiers=model_tiers.size();
     const double power=config.metric!=TieredQMetric::l2 && target_prefix_bits>=model_dims && target_prefix_bits ? 1.5 : 1.0;
@@ -207,7 +205,7 @@ struct FastFine {
     // - Steep spectra (DBPedia-1536, Landmark-768, SIFT-128) stop near 1.0-1.5 b/d;
     // - Flat spectra (GloVe-100) spread ~2.0 b/d across all coordinates.
     constexpr double target_residual=0.12;
-    const uint32_t total_bits=config.code_bits;
+    const uint32_t total_bits=uint32_t(realized);
     const uint32_t min_prefix_bits=std::min<uint32_t>(
         total_bits,std::max<uint32_t>(model_dims,std::min<uint32_t>(192u,total_bits*3/5)));
     const uint32_t hard_cap_bits=std::max<uint32_t>(min_prefix_bits,(total_bits*6)/10);
@@ -294,7 +292,11 @@ struct FastFine {
       if (used && used<realized) return p;
       return {};
     }
-    if (!used || used>=total_bits) return {};
+    if (needs_lookup && !used) {
+      p[0]=std::min<uint32_t>(lookup_code_bits,model_tiers[0].bits);
+      used=model_tiers[0].dimensions*p[0];
+    }
+    if (!used || used>=realized) return {};
     // Enforce contiguous leading active ranks (p_t > 0 must precede p_t == 0).
     bool seen_zero=false;
     for (size_t i=0;i<ntiers;++i) {

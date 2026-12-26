@@ -512,11 +512,6 @@ struct PreparedManifoldQuery {
   TieredQQuery fine_weights{};
 #ifdef TQ_X86
   tieredq_detail::FastScanQueryX86 x86{};
-  bool code_range = false;
-  size_t code_prefix_rank = 0;
-  std::vector<tieredq_detail::CodeTableSegment> code_segments;
-  tieredq_detail::FastRangeBounds code_bounds{};
-  std::vector<float> code_centers, code_corrections;
 #endif
 #ifdef TQ_NEON
   tieredq_detail::FastScanQuery neon{};
@@ -559,20 +554,6 @@ PreparedManifoldQuery prepare_manifold_query(uint32_t manifold_idx, const Tiered
       state.lookup_bounds = prepare_lookup_range_bounds(cache, scan_model.tiers(), state.x86.lookup,
                                                         pruning.prefix_tiers, pruning.confidence);
     }
-    const size_t code_prefix_tiers = pruning.prefix_tiers == TieredQPruning::automatic_prefix
-        ? fast_range_prefix_tiers : pruning.prefix_tiers;
-    if (state.backend == FastScanBackend::avx512 &&
-        fast_range_checkpoint_supported(cache, scan_model.tiers(), code_prefix_tiers)) {
-      state.code_range = true;
-      state.code_prefix_rank = scan_model.tiers()[code_prefix_tiers].start;
-      state.code_segments = code_table_segments(cache);
-      state.code_bounds = prepare_fast_range_bounds(cache, scan_model.tiers(), state.x86.codes,
-                                                    code_prefix_tiers, pruning.confidence);
-      const CentroidTiles tiles(cache, 1, [&](size_t) -> const TieredQQuery& { return state.x86.codes; });
-      const size_t k = state.x86.codes.centroid_scores.size();
-      state.code_centers.assign(tiles.scores(0), tiles.scores(0) + k * fast_code_query_tile_avx512);
-      state.code_corrections.assign(tiles.corrections(0), tiles.corrections(0) + k * fast_code_query_tile_avx512);
-    }
     return state;
   }
 #endif
@@ -610,13 +591,6 @@ void scan_manifold_chunk(const tieredq_detail::FastScanCache& cache, const Prepa
   using namespace tieredq_detail;
 #ifdef TQ_X86
   if (state.backend == FastScanBackend::avx512 || state.backend == FastScanBackend::avx2) {
-    if (state.code_range) {
-      const FastRangeCheckpoint checkpoint{state.code_prefix_rank, state.code_bounds, local_threshold};
-      scan_range_code_blocks_avx512(cache, state.code_segments, state.x86.codes.weights.data(),
-                                    state.code_centers.data(), state.code_corrections.data(),
-                                    first, documents, out, checkpoint, fixed_cid);
-      return;
-    }
     if (state.lookup_range) {
       scan_range_lookup(cache, state.x86.lookup, first, documents, out, {state.lookup_bounds, local_threshold}, fixed_cid);
       return;

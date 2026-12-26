@@ -1,7 +1,7 @@
 // Fast-scan blocks in caller-owned memory: the fast representation of a TieredQIndex for one run of documents,
 // serialized into a contiguous byte block that an engine stores (e.g. a DiskoVec extent on disk) and scans in place
 // with the fast kernels, without copying or converting it per scan.
-// - format() names the representation (nibble lookup, packed code words or int8 levels) chosen for the model and this
+// - format() names the representation (nibble lookup, int8 levels) chosen for the model and this
 //   CPU. Persist it and reopen stored blocks with TieredQFastBlocks(codec, format): a CPU without that format's native
 //   kernel scans it with the portable scorer, as cross-platform fast index loads do.
 // - Blocks start at any address; starts on `alignment` bytes keep vector loads within cache lines.
@@ -33,7 +33,7 @@ class TieredQFastBlocks {
   // The model the blocks were made for.
   const TieredQ& model() const { return model_; }
   // The model the blocks store and scan: model() itself, or its prefix view for a fine-tier model. Rows in and out of
-  // the blocks (pack, write_row, rows) and scanner weights are this codec's.
+  // the blocks (pack, write_row, rows) are this codec's.
   const TieredQ& codec() const { return codec_; }
   uint32_t format() const { return format_; }
   // Document alignment of the scan kernels' chunks on this CPU for this format: score_range starting on a multiple of
@@ -87,7 +87,7 @@ class TieredQFastBlocks {
   };
   // query: config().dimensions floats in input space (lifted to model space as TieredQ::query does).
   Scanner scanner(const float* query) const;
-  // From the query's codec().query_weights() prepared by the caller, who reuses them.
+  // Accepts codec().query_weights(query) or model().query_weights(query).
   Scanner scanner(const TieredQQuery& weights) const;
   // Prepares a scanner of these blocks for another query in place, keeping its scan view: a new scanner copies the
   // format's geometry (about 25 us at 1024 dimensions), so engines that scan many queries reuse scanners.
@@ -106,7 +106,7 @@ class TieredQFastBlocks {
   // Exact inverse of split.
   void join(const uint8_t* rows, const uint8_t* fine_rows, size_t count, uint8_t* model_rows) const;
   // Model-space scores of count documents from their codec() rows (e.g. rows()) and fine rows, as model().score of
-  // the joined rows estimates them; weights are the scan's own (codec().query_weights of the query). Each row needs
+  // the joined rows estimates them; use model().query_weights(query), also accepted by scanner and reset. Each row needs
   // fine_read_slack readable bytes past it. Throws for models without fine tiers.
   void score_fine(const TieredQQuery& weights, const uint8_t* const* rows, const uint8_t* const* fine_rows, size_t count,
                   float* scores) const;
@@ -114,7 +114,10 @@ class TieredQFastBlocks {
  private:
   static std::shared_ptr<const tieredq_detail::FastFine> make_fine(const TieredQ& model);
   Scanner make_scanner(const float* model_query, const TieredQQuery* weights) const;
-  void check_weights(const TieredQQuery& weights) const;
+  static std::shared_ptr<const tieredq_detail::FastScanCache> make_block_storage(
+      const TieredQ& codec, const std::shared_ptr<const tieredq_detail::FastFine>& fine,
+      const uint8_t* rows, size_t count, bool lookup, int level_max);
+  void check_weights(const TieredQQuery& weights, bool full = false) const;
   // query in model space: itself for inner product, otherwise lifted into `lifted`.
   const float* model_query(const float* query, std::vector<float>& lifted) const;
   static std::shared_ptr<const tieredq_detail::FastRowReader> make_reader(const TieredQ& codec,

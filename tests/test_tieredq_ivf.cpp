@@ -313,7 +313,15 @@ void padded_fixture_test() {
     index.search_batch(probes.data(),fixture_queries,fixture_k,fixture_nprobe,out.scores.data(),out.ids.data());
     return out;
   };
-  for (const std::string name:{"ip2","l2x6"}) {
+  {
+    bool rejected=false;
+    try { (void)TieredQIVFIndex::load((fixtures/"tieredq_ivf_padded_l2x6.tq").string()); }
+    catch (const std::runtime_error& e) {
+      rejected=std::string(e.what()).find("unsupported legacy packed/byte fast payload")!=std::string::npos;
+    }
+    require(rejected,"legacy packed-code padded IVF fixture was accepted");
+  }
+  for (const std::string name:{"ip2"}) {
     const auto loaded=TieredQIVFIndex::load((fixtures/("tieredq_ivf_padded_"+name+".tq")).string());
     std::vector<uint32_t> expected(fixture_queries*fixture_k); read("tieredq_ivf_padded_"+name+".ids",expected);
     const auto padded=search(loaded);

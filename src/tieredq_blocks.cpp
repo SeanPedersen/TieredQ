@@ -24,7 +24,7 @@ constexpr size_t read_slack = tieredq_detail::lookup_chunk_docs;
 
 size_t round_up(size_t value, size_t multiple) { return (value + multiple - 1) / multiple * multiple; }
 
-// Nibble lookups: the flag alone (their tables carry no level range); levels and code words: range << 8 | flag.
+// Nibble lookups use the flag alone. Levels use range << 8 | flag.
 uint32_t format_of(const FastScanCache& cache) {
   return cache.lookup ? lookup_format_flag : uint32_t(cache.level_max) << format_level_shift | levels_format_flag;
 }
@@ -153,20 +153,42 @@ std::shared_ptr<const tieredq_detail::FastTileWriter> TieredQFastBlocks::make_wr
       codec.config().num_centroids);
 }
 
+std::shared_ptr<const FastScanCache> TieredQFastBlocks::make_block_storage(
+    const TieredQ& codec, const std::shared_ptr<const tieredq_detail::FastFine>& fine,
+    const uint8_t* rows, size_t count, bool lookup, int level_max) {
+  using namespace tieredq_detail;
+  if (lookup) {
+    auto projection = build_fast_query_projection(codec.model_dimensions(), FastQueryBasis::from(codec), codec.mean_);
+    return build_fast_lookup_cache(codec.levels_, codec.tiers_, std::move(projection), count, codec.bytes_per_vector(),
+        codec.code_bytes(), codec.config().num_centroids, rows, false,
+        fine ? fine->prefix_books : std::vector<std::vector<float>>{});
+  }
+  return build_fast_scan_cache(codec.levels_, codec.tiers_, codec.coded_dimensions(), count, codec.bytes_per_vector(),
+      codec.code_bytes(), codec.config().num_centroids, level_max, rows, false);
+}
+
 std::shared_ptr<const tieredq_detail::FastFine> TieredQFastBlocks::make_fine(const TieredQ& model) {
-  if (!model.fast_prefix_bits()) return nullptr;
+  using tieredq_detail::FastFine;
+  const auto widths = FastFine::plan_split_prefix(model.tiers_, model.levels_, model.sigma_, model.config(),
+                                                  model.has_query_decoder());
+  if (widths.empty()) return nullptr;
   size_t fine_bytes = 0;
-  auto tiers = tieredq_detail::FastFine::layout(model.tiers_, model.fast_prefix_bits(), fine_bytes);
-  auto prefix = model.prefix_view(tieredq_detail::FastFine::prefix_tiers(tiers));
-  return std::make_shared<const tieredq_detail::FastFine>(
-      tieredq_detail::FastFine{std::move(prefix), std::move(tiers), fine_bytes, nullptr, {}, false});
+  auto tiers = FastFine::layout_per_tier(model.tiers_, widths, fine_bytes);
+  auto books = FastFine::build_prefix_books(tiers, model.levels_);
+  auto prefix = model.prefix_view(FastFine::prefix_tiers(tiers, true));
+  return std::make_shared<const FastFine>(
+      FastFine{std::move(prefix), std::move(tiers), fine_bytes, nullptr, std::move(books), true});
 }
 
 TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec)
     : model_(codec), fine_(make_fine(model_)), codec_(fine_ ? fine_->prefix : model_) {
   if (codec_.manifolds() > 1) bad("TieredQFastBlocks expects a single-manifold codec; pass codec.manifold(m) per manifold");
-  const TieredQIndex index(codec_, TieredQIndexMode::full);
-  empty_ = index.make_fast_storage(nullptr, 0, false);
+#ifdef TQ_NEON
+  constexpr int level_max = tieredq_detail::arm_fast_level_max;
+#else
+  constexpr int level_max = tieredq_detail::x86_fast_level_max;
+#endif
+  empty_ = make_block_storage(codec_, fine_, nullptr, 0, tieredq_detail::fast_lookup_supported(codec_.tiers_), level_max);
   format_ = format_of(*empty_);
   reader_ = make_reader(codec_, *empty_);
   writer_ = make_writer(codec_, empty_);
@@ -180,12 +202,10 @@ TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec, uint32_t format)
   const int level_max = int(format >> format_level_shift);
   if (!lookup && (format & format_flags) != levels_format_flag) bad("unknown fast block format");
   if (lookup ? !(fast_lookup_supported(codec_.tiers_) && level_max == 0) :
-      level_max == fast_code_lookup_levels ? !fast_code_lookup_supported(codec_.tiers_) :
       level_max != x86_fast_level_max && level_max != arm_fast_level_max)
     bad("fast block format does not fit this model");
-  const TieredQIndex index(codec_, TieredQIndexMode::full);
-  empty_ = index.make_fast_storage(nullptr, 0, lookup, lookup ? x86_fast_level_max : level_max, false);
-  if (!empty_->lookup && !empty_->code_lookup())
+  empty_ = make_block_storage(codec_, fine_, nullptr, 0, lookup, level_max);
+  if (!empty_->lookup)
     for (const auto& codes : fast_rows::level_inverse(*empty_, codec_.levels_, codec_.tiers_))
       for (int16_t code : codes) if (code == fast_rows::ambiguous_code) bad("fast block levels cannot identify this model's codes");
   reader_ = make_reader(codec_, *empty_);
@@ -212,7 +232,7 @@ size_t TieredQFastBlocks::range_alignment() const { return chunk_alignment(*empt
 size_t TieredQFastBlocks::fine_bytes() const { return fine_ ? fine_->fine_bytes : 0; }
 
 size_t TieredQFastBlocks::fine_candidates(size_t k) {
-  return tieredq_detail::fine_candidate_depth(k, std::numeric_limits<size_t>::max());
+  return std::max(tieredq_detail::split_min_candidates, k * tieredq_detail::split_candidates_per_k_multiplier);
 }
 
 void TieredQFastBlocks::split(const uint8_t* model_rows, size_t count, uint8_t* rows, uint8_t* fine_rows) const {
@@ -237,7 +257,7 @@ void TieredQFastBlocks::join(const uint8_t* rows, const uint8_t* fine_rows, size
 void TieredQFastBlocks::score_fine(const TieredQQuery& weights, const uint8_t* const* rows, const uint8_t* const* fine_rows,
                                    size_t count, float* scores) const {
   if (!fine_) bad("score_fine needs a fine-tier model");
-  check_weights(weights);
+  check_weights(weights, true);
   const tieredq_detail::Layout layout{codec_.code_bytes()};
   for (size_t i = 0; i < count; ++i) {
     const uint8_t* row = rows[i];
@@ -282,9 +302,7 @@ void TieredQFastBlocks::pack(const uint8_t* rows, size_t count, uint8_t* block) 
   std::memset(block, 0, s.total);
   if (!count) return;
   if (!rows) bad("null row buffer");
-  const TieredQIndex index(codec_, TieredQIndexMode::full);
-  const auto cache = index.make_fast_storage(rows, count, empty_->lookup != nullptr,
-                                             empty_->lookup ? tieredq_detail::x86_fast_level_max : empty_->level_max, false);
+  const auto cache = make_block_storage(codec_, fine_, rows, count, empty_->lookup != nullptr, empty_->level_max);
   std::memcpy(block, cache->factor.data(), s.padded * sizeof(uint16_t));
   std::memcpy(block + s.padded * sizeof(uint16_t), cache->correction.data(), s.padded * sizeof(uint16_t));
   std::memcpy(block + s.padded * 2 * sizeof(uint16_t), cache->centroid.data(), s.padded);
@@ -329,8 +347,10 @@ TieredQFastBlocks::Scanner TieredQFastBlocks::make_scanner(const float* model_qu
   return Scanner(std::move(impl));
 }
 
-void TieredQFastBlocks::check_weights(const TieredQQuery& weights) const {
-  if (weights.weights.size() != codec_.coded_dimensions() || weights.centroid_scores.size() != codec_.config().num_centroids)
+void TieredQFastBlocks::check_weights(const TieredQQuery& weights, bool full) const {
+  const size_t size = weights.weights.size();
+  if ((size != model_.coded_dimensions() && (full || size != codec_.coded_dimensions())) ||
+      weights.centroid_scores.size() != model_.config().num_centroids)
     bad("fast block query weights shape mismatch");
 }
 

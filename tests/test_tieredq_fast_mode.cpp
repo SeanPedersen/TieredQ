@@ -19,13 +19,18 @@ void ownership_test(uint32_t bits) {
   std::vector<float> training(training_rows*dimensions),data((rows+append_rows)*dimensions);
   for (auto& value:training) value=normal(random);
   for (auto& value:data) value=normal(random);
-  auto codec=tq::TieredQ::train({dimensions,bits,centroids,false},training.data(),training_rows);
+  tq::TieredQConfig config{dimensions,bits,centroids,false};
+  config.fine_tiers=false;
+  if (bits==48) config.target_mode=tq::TieredQIndexMode::full;
+  auto codec=tq::TieredQ::train(config,training.data(),training_rows);
   tq::TieredQIndex index(codec);
   try {
     tq::TieredQIndex invalid(codec,static_cast<tq::TieredQIndexMode>(255));
     throw std::runtime_error("invalid mode accepted");
   } catch (const std::invalid_argument&) {}
-  require(index.mode()==tq::TieredQIndexMode::fast && index.storage_bytes()==0,"empty fast-only storage is not empty");
+  require(index.mode()==tq::TieredQIndexMode::fast && index.payload_bytes()==0 &&
+          (bits>4*dimensions ? index.storage_bytes()<4096 : index.storage_bytes()==0),
+          "empty fast-only storage is not empty");
   const auto path=std::filesystem::temp_directory_path()/("tieredq-fast-only-"+std::to_string(getpid())+"-"+std::to_string(bits));
   index.save(path.string());
   auto empty=tq::TieredQIndex::load(path.string());
@@ -129,9 +134,10 @@ void chunked_add_test(uint32_t bits_per_dimension) {
   auto invalid=data;
   invalid[failing_row*dimensions]=std::nanf("");
   tq::TieredQIndex failed(codec);
+  const size_t empty_bytes=failed.storage_bytes();
   bool rejected=false;
   try { failed.add(invalid.data(),rows); } catch (const std::exception&) { rejected=true; }
-  require(rejected && failed.size()==0 && failed.storage_bytes()==0,"failed chunked add leaves rows behind");
+  require(rejected && failed.size()==0 && failed.storage_bytes()==empty_bytes,"failed chunked add leaves rows behind");
   failed.add(data.data(),rows);
   require(hits(failed)==actual,"index does not recover after a failed chunked add");
 }
@@ -169,7 +175,10 @@ void chunked_fast_fine_add_test() {
 }
 } // namespace
 void tieredq_fast_mode_tests() {
-  ownership_test(16);ownership_test(64);streamed_load_test();
+  ownership_test(16);
+  ownership_test(48);
+  ownership_test(64);
+  streamed_load_test();
   for (uint32_t bits:{1u,4u,6u}) chunked_add_test(bits);
   chunked_fast_fine_add_test();
 }

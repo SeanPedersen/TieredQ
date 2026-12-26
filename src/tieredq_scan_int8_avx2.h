@@ -1,12 +1,43 @@
 // AVX2 fast scans over the persisted lookup and int8-level layouts, with bounded tail stores.
 #pragma once
 #include "tieredq_scan_query_x86.h"
-#include "tieredq_scan_codes_x86.h"
 #include <immintrin.h>
 
 namespace tq::tieredq_detail {
 constexpr size_t fast_scan_avx2_lanes=8,fast_lookup_avx2_docs=32;
 constexpr size_t fast_scan_avx2_group_bytes=fast_scan_block_docs*sizeof(int32_t);
+
+__attribute__((target("avx2,f16c"),always_inline))
+inline __m256 gather_u8_f32_avx2(const float* table,const uint8_t* idx) {
+  return _mm256_set_ps(table[idx[7]],table[idx[6]],table[idx[5]],table[idx[4]],
+                       table[idx[3]],table[idx[2]],table[idx[1]],table[idx[0]]);
+}
+static_assert(sizeof(CompactCentroidMeta)==16 && alignof(CompactCentroidMeta)==16);
+// Loads 8 docs' folded CompactCentroidMeta via 8 aligned L1 loads + in-lane 4x4 transpose (no vgatherdps).
+__attribute__((target("avx2,f16c"),always_inline))
+inline void load_compact_meta8_avx2(const CompactCentroidMeta* meta,const uint8_t* cids,
+    __m256& v_cen,__m256& v_cw,__m256& v_flo,__m256& v_fstep) {
+  const __m256 a0=_mm256_insertf128_ps(_mm256_castps128_ps256(_mm_load_ps(&meta[cids[0]].cen)),
+                                       _mm_load_ps(&meta[cids[4]].cen),1);
+  const __m256 a1=_mm256_insertf128_ps(_mm256_castps128_ps256(_mm_load_ps(&meta[cids[1]].cen)),
+                                       _mm_load_ps(&meta[cids[5]].cen),1);
+  const __m256 a2=_mm256_insertf128_ps(_mm256_castps128_ps256(_mm_load_ps(&meta[cids[2]].cen)),
+                                       _mm_load_ps(&meta[cids[6]].cen),1);
+  const __m256 a3=_mm256_insertf128_ps(_mm256_castps128_ps256(_mm_load_ps(&meta[cids[3]].cen)),
+                                       _mm_load_ps(&meta[cids[7]].cen),1);
+  const __m256 t0=_mm256_unpacklo_ps(a0,a1);
+  const __m256 t1=_mm256_unpackhi_ps(a0,a1);
+  const __m256 t2=_mm256_unpacklo_ps(a2,a3);
+  const __m256 t3=_mm256_unpackhi_ps(a2,a3);
+  v_cen  =_mm256_shuffle_ps(t0,t2,0x44);
+  v_cw   =_mm256_shuffle_ps(t0,t2,0xEE);
+  v_flo  =_mm256_shuffle_ps(t1,t3,0x44);
+  v_fstep=_mm256_shuffle_ps(t1,t3,0xEE);
+}
+__attribute__((target("avx2,f16c"),always_inline))
+inline __m256 load_u8_to_f32_avx2(const uint8_t* ptr) {
+  return _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(ptr))));
+}
 
 __attribute__((target("avx2,f16c"),always_inline))
 inline void fast_epilogue_avx2_compact(const FastScanCache& cache,const CompactCentroidMeta* meta,
@@ -134,11 +165,6 @@ template<size_t query_tile>
 __attribute__((target("avx2,f16c")))
 inline void scan_fast_avx2_tile_impl(const FastScanCache& cache,const FastScanQueryX86* queries,
     size_t rows,size_t first,size_t count,float* scores,size_t stride,int fixed_cid=-1) {
-  if (cache.code_lookup()) {
-    scan_codes_avx2_tile(cache,rows,first,count,scores,stride,
-        [&](size_t row)->const TieredQQuery& {return queries[row].codes;},fixed_cid);
-    return;
-  }
   if (cache.lookup) {
     scan_lookup_query_group(rows,first,count,scores,stride,[&](size_t row,size_t begin,size_t documents,float* out) {
       scan_fast_lookup_avx2_range_cid(cache,queries[row].lookup,begin,documents,out,fixed_cid);

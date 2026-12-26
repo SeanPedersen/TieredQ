@@ -237,7 +237,11 @@ void fast_scan_test(unsigned code_bits=384,unsigned max_scan_bits=8) {
   std::mt19937 rng(7); std::normal_distribution<float> normal;
   std::vector<float> sample(512*d),docs(n*d),query(d);
   for(auto& v:sample) v=normal(rng); for(auto& v:docs) v=normal(rng); for(auto& v:query) v=normal(rng);
-  auto codec=TieredQ::train(TieredQConfig{d,code_bits,16,false,max_scan_bits},sample.data(),512);
+  TieredQConfig config{d,code_bits,16,false,max_scan_bits};
+  config.target_mode=tq::TieredQIndexMode::full;
+  config.fine_tiers=false;
+  auto codec=TieredQ::train(config,sample.data(),512);
+  const bool wide=code_bits>4*d;
   TieredQIndex index(codec,tq::TieredQIndexMode::full); index.add(docs.data(),n);
   check(!index.has_fast_scan(),"fast scan unexpectedly present");
   auto fallback=index.search_fast(query.data(),k),exact=index.search(query.data(),k);
@@ -263,6 +267,29 @@ void fast_scan_test(unsigned code_bits=384,unsigned max_scan_bits=8) {
   if (!available) return;
   auto fast=index.search_fast(query.data(),k); exact=index.search(query.data(),k);
   check(fast.size()==k,"fast scan result size mismatch");
+  if (wide) {
+    TieredQIndex fast_only(codec,tq::TieredQIndexMode::fast);
+    fast_only.add(docs.data(),n);
+    const auto served=fast_only.search(query.data(),k);
+    check(served.size()==k,"wide fast-only hit count differs");
+    std::vector<float> served_scores(rows*batch_k);
+    std::vector<uint32_t> served_ids(rows*batch_k);
+    fast_only.search_batch(docs.data(),rows,batch_k,served_scores.data(),served_ids.data());
+    index.search_batch_fast(docs.data(),rows,batch_k,batch_scores.data(),batch_ids.data());
+    for (size_t i=0;i<k;++i)
+      check(served[i].id==fast[i].id && served[i].score==fast[i].score,"wide fast-only and cached search differ");
+    check(served_scores==batch_scores && served_ids==batch_ids,"wide fast-only and cached batches differ");
+  }
+  auto check_candidates=[&](const float* q,const auto& hits) {
+    if (!wide) return;
+    const auto all=index.search(q,index.size());
+    std::vector<float> scores(index.size());
+    for (const auto& hit:all) scores[hit.id]=hit.score;
+    for (const auto& hit:hits)
+      check(hit.id<scores.size() && std::fabs(hit.score-scores[hit.id])<=1e-4f*(1+std::fabs(scores[hit.id])),
+            "wide candidate differs from full-code rescoring");
+  };
+  check_candidates(query.data(),fast);
   size_t overlap=0;
   for(size_t i=0;i<fast.size();++i) {
     check(fast[i].id<n && std::isfinite(fast[i].score),"invalid fast scan hit");
@@ -274,6 +301,7 @@ void fast_scan_test(unsigned code_bits=384,unsigned max_scan_bits=8) {
     auto row_fast=index.search_fast(docs.data()+row*d,batch_k);
     for(size_t i=0;i<batch_k;++i)
       check(batch_ids[row*batch_k+i]==row_fast[i].id && batch_scores[row*batch_k+i]==row_fast[i].score,"fast batch differs from single search");
+    check_candidates(docs.data()+row*d,row_fast);
     auto row_exact=index.search(docs.data()+row*d,batch_k);
     size_t row_overlap=0;
     for(size_t i=0;i<batch_k;++i) for(size_t j=0;j<row_exact.size();++j)
@@ -303,6 +331,7 @@ void fast_scan_test(unsigned code_bits=384,unsigned max_scan_bits=8) {
   index.build_fast_scan();
   check(index.has_fast_scan(),"fast scan missing after append rebuild");
   const auto rebuilt=index.search_fast(query.data(),index.size());
+  check_candidates(query.data(),rebuilt);
   check(rebuilt.size()==index.size(),"rebuilt fast scan omitted appended documents");
   check(std::any_of(rebuilt.begin(),rebuilt.end(),[&](const auto& hit){return hit.id>=n;}),"rebuilt fast scan has no appended hits");
 }

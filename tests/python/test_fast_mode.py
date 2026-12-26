@@ -10,20 +10,9 @@ DIMENSIONS = 32
 INITIAL_ROWS = 257
 CODE_WORD_BITS = 32
 CODE_WORD_BYTES = 4
-CODE_BLOCK_ROWS = 16
-CODE_BLOCK_WORD_BYTES = CODE_WORD_BYTES * CODE_BLOCK_ROWS
-# High-bit tiers plus trailing bits in each row's last packed code word.
-PACKED_CODE_BITS = DIMENSIONS * 7 + 4
-PACKED_CODE_KIND = 4
+NARROW_SPLIT_VERSION = 6
+LOOKUP_KIND = 1
 FAST_METADATA_BYTES = 2 * np.dtype(np.float16).itemsize + np.dtype(np.uint8).itemsize
-
-
-def fast_codes_offset(payload, padded_rows):
-    import struct
-
-    header = struct.calcsize("<III")
-    array_lengths = struct.calcsize("<QQQQ")
-    return payload + header + array_lengths + padded_rows * FAST_METADATA_BYTES
 
 
 def assert_same(actual, expected):
@@ -31,16 +20,10 @@ def assert_same(actual, expected):
         np.testing.assert_array_equal(left, right)
 
 
-# Fast and full training yield the same model only at 8 bits/dim with exact_fast_scores and no fine tiers (full mode
-# trains without them): fast targets allocate on
-# variance^1.5 and fill nibble padding (#9), so the 1-bit budget compares the fast index with its own fast scan instead.
 @pytest.mark.parametrize("code_bits", [DIMENSIONS, DIMENSIONS * 8])
 def test_fast_only_search_storage_append_and_roundtrip(code_bits, tmp_path):
-    same_model = code_bits == DIMENSIONS * 8
     rows = np.random.default_rng(13).normal(size=(INITIAL_ROWS * 2, DIMENSIONS)).astype(np.float32)
-    fast = TieredQIndex(
-        dimensions=DIMENSIONS, code_bits=code_bits, mode="fast", exact_fast_scores=same_model, fine_tiers=False
-    )
+    fast = TieredQIndex(DIMENSIONS, code_bits, mode="fast", fine_tiers=False)
     exact = TieredQIndex(dimensions=DIMENSIONS, code_bits=code_bits, mode="full")
     assert fast.mode == "fast" and exact.mode == "full"
     assert fast.storage_bytes == 0
@@ -53,16 +36,17 @@ def test_fast_only_search_storage_append_and_roundtrip(code_bits, tmp_path):
     if not exact.has_fast_scan:
         pytest.skip("reference cache unavailable on this CPU")
     assert fast.has_fast_scan
-    assert not same_model or fast.storage_bytes == exact.storage_bytes - planes_bytes
+    assert exact.storage_bytes > planes_bytes
+    assert fast.storage_bytes > 0
+    if code_bits == DIMENSIONS * 8:
+        assert fast.storage_bytes < exact.storage_bytes
     before = fast.storage_bytes
     fast.build_fast_scan()
     assert fast.storage_bytes == before
     queries = rows[:17]
     for k in (0, 1, 10, len(fast) + 1):
         assert_same(fast.search(queries, k=k), fast.search_fast(queries, k=k))
-        if same_model:
-            assert_same(fast.search(queries, k=k), exact.search_fast(queries, k=k))
-            assert_same(fast.search(queries[0], k=k), exact.search_fast(queries[0], k=k))
+        assert_same(fast.search(queries[0], k=k), tuple(a[0] for a in fast.search(queries, k=k)))
     for name, index in (("exact", exact), ("fast", fast)):
         path = str(tmp_path / f"{name}.tq")
         index.save(path)
@@ -75,10 +59,9 @@ def test_fast_only_search_storage_append_and_roundtrip(code_bits, tmp_path):
         index.add(rows[INITIAL_ROWS:])
     exact.build_fast_scan()
     assert loaded.has_fast_scan and fast.has_fast_scan
-    if same_model:
-        actual_scores, actual_ids = fast.search(queries)
-        expected_scores, expected_ids = exact.search_fast(queries)
-        np.testing.assert_allclose(actual_scores, expected_scores, rtol=2e-2, atol=1e-2)
+    if code_bits == DIMENSIONS * 8:
+        _, actual_ids = fast.search(queries)
+        _, expected_ids = exact.search_fast(queries)
         overlap = sum(len(set(a) & set(b)) for a, b in zip(actual_ids, expected_ids))
         assert overlap >= len(queries) * (actual_ids.shape[1] - 1)
     assert_same(loaded.search(queries), fast.search(queries))
@@ -121,26 +104,36 @@ MID_WIDTH_CODE_BITS = [DIMENSIONS * 4 + 8, DIMENSIONS * 5 + 16]
 
 
 @pytest.mark.parametrize("code_bits", MID_WIDTH_CODE_BITS)
-def test_mid_width_models_store_packed_codes(code_bits, tmp_path):
-    """Tiers wider than the 4-bit lookup cache scan exact packed code rows on every backend."""
+def test_mid_width_models_store_nibble_prefixes(code_bits, tmp_path):
+    check_wide_split(code_bits, "ip", tmp_path)
+
+
+def test_l2_wide_models_store_nibble_prefixes(tmp_path):
+    check_wide_split(DIMENSIONS * 5, "l2", tmp_path)
+
+
+def check_wide_split(code_bits, metric, tmp_path):
     import struct
 
     rows = np.random.default_rng(37).normal(size=(INITIAL_ROWS, DIMENSIONS)).astype(np.float32)
-    index = TieredQIndex(dimensions=DIMENSIONS, code_bits=code_bits, mode="fast", exact_fast_scores=True)
+    index = TieredQIndex(DIMENSIONS, code_bits, metric=metric, mode="fast", fine_tiers=False)
     index.add(rows)
-    assert index.bytes_per_vector == -(-code_bits // CODE_WORD_BITS) * CODE_WORD_BYTES + FAST_METADATA_BYTES
     path = tmp_path / "index.tq"
     index.save(str(path))
     data = path.read_bytes()
     payload = struct.unpack_from("<Q", data, 32)[0]
-    assert struct.unpack_from("<I", data, payload + 4)[0] == PACKED_CODE_KIND
-
-
-def test_l2_wide_models_keep_packed_codes():
-    rows = np.random.default_rng(29).normal(size=(INITIAL_ROWS, DIMENSIONS)).astype(np.float32)
-    index = TieredQIndex(dimensions=DIMENSIONS, code_bits=DIMENSIONS * 5, mode="fast", metric="l2", fine_tiers=False)
-    index.add(rows)
-    assert index.bytes_per_vector == -(-index.code_bits // CODE_WORD_BITS) * CODE_WORD_BYTES + FAST_METADATA_BYTES
+    version, flags, kind, level_max = struct.unpack_from("<IIII", data, payload)
+    assert version == NARROW_SPLIT_VERSION and flags & 2
+    assert kind == LOOKUP_KIND and level_max == 0
+    queries = rows[:16]
+    hits = index.search(queries, k=10)
+    assert_same(TieredQIndex.load(str(path)).search(queries, k=10), hits)
+    scores, ids = hits
+    all_scores, all_ids = index.search(queries, k=len(index))
+    for row, candidates in enumerate(ids):
+        assert len(set(candidates) & set(all_ids[row, :10])) >= 9
+        by_id = all_scores[row, np.argsort(all_ids[row])]
+        np.testing.assert_allclose(scores[row], by_id[candidates], rtol=1e-5, atol=1e-5)
 
 
 def test_l2_wide_models_use_zero_ram_split():
@@ -170,19 +163,22 @@ def rewrite_payload_checksum(data):
     struct.pack_into("<Q", data, 64, value)
 
 
-@pytest.mark.parametrize("corruption", ["version", "kind", "level_max", "length", "nonfinite", "centroid", "code_padding", "padded_code", "trailing"])
+@pytest.mark.parametrize("corruption", ["version", "kind", "level_max", "length", "nonfinite", "centroid", 3, 4, "trailing"])
 def test_rejects_malformed_fast_only_files(tmp_path, corruption):
     import struct
 
     rows = np.random.default_rng(41).normal(size=(INITIAL_ROWS, DIMENSIONS)).astype(np.float32)
-    index = TieredQIndex(dimensions=DIMENSIONS, code_bits=PACKED_CODE_BITS, mode="fast", exact_fast_scores=True)
+    index = TieredQIndex(dimensions=DIMENSIONS, code_bits=3 * DIMENSIONS, mode="fast", max_scan_bits=4)
     index.add(rows)
     path = tmp_path / "index.tq"
     index.save(str(path))
     data = bytearray(path.read_bytes())
     payload = struct.unpack_from("<Q", data, 32)[0]
+    assert struct.unpack_from("<III", data, payload) == (2, LOOKUP_KIND, 0)
     padded = struct.unpack_from("<Q", data, payload + 12)[0]
-    if corruption == "version":
+    if corruption in (3, 4):
+        struct.pack_into("<I", data, payload + 4, corruption)
+    elif corruption == "version":
         struct.pack_into("<I", data, payload, 999)
     elif corruption == "kind":
         struct.pack_into("<I", data, payload + 4, 999)
@@ -194,17 +190,13 @@ def test_rejects_malformed_fast_only_files(tmp_path, corruption):
         struct.pack_into("<H", data, payload + 20, 0x7E00)  # binary16 NaN
     elif corruption == "centroid":
         data[payload + 36 + padded * 2 * np.dtype(np.float16).itemsize] = 255
-    elif corruption == "code_padding":
-        last_word = PACKED_CODE_BITS // CODE_WORD_BITS
-        data[fast_codes_offset(payload, padded) + last_word * CODE_BLOCK_WORD_BYTES + CODE_WORD_BYTES - 1] = 255
-    elif corruption == "padded_code":
-        data[-1] = 255
     else:
         data.append(0)
         struct.pack_into("<Q", data, 40, len(data) - payload)
     rewrite_payload_checksum(data)
     path.write_bytes(data)
-    with pytest.raises(RuntimeError):
+    message = "unsupported legacy packed/byte fast payload" if corruption in (3, 4) else None
+    with pytest.raises(RuntimeError, match=message):
         TieredQIndex.load(str(path))
 
 
@@ -215,24 +207,21 @@ def foreign_fast_file(tmp_path):
 
     if platform.machine().lower() in ("arm64", "aarch64"):
         pytest.skip("NEON consumes every persisted fast representation natively")
-    dimensions, rows = 8, 32
+    dimensions, rows = 8, 256
     vectors = np.random.default_rng(59).normal(size=(rows, dimensions)).astype(np.float32)
-    # Fine-tier sections follow the fast payload; the zeroing below must only touch fast codes.
-    index = TieredQIndex(
-        dimensions=dimensions, code_bits=dimensions * 8, mode="fast", exact_fast_scores=True, fine_tiers=False
-    )
+    index = TieredQIndex(dimensions, dimensions * 8, mode="fast", fine_tiers=False)
     index.add(vectors)
     path = tmp_path / "foreign.tq"
     index.save(str(path))
     data = bytearray(path.read_bytes())
     payload = struct.unpack_from("<Q", data, 32)[0]
-    # 8-bit packed code words have the signed-level payload's length; zero levels are valid
-    # inside the wider ARM quantization range, which the x86 kernels cannot consume.
-    struct.pack_into("<I", data, payload + 4, 2)
-    struct.pack_into("<I", data, payload + 8, 127)
-    padded = struct.unpack_from("<Q", data, payload + 12)[0]
-    codes = fast_codes_offset(payload, padded)
-    data[codes:] = bytes(len(data) - codes)
+    # Version 2 has two FP16 arrays, centroid IDs and signed int8 levels.
+    # Zero levels are valid in the ARM range on any host.
+    data[payload:] = struct.pack("<III", 2, 2, 127)
+    for length, item_size in ((rows, 2), (rows, 2), (rows, 1), (rows * dimensions, 1)):
+        data.extend(struct.pack("<Q", length))
+        data.extend(bytes(length * item_size))
+    struct.pack_into("<Q", data, 40, len(data) - payload)
     rewrite_payload_checksum(data)
     path.write_bytes(data)
     return path, vectors

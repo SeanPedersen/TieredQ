@@ -1,12 +1,10 @@
 // Portable execution of persisted fast representations; preserves fast storage without exact fallback.
 #pragma once
 #include "tieredq_scan_lookup_x86.h"
-#include "tieredq_scan_codes.h"
 #include <bit>
 
 namespace tq::tieredq_detail {
 struct FastScanScalarQuery {
-  TieredQQuery codes;
   FastScanLookupQuery lookup;
   std::vector<int8_t> weights;
   std::vector<float> centroid_scores,correction_weights;
@@ -16,7 +14,6 @@ struct FastScanScalarQuery {
 inline FastScanScalarQuery fast_scan_query_scalar(const FastScanCache& cache,const TieredQQuery& query) {
   if (query.weights.size()!=cache.dimensions) throw std::runtime_error("TieredQ: int8 query weight shape mismatch");
   FastScanScalarQuery result;
-  if (cache.code_lookup()) { result.codes=query; return result; }
   float peak=0;
   for (size_t rank=0;rank<cache.dimensions;++rank)
     peak=std::max(peak,std::fabs(query.weights[rank]*cache.level_scale[cache.tier_of[rank]]));
@@ -28,7 +25,7 @@ inline FastScanScalarQuery fast_scan_query_scalar(const FastScanCache& cache,con
   return result;
 }
 inline FastScanScalarQuery fast_scan_query_scalar(const FastScanCache& cache,const TieredQ& codec,const float* vector) {
-  if (cache.code_lookup() || !cache.lookup) return fast_scan_query_scalar(cache,codec.model_query_weights(vector));
+  if (!cache.lookup) return fast_scan_query_scalar(cache,codec.model_query_weights(vector));
   FastScanScalarQuery result;
   result.lookup=codec.has_query_decoder() ? fast_lookup_query(*cache.lookup,codec.learned_query_output(vector))
                                           : prepare_fast_lookup_query(*cache.lookup,vector,FastQueryBasis::from(codec));
@@ -38,10 +35,6 @@ inline void scan_fast_scalar_tile(const FastScanCache& cache,const FastScanScala
     size_t rows,size_t first,size_t count,float* scores,size_t stride,int fixed_cid=-1) {
   for (size_t row=0;row<rows;++row) for (size_t doc=first;doc<first+count;++doc) {
     const auto& q=queries[row];
-    if (cache.code_lookup()) {
-      scores[row*stride+doc-first]=fast_code_score(cache,q.codes,doc,fixed_cid);
-      continue;
-    }
     float dot=0;
     if (cache.lookup) {
       const auto& lookup=*cache.lookup;

@@ -67,13 +67,12 @@ def test_ivf_scanning_every_list_matches_the_flat_index(data):
     np.testing.assert_allclose(scores, flat_scores, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("options", [{"exact_fast_scores": True}, {"max_scan_bits": 3}])
-def test_ivf_codec_options_match_the_flat_index(data, options):
-    """exact_fast_scores and max_scan_bits configure the IVF codec as they configure TieredQIndex."""
+@pytest.mark.parametrize("bits, options", [(CODE_BITS, {"max_scan_bits": 3}), (6 * DIMENSIONS, {})])
+def test_ivf_codec_options_match_the_flat_index(data, bits, options):
     vectors, queries = data
-    ivf = TieredQIVFIndex(DIMENSIONS, CODE_BITS, **options)
+    ivf = TieredQIVFIndex(DIMENSIONS, bits, **options)
     ivf.build(vectors)
-    flat = TieredQIndex(DIMENSIONS, CODE_BITS, fine_tiers=False, **options)
+    flat = TieredQIndex(DIMENSIONS, bits, fine_tiers=False, **options)
     flat.add(vectors)
     scores, ids = ivf.search(queries, k=K, nprobe=ivf.lists)
     flat_scores, flat_ids = flat.search(queries, k=K)

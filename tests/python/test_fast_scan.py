@@ -10,10 +10,10 @@ from tieredq import TieredQIndex
 DIMENSIONS = 32
 
 
-@pytest.fixture
-def data():
+@pytest.fixture(params=[64, 6 * DIMENSIONS], ids=["narrow", "wide"])
+def data(request):
     rows = np.random.default_rng(7).normal(size=(257, DIMENSIONS)).astype(np.float32)
-    index = TieredQIndex(dimensions=DIMENSIONS, code_bits=64, mode="full")
+    index = TieredQIndex(dimensions=DIMENSIONS, code_bits=request.param, mode="full")
     index.add(rows)
     return index, rows
 
@@ -41,6 +41,11 @@ def test_fast_is_optional_and_full_search_stays_configured(data, matrix):
     assert np.all(scores[..., :-1] >= scores[..., 1:])
     for actual, reference in zip(ids.reshape(-1, 10), expected[1].reshape(-1, 10)):
         assert len(set(actual) & set(reference)) >= 8
+    if index.code_bits > 4 * DIMENSIONS:
+        all_scores, all_ids = index.search(queries, k=len(index))
+        by_id = np.take_along_axis(all_scores, np.argsort(all_ids, axis=-1), axis=-1)
+        reference = np.take_along_axis(by_id, ids, axis=-1)
+        np.testing.assert_allclose(scores, reference, rtol=1e-4, atol=1e-4)
     if not index.has_fast_scan:
         assert_same((scores, ids), expected)
 

@@ -104,7 +104,7 @@ struct TieredQConfig {
   // Training-only: only the top-N PCA ranks may exceed 6 bits (UINT32_MAX disables the restriction).
   uint32_t wide_dims = UINT32_MAX;
   // Training-only: the index mode whose storage layout bit allocation optimises for. Fast models with all tiers
-  // <= 4 bits use the x86 nibble lookup: 3-bit tiers take an additive codebook whose codes split into 2- and 1-bit
+  // <= 4 bits use nibble lookup: 3-bit tiers take an additive codebook whose codes split into 2- and 1-bit
   // nibble parts, and code_bits bounds padded nibble storage (or the padded size of 2/4-bit tiers at code_bits, if
   // larger), so the realised config().code_bits may differ.
   // Full mode packs codes densely and keeps the Lloyd-Max 3-bit codebook. Either model serves in either mode.
@@ -414,8 +414,7 @@ class TieredQIndex {
   std::vector<TieredQHit> search(const float* query, size_t k,
                                 TieredQKernel kernel = TieredQKernel::automatic) const;
   // Optional auxiliary cache for exact-mode indexes; fast-only indexes need no rebuild.
-  // Models containing tiers wider than 4 bits preserve code IDs for FP32 scoring. Other models
-  // use int8 levels on ARM and compact lookups on x86 when all tiers fit four bits.
+  // Wide tiers use a nibble prefix scan followed by exact candidate rescoring.
   // Successful nonempty appends invalidate only an exact-mode auxiliary cache.
   // No supported native kernel leaves exact-mode indexes without this optional cache.
   void build_fast_scan();
@@ -504,13 +503,13 @@ class TieredQIndex {
 // on a 32-document boundary (padded with copies of its last row, which are never returned). Search ranks lists by
 // distance to the query in the coarse quantizer's space and scans the nearest nprobe nonempty lists. Ids are input
 // row order. Build replaces the content.
-// Range-checkpoint pruning of list scans (exact FP32 code scans on AVX-512; nibble byte-table scans on AVX-512, AVX2
-// and NEON; other scans ignore it): after a prefix of its code a document skips the rest when its score bound cannot
+// Range-checkpoint pruning of nibble scans on AVX-512, AVX2 and NEON. Other scans ignore it.
+// After a prefix a document skips the rest when its score bound cannot
 // reach the running top k. With confidence 0 (default) the bound covers every suffix code, so hits equal the unpruned
 // scan. A positive confidence bounds the suffix at that many standard deviations of its score for unit-Gaussian
 // coordinates: approximate and faster. On OpenAI 100k at 4 bits/dim, confidence 8 kept recall at every nprobe.
 // prefix_tiers automatic_prefix (default) sizes the prefix per scan: nibble scans leave a fixed share of their work to
-// the suffix (larger with a positive confidence), FP32 code scans use the first four tiers. Other values prune after
+// the suffix (larger with a positive confidence). Other values prune after
 // that many tiers when the model has more; prefix_tiers 3 prunes more for a small recall loss.
 struct TieredQPruning {
   static constexpr uint32_t automatic_prefix = 0;

@@ -40,8 +40,6 @@ std::shared_ptr<tieredq_detail::FastScanCache> TieredQIndex::make_fast_storage(
   const TieredQ& codec=scan_codec();
   const bool lookup=tieredq_detail::fast_lookup_supported(codec.tiers_);
   if (lookup) return make_fast_storage(rows,count,true,tieredq_detail::x86_fast_level_max,use_compact);
-  if (tieredq_detail::fast_code_lookup_supported(codec.tiers_))
-    return make_fast_storage(rows,count,false,tieredq_detail::fast_code_lookup_levels,use_compact);
 #ifdef TQ_NEON
   return make_fast_storage(rows,count,false,tieredq_detail::arm_fast_level_max,use_compact);
 #else
@@ -190,7 +188,11 @@ void TieredQIndex::add_encoded(const uint8_t* encoded,size_t count,const FineSin
     for (size_t byte=0;byte<stride;++byte) payload_[block+byte*16+lane]=encoded[i*stride+byte];
   }
   count_=total;
-  if (count) fast_.reset();
+  if (count) {
+    fast_.reset();
+    fine_.clear();
+    fine_tiers_.reset();
+  }
 }
 namespace {
 // Model-space queries: the input itself for inner-product models, otherwise the metric's lift.
@@ -347,17 +349,6 @@ TieredQIndex::TieredQIndex(TieredQ codec,TieredQIndexMode mode)
     configure_split(split_bits);
     return;
   }
-  if (!codec_.fast_prefix_bits()) return;
-  size_t fine_bytes=0;
-  auto tiers=tieredq_detail::FastFine::layout(codec_.tiers_,codec_.fast_prefix_bits(),fine_bytes);
-  auto prefix=codec_.prefix_view(tieredq_detail::FastFine::prefix_tiers(tiers));
-  auto fine=std::make_shared<tieredq_detail::FastFine>(
-      tieredq_detail::FastFine{std::move(prefix),std::move(tiers),fine_bytes,nullptr,{},false});
-  fine_tiers_=fine;
-  const auto geometry=make_fast_storage(nullptr,0);
-  const TieredQ& view=fine->prefix;
-  fine->reader=std::make_shared<const tieredq_detail::FastRowReader>(*geometry,view.levels_,view.tiers_,
-      view.coded_dimensions(),view.code_bytes(),view.bytes_per_vector());
 }
 TieredQIndex::~TieredQIndex() = default;
 void TieredQIndex::build_fast_scan() {
@@ -367,30 +358,27 @@ void TieredQIndex::build_fast_scan() {
   }
   if (fast_mode_) return;
   fast_.reset();
+  fine_.clear();
+  fine_tiers_.reset();
 #if defined(TQ_NEON) || defined(TQ_X86)
   if (!count_ || !tieredq_detail::fast_scan_available()) return;
   const size_t stride=codec_.bytes_per_vector();
   std::vector<uint8_t> rows(product(count_,stride));
   codec_.unpack(payload_.data(),count_,rows.data());
-  fast_=make_fast_storage(rows.data(),count_);
+  const auto split_bits=tieredq_detail::FastFine::plan_split_prefix(
+      codec_.tiers_,codec_.levels_,codec_.sigma_,codec_.config(),codec_.has_query_decoder());
+  if (!split_bits.empty()) {
+    configure_split(split_bits);
+    std::vector<uint8_t> prefix_rows(product(count_,fine_tiers_->prefix.bytes_per_vector()));
+    fine_.resize(product(count_,fine_tiers_->fine_bytes)+tieredq_detail::fine_read_slack);
+    fine_tiers_->split(codec_,rows.data(),count_,prefix_rows.data(),fine_.data());
+    fast_=make_fast_storage(prefix_rows.data(),count_);
+  } else {
+    fast_=make_fast_storage(rows.data(),count_);
+  }
 #endif
 }
 namespace {
-#ifdef TQ_X86
-// Keep checkpoint preparation and selection scheduling separate from CPU/layout dispatch.
-template<class Finish>
-void fast_range_search(const tieredq_detail::FastScanCache& cache,const TieredQ& codec,
-    const float* query,size_t k,const std::vector<TieredQQuery>* weights,Finish finish) {
-  const auto prepared=weights ? *weights : codec.model_query_weights(query,1);
-  const auto bounds=tieredq_detail::prepare_fast_range_bounds(cache,codec.tiers(),prepared[0]);
-  const size_t prefix_rank=codec.tiers()[tieredq_detail::fast_range_prefix_tiers].start;
-  auto scan=[&](const TieredQQuery* queries,size_t,size_t first,size_t documents,
-      float* scores,size_t,TopK* top) {
-    tieredq_detail::scan_fast_range_avx512(cache,*queries,bounds,prefix_rank,first,documents,scores,top->threshold());
-  };
-  tieredq_detail::search_fast_tiles(prepared,cache.count,k,1,scan,finish);
-}
-#endif
 // The nibble-table range checkpoint on any backend with a pruned lookup scan; hits equal the unpruned scan.
 template<class Finish>
 void lookup_range_search(const tieredq_detail::FastScanCache& cache,const TieredQ& codec,
@@ -407,13 +395,6 @@ void lookup_range_search(const tieredq_detail::FastScanCache& cache,const Tiered
 template<class Finish>
 void fast_search(const tieredq_detail::FastScanCache& cache,const TieredQ& codec,
     const float* queries,size_t rows,size_t k,Finish finish,const std::vector<TieredQQuery>* weights=nullptr) {
-#ifdef TQ_X86
-  if (rows==1 && tieredq_detail::fast_scan_backend(cache)==tieredq_detail::FastScanBackend::avx512 &&
-      tieredq_detail::fast_range_checkpoint_supported(cache,codec.tiers())) {
-    fast_range_search(cache,codec,queries,k,weights,finish);
-    return;
-  }
-#endif
   if (rows==1 && tieredq_detail::lookup_range_scan_supported(cache,codec.tiers())) {
     lookup_range_search(cache,codec,queries,k,weights ? weights->data() : nullptr,finish);
     return;

@@ -89,6 +89,32 @@ void explicit_prefix_test() {
   }
 }
 
+void tiny_wide_test() {
+  constexpr uint32_t d=8;
+  std::mt19937 random(48);
+  std::normal_distribution<float> normal;
+  std::vector<float> data(257*d);
+  for (auto& value:data) value=normal(random);
+  tq::TieredQConfig config{d,48,4};
+  config.fine_tiers=false;
+  const auto model=tq::TieredQ::train(config,data.data(),257);
+  const tq::TieredQFastBlocks blocks(model);
+  require(widest(model)>4 && blocks.format()==2 && widest(blocks.codec())<=4 && blocks.fine_bytes()>0,
+          "tiny wide model skipped the nibble split");
+  tq::TieredQIndex index(model,tq::TieredQIndexMode::fast);
+  index.add(data.data(),257);
+  const auto hits=index.search(data.data(),k);
+  require(index.has_fast_scan() && hits.size()==k,"tiny wide search failed");
+  const auto path=std::filesystem::temp_directory_path()/("tieredq-tiny-"+std::to_string(getpid()));
+  index.save(path.string());
+  const auto loaded=tq::TieredQIndex::load(path.string());
+  std::filesystem::remove(path);
+  const auto again=loaded.search(data.data(),k);
+  require(again.size()==k,"tiny wide reload lost hits");
+  for (size_t i=0;i<k;++i)
+    require(again[i].id==hits[i].id && again[i].score==hits[i].score,"tiny wide reload changed hits");
+}
+
 void policy_test() {
   std::mt19937 random(26);
   const auto steep=decaying_rows(rows,random);
@@ -100,6 +126,12 @@ void policy_test() {
     const auto restored=tq::TieredQ::deserialize(codec.serialize());
     require(restored.fast_prefix_bits()==codec.fast_prefix_bits() && restored.serialize()==codec.serialize(),
             "fine-tier model round trip");
+  }
+  for (auto target:{tq::TieredQIndexMode::fast,tq::TieredQIndexMode::full}) {
+    const auto model=train(steep,6,false,target);
+    const tq::TieredQFastBlocks blocks(model);
+    require(!model.fast_prefix_bits() && widest(model)>4 && blocks.fine_bytes()>0 && blocks.format()==2,
+            "wide model without trained fine tiers skipped FastFine");
   }
   const auto exact=train(steep,tq::tieredq_detail::widest_code_bits,true,tq::TieredQIndexMode::full);
   require(exact.fast_prefix_bits()==tq::tieredq_detail::widest_code_bits && widest(exact)>tq::tieredq_detail::widest_code_bits,
@@ -158,6 +190,8 @@ void ivf_test(const tq::TieredQ& codec,const std::vector<float>& data,const std:
 void blocks_test(const tq::TieredQ& codec,const std::vector<float>& data,const std::vector<float>& probe,
                  const std::vector<float>& flat_scores,const std::vector<uint32_t>& flat_ids) {
   const tq::TieredQFastBlocks blocks(codec);
+  require(blocks.format()==2 && widest(blocks.codec())<=4 &&
+          codec.coded_dimensions()>=blocks.codec().coded_dimensions(),"expected a nibble lookup prefix");
   require(blocks.model().serialize()==codec.serialize() && blocks.fine_bytes()>0 && !blocks.codec().fast_prefix_bits(),
           "fine-tier blocks do not scan a prefix view");
   const size_t model_stride=codec.bytes_per_vector(),stride=blocks.codec().bytes_per_vector(),fine_stride=blocks.fine_bytes();
@@ -175,7 +209,7 @@ void blocks_test(const tq::TieredQ& codec,const std::vector<float>& data,const s
   std::vector<float> scanned(rows);
   size_t agree=0;
   for (size_t q=0;q<queries;++q) {
-    const auto weights=blocks.codec().query_weights(probe.data()+q*dimensions);
+    const auto weights=codec.query_weights(probe.data()+q*dimensions);
     auto scanner=blocks.scanner(weights);
     scanner.score(block.data(),rows,scanned.data());
     std::vector<uint32_t> candidates(rows);
@@ -209,7 +243,7 @@ void blocks_test(const tq::TieredQ& codec,const std::vector<float>& data,const s
   require(double(agree)/double(queries*k)>=min_agreement,"fine-tier blocks hits differ from the flat index");
 }
 
-// Fine-tier fast search of a fast target (per-tier prefix scan) or a full target (exact prefix scan): batch equals single
+// Fine-tier fast search of a fast target (per-tier prefix scan) or a full target (nibble prefix scan): batch equals single
 // search, rescored scores equal the full-width codes' exact scores, and the index round-trips.
 void rescoring_test(uint32_t bits_per_dim,tq::TieredQIndexMode target,tq::TieredQMetric metric=tq::TieredQMetric::inner_product) {
   std::mt19937 random(26);
@@ -260,10 +294,8 @@ void rescoring_test(uint32_t bits_per_dim,tq::TieredQIndexMode target,tq::Tiered
   // An empty index stores no rows, so its storage is the view's own state alone.
   const size_t basis_bytes=size_t(codec.coded_dimensions())*dimensions*sizeof(uint16_t);
   require(tq::TieredQIndex(codec).storage_bytes()<basis_bytes,"fine-tier prefix view copies the model");
-  if (target==tq::TieredQIndexMode::fast) {
-    ivf_test(codec,data,probe,batch_scores,batch_ids);
-    blocks_test(codec,data,probe,batch_scores,batch_ids);
-  }
+  ivf_test(codec,data,probe,batch_scores,batch_ids);
+  blocks_test(codec,data,probe,batch_scores,batch_ids);
 }
 // High-bit L2 regression (#80): 8-bit/dim scale selection must stay quantized (not collapse to the smallest scale)
 // and yield strictly lower L2 distance RMSE than 6-bit/dim both with and without fine tiers.
@@ -348,9 +380,23 @@ void narrow_split_l2_test() {
 } // namespace
 
 void tieredq_fast_fine_tests() {
+  {
+    std::mt19937 random(32);
+    const auto data=decaying_rows(rows,random),probe=decaying_rows(queries,random);
+    const auto codec=train(data,6,false);
+    require(widest(codec)>4 && !codec.fast_prefix_bits(),"IVF fixture needs wide codes without trained fine tiers");
+    tq::TieredQIndex flat(codec);
+    flat.add(data.data(),rows);
+    std::vector<float> scores(queries*k);
+    std::vector<uint32_t> ids(queries*k);
+    flat.search_batch(probe.data(),queries,k,scores.data(),ids.data());
+    ivf_test(codec,data,probe,scores,ids);
+    blocks_test(codec,data,probe,scores,ids);
+  }
   explicit_prefix_test();
   refined_book_test();
   policy_test();
+  tiny_wide_test();
   for (uint32_t bits_per_dim=tq::tieredq_detail::min_fine_prefix_bits;bits_per_dim<=tq::tieredq_detail::widest_code_bits;++bits_per_dim)
     rescoring_test(bits_per_dim,tq::TieredQIndexMode::fast);
   rescoring_test(tq::tieredq_detail::widest_code_bits,tq::TieredQIndexMode::full);
