@@ -22,6 +22,15 @@ namespace tq::tieredq_detail {
 // Narrow per-tier split prefixes (1-2 bits/dim) rescore a deeper shortlist so Pass 2 recovers full-code recall (#86).
 constexpr size_t split_min_candidates=192;
 constexpr size_t split_candidates_per_k_multiplier=4;
+// High-residual prefixes (> 5% relative variance) need deeper Pass-1 shortlists at large N (#89).
+constexpr double split_depth_residual_floor=0.05;
+constexpr double split_depth_residual_scale=8.0;
+constexpr size_t split_max_auto_candidates=1024;
+// Automatic prefix planner targets <= 12% residual variance and rejects/relaxes plans above 15% (#89).
+constexpr double split_target_residual=0.12;
+constexpr double split_max_acceptable_residual=0.15;
+// Prefix budget cap (2/3 of total code bits) allows 3-bit-dominated models to use a 2-bit/dim prefix (#89).
+constexpr uint32_t split_prefix_cap_num=2,split_prefix_cap_den=3;
 // Batch rescoring decodes the distinct candidates of this many queries at a time (bounding its row buffer), in pieces
 // of consecutive documents.
 constexpr size_t fine_rescore_query_chunk=1024,fine_decode_docs=256;
@@ -76,9 +85,41 @@ struct FastFine {
   std::shared_ptr<const FastRowReader> reader;
   // Per-prefix-tier conditional-expectation codebooks for narrow splits.
   std::vector<std::vector<float>> prefix_books;
+  double prefix_residual = 0.0;
+
+  static size_t candidate_depth_for(size_t k,size_t documents,double residual) {
+    size_t depth=std::max(split_min_candidates,k*split_candidates_per_k_multiplier);
+    if (residual>split_depth_residual_floor && documents>depth) {
+      const double excess=residual-split_depth_residual_floor;
+      const double scaled=std::sqrt(double(documents))*excess*split_depth_residual_scale;
+      const size_t adaptive=std::min(split_max_auto_candidates,size_t(std::ceil(scaled)));
+      depth=std::max(depth,adaptive);
+    }
+    return std::min(documents,depth);
+  }
 
   size_t candidate_depth(size_t k,size_t documents) const {
-    return std::min(documents,std::max(split_min_candidates,k*split_candidates_per_k_multiplier));
+    return candidate_depth_for(k,documents,prefix_residual);
+  }
+
+  static double compute_prefix_residual(const std::vector<Tier>& tiers,
+                                        const std::vector<std::vector<float>>& full_levels,
+                                        const std::vector<float>& sigma) {
+    double v_total=0.0,v_full=0.0,v_prefix=0.0;
+    for (const auto& t:tiers) {
+      double sum_sq=0.0;
+      for (uint32_t j=0;j<t.dimensions;++j) {
+        const double s=sigma[t.start+j];
+        sum_sq+=s*s;
+      }
+      const auto& book=full_levels[t.bits];
+      const double full_d=distortion(book);
+      const double pref_d=t.prefix_bits ? prefix_book_from_levels(book,t.prefix_bits).distortion : 1.0;
+      v_total+=sum_sq;
+      v_full+=sum_sq*full_d;
+      v_prefix+=sum_sq*pref_d;
+    }
+    return v_total>0.0 ? std::max(0.0,(v_prefix-v_full)/v_total) : 0.0;
   }
 
   static std::vector<Tier> layout_per_tier(const std::vector<TieredQTier>& model_tiers,
@@ -180,11 +221,11 @@ struct FastFine {
     // Target relative residual variance:
     // - Steep spectra (DBPedia-1536, Landmark-768, SIFT-128) stop near 1.0-1.5 b/d;
     // - Flat spectra (GloVe-100) spread ~2.0 b/d across all coordinates.
-    constexpr double target_residual=0.12;
     const uint32_t total_bits=uint32_t(realized);
     const uint32_t min_prefix_bits=std::min<uint32_t>(
         total_bits,std::max<uint32_t>(model_dims,std::min<uint32_t>(192u,total_bits*3/5)));
-    const uint32_t hard_cap_bits=std::max<uint32_t>(min_prefix_bits,(total_bits*6)/10);
+    const uint32_t hard_cap_bits=std::max<uint32_t>(
+        min_prefix_bits,uint32_t(uint64_t(total_bits)*split_prefix_cap_num/split_prefix_cap_den));
 
     std::vector<uint32_t> p(ntiers,0);
     uint32_t used=0;
@@ -200,31 +241,38 @@ struct FastFine {
     auto gain_per_bit=[&](size_t i,uint32_t nxt) {
       return tier_weight[i]*(dist[i][p[i]]-dist[i][nxt])/double(nxt-p[i]);
     };
-    while (true) {
-      const double rel=v_total>0 ? (v_cur-v_full)/v_total : 0.0;
-      if (!target_prefix_bits && rel<=target_residual && used>=min_prefix_bits) break;
-      size_t best_i=ntiers;
-      double best_gain=-1.0;
-      uint32_t best_next=0;
-      for (size_t i=0;i<ntiers;++i) {
-        if (!p[i] && i>0 && !p[i-1]) continue;
-        const uint32_t cap=std::min<uint32_t>(width_cap,model_tiers[i].bits);
-        const uint32_t nxt=next_width(p[i],cap);
-        if (!nxt) continue;
-        const uint32_t step_bits=model_tiers[i].dimensions*(nxt-p[i]);
-        if (target_prefix_bits) {
-          if (step_bits>target_prefix_bits-used || uint64_t(used)+step_bits>=realized) continue;
-        } else if (used>=model_dims && used+step_bits>hard_cap_bits) continue;
-        if (!target_prefix_bits && used+step_bits>total_bits) continue;
-        const double gain=gain_per_bit(i,nxt);
-        if (gain>best_gain) { best_gain=gain; best_i=i; best_next=nxt; }
+    auto current_rel=[&]() { return v_total>0 ? (v_cur-v_full)/v_total : 0.0; };
+    auto run_greedy=[&](uint32_t cap_bits) {
+      while (true) {
+        if (!target_prefix_bits && current_rel()<=split_target_residual && used>=min_prefix_bits) break;
+        size_t best_i=ntiers;
+        double best_gain=-1.0;
+        uint32_t best_next=0;
+        for (size_t i=0;i<ntiers;++i) {
+          if (!p[i] && i>0 && !p[i-1]) continue;
+          const uint32_t cap=std::min<uint32_t>(width_cap,model_tiers[i].bits);
+          const uint32_t nxt=next_width(p[i],cap);
+          if (!nxt) continue;
+          // Automatic splits enforce monotonically non-increasing prefix widths so wide tiers cannot be bypassed.
+          if (!target_prefix_bits && i>0 && nxt>p[i-1]) continue;
+          const uint32_t step_bits=model_tiers[i].dimensions*(nxt-p[i]);
+          if (uint64_t(used)+step_bits>=realized) continue;
+          if (target_prefix_bits) {
+            if (step_bits>target_prefix_bits-used) continue;
+          } else if (used>=model_dims && used+step_bits>cap_bits) continue;
+          const double gain=gain_per_bit(i,nxt);
+          if (gain>best_gain) { best_gain=gain; best_i=i; best_next=nxt; }
+        }
+        if (best_i==ntiers || (!target_prefix_bits && best_gain<=0.0)) break;
+        const uint32_t d=model_tiers[best_i].dimensions;
+        v_cur-=double(d)*tier_var[best_i]*(dist[best_i][p[best_i]]-dist[best_i][best_next]);
+        used+=d*(best_next-p[best_i]);
+        p[best_i]=best_next;
       }
-      if (best_i==ntiers || (!target_prefix_bits && best_gain<=0.0)) break;
-      const uint32_t d=model_tiers[best_i].dimensions;
-      v_cur-=double(d)*tier_var[best_i]*(dist[best_i][p[best_i]]-dist[best_i][best_next]);
-      used+=d*(best_next-p[best_i]);
-      p[best_i]=best_next;
-    }
+    };
+    run_greedy(hard_cap_bits);
+    if (!target_prefix_bits && needs_lookup && current_rel()>split_max_acceptable_residual)
+      run_greedy(uint32_t(realized-1));
     if (target_prefix_bits) {
       const uint64_t rem=std::min<uint64_t>(target_prefix_bits-used,realized-1-used);
       size_t split_i=ntiers;
@@ -279,7 +327,9 @@ struct FastFine {
       if (!p[i]) seen_zero=true;
       else if (seen_zero) return {};
     }
-    if (!target_prefix_bits && !needs_lookup && used*10>total_bits*6) return {};
+    if (!target_prefix_bits && !needs_lookup &&
+        (current_rel()>split_max_acceptable_residual ||
+         uint64_t(used)*split_prefix_cap_den>uint64_t(total_bits)*split_prefix_cap_num)) return {};
     return p;
   }
 

@@ -227,3 +227,36 @@ def test_native_and_exact_indexes_do_not_warn(tmp_path, mode):
         assert not loaded.uses_scalar_fast_scan
         loaded.search(vectors[:1])
     assert not caught
+
+
+def test_fast_recall_rises_monotonically_with_code_bits():
+    """Regression (#89): fast-mode recall@10 rises monotonically across the 512-bit / 3-bit tier boundary."""
+    d, n, qn, k = 200, 10_000, 128, 10
+    rng = np.random.default_rng(89)
+    decay = (1.0 - 0.001 * np.arange(d, dtype=np.float32))[None, :]
+    base = rng.normal(size=(n, d)).astype(np.float32) * decay
+    base /= np.linalg.norm(base, axis=1, keepdims=True)
+    anchors = base[(np.arange(qn) * 73) % n]
+    queries = (anchors + np.float32(0.85 / np.sqrt(d)) * rng.normal(size=(qn, d)).astype(np.float32)).astype(np.float32)
+    queries /= np.linalg.norm(queries, axis=1, keepdims=True)
+    truth = np.argpartition(-(queries @ base.T), k, axis=1)[:, :k]
+
+    def recall_at_k(ids):
+        return sum(len(set(a.tolist()) & set(b.tolist())) for a, b in zip(ids, truth)) / (qn * k)
+
+    budgets = (200, 400, 520, 600, 700, 800)
+    recalls = []
+    for code_bits in budgets:
+        fast = TieredQIndex(dimensions=d, code_bits=code_bits, metric="cosine", mode="fast")
+        fast.add(base)
+        _, f_ids = fast.search(queries, k=k)
+        r_fast = recall_at_k(f_ids)
+        recalls.append(r_fast)
+        if code_bits == 600:
+            full = TieredQIndex(dimensions=d, code_bits=code_bits, metric="cosine", mode="full")
+            full.add(base)
+            _, e_ids = full.search(queries, k=k)
+            assert r_fast >= recall_at_k(e_ids) - 0.02
+
+    for prev_b, curr_b, prev_r, curr_r in zip(budgets, budgets[1:], recalls, recalls[1:]):
+        assert curr_r > prev_r, f"recall@10 regressed from {prev_b}b ({prev_r:.4f}) to {curr_b}b ({curr_r:.4f})"

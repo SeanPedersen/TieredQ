@@ -157,10 +157,11 @@ std::shared_ptr<const tieredq_detail::FastFine> TieredQFastBlocks::make_fine(con
   if (widths.empty()) return nullptr;
   size_t fine_bytes = 0;
   auto tiers = FastFine::layout_per_tier(model.tiers_, widths, fine_bytes);
+  const double prefix_residual = FastFine::compute_prefix_residual(tiers, model.levels_, model.sigma_);
   auto books = FastFine::build_prefix_books(tiers, model.levels_);
   auto prefix = model.prefix_view(FastFine::prefix_tiers(tiers));
   return std::make_shared<const FastFine>(
-      FastFine{std::move(prefix), std::move(tiers), fine_bytes, nullptr, std::move(books)});
+      FastFine{std::move(prefix), std::move(tiers), fine_bytes, nullptr, std::move(books), prefix_residual});
 }
 
 TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec)

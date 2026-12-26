@@ -377,6 +377,189 @@ void narrow_split_l2_test() {
     }
   }
 }
+
+// Regression (#89): automatic bit-split planner must stay monotonic, skip starved splits on <= 4-bit
+// flat-spectrum models, relax the cap when wide tiers require a split, scale candidate_depth with (rel, N)
+// without inflating low-residual steep scans, and keep fast-scan recall close to full-scan recall on
+// 3-bit-dominated 200-D models.
+void flat_three_bit_split_regression_test() {
+  using tq::tieredq_detail::FastFine;
+  const auto& books=tq::tieredq_detail::gaussian_codebooks();
+  const std::vector<std::vector<float>> levels(books.begin(),books.end());
+  auto is_monotonic=[](const std::vector<uint32_t>& widths) {
+    for (size_t i=1;i<widths.size();++i) if (widths[i]>widths[i-1]) return false;
+    return true;
+  };
+  auto check_residual=[&](const std::vector<tq::TieredQTier>& tiers,const std::vector<uint32_t>& widths,
+                          const std::vector<float>& sigma) {
+    size_t fine_bytes=0;
+    const auto layout=FastFine::layout_per_tier(tiers,widths,fine_bytes);
+    require(fine_bytes>0,"split left no fine bytes");
+    return FastFine::compute_prefix_residual(layout,levels,sigma);
+  };
+
+  // Flat 200-D spectra dominated by 3-bit tiers (<= 4 bits everywhere): must use a monotonic 2-bit prefix on the
+  // wide 3-bit tier (never starving it to 1 bit or inverting tier widths).
+  std::vector<float> flat200(200);
+  for (size_t i=0;i<flat200.size();++i) flat200[i]=1.0f-0.001f*float(i);
+  {
+    const std::vector<tq::TieredQTier> tiers={{0,2,4,0,0},{2,196,3,0,8},{198,2,2,0,596}};
+    const auto cfg=tq::TieredQConfig::target_code_bits(200,600);
+    const auto widths=FastFine::plan_split_prefix(tiers,levels,flat200,cfg,false);
+    require(widths.size()==tiers.size() && is_monotonic(widths) && widths[1]>=2,
+            "3-bit-dominated flat <=4-bit model starved its wide 3-bit tier");
+    require(check_residual(tiers,widths,flat200)<=tq::tieredq_detail::split_target_residual,
+            "600-bit flat split residual exceeded target");
+  }
+  {
+    const std::vector<tq::TieredQTier> tiers={{0,120,3,0,0},{120,80,2,0,360}};
+    const auto cfg=tq::TieredQConfig::target_code_bits(200,520);
+    const auto widths=FastFine::plan_split_prefix(tiers,levels,flat200,cfg,false);
+    require(widths==std::vector<uint32_t>({2,1}) && is_monotonic(widths),
+            "520-bit flat 3/2-bit model should split monotonically as {2, 1}");
+    require(check_residual(tiers,widths,flat200)<=tq::tieredq_detail::split_max_acceptable_residual,
+            "520-bit flat split residual exceeded bound");
+  }
+  // A flat <=4-bit model that cannot reach acceptable residual under the 2/3 cap (256-D at ~2.03 b/d) must not split.
+  {
+    std::vector<float> flat256(256);
+    for (size_t i=0;i<flat256.size();++i) flat256[i]=1.0f-0.001f*float(i);
+    const std::vector<tq::TieredQTier> tiers={{0,8,3,0,0},{8,248,2,0,24}};
+    const auto cfg=tq::TieredQConfig::target_code_bits(256,520);
+    const auto widths=FastFine::plan_split_prefix(tiers,levels,flat256,cfg,false);
+    require(widths.empty(),"high-residual <=4-bit flat model should fall back to 1-pass lookup");
+  }
+  // At 3.5 b/d (104x4, 96x3), a 2-bit/dim prefix fits cleanly with low residual and should still split.
+  {
+    const std::vector<tq::TieredQTier> tiers={{0,104,4,0,0},{104,96,3,0,416}};
+    const auto cfg=tq::TieredQConfig::target_code_bits(200,704);
+    const auto widths=FastFine::plan_split_prefix(tiers,levels,flat200,cfg,false);
+    require(widths==std::vector<uint32_t>({2,2}),"3.5 b/d flat model should keep its 2-bit/dim split");
+    require(check_residual(tiers,widths,flat200)<=tq::tieredq_detail::split_max_acceptable_residual,
+            "3.5 b/d split residual exceeded bound");
+  }
+  // Same 3-bit-dominated flat spectrum with a 5-bit head tier (needs_lookup = true): cap relaxation prevents 1-bit starvation.
+  {
+    const std::vector<tq::TieredQTier> tiers={{0,2,5,0,0},{2,196,3,0,10},{198,2,2,0,598}};
+    const auto cfg=tq::TieredQConfig::target_code_bits(200,602);
+    const auto widths=FastFine::plan_split_prefix(tiers,levels,flat200,cfg,false);
+    require(widths.size()==tiers.size() && is_monotonic(widths) && widths[1]>=2,
+            "needs_lookup flat model starved its wide 3-bit tier");
+    require(check_residual(tiers,widths,flat200)<=tq::tieredq_detail::split_max_acceptable_residual,
+            "needs_lookup relaxed split still exceeded residual bound");
+  }
+  // Wide flat 100-D model (1x7, 98x6, 1x5): must stay monotonic (never {4, 2, 4}).
+  {
+    std::vector<float> flat100(100);
+    for (size_t i=0;i<flat100.size();++i) flat100[i]=1.0f-0.001f*float(i);
+    const std::vector<tq::TieredQTier> tiers={{0,1,7,0,0},{1,98,6,0,7},{99,1,5,0,595}};
+    const auto cfg=tq::TieredQConfig::target_code_bits(100,600);
+    const auto widths=FastFine::plan_split_prefix(tiers,levels,flat100,cfg,false);
+    require(widths.size()==tiers.size() && is_monotonic(widths) && widths[1]>=2,
+            "wide flat 6-bit model produced a non-monotonic or starved prefix");
+    require(check_residual(tiers,widths,flat100)<=tq::tieredq_detail::split_max_acceptable_residual,
+            "wide flat 6-bit split residual exceeded bound");
+  }
+  // Adaptive candidate_depth: flat at 192 for low-residual steep models, scales smoothly at high residual + large N.
+  {
+    require(FastFine::candidate_depth_for(10,1'000'000,0.02)==192,"low-residual steep split inflated candidate depth");
+    require(FastFine::candidate_depth_for(100,1'000'000,0.02)==400,"low-residual split broke 4k scaling");
+    require(FastFine::candidate_depth_for(10,100'000,0.11)==192,"high-residual split inflated 100K candidate depth");
+    const size_t depth_1m=FastFine::candidate_depth_for(10,1'000'000,0.11);
+    require(depth_1m>=450 && depth_1m<=550,"high-residual 1M candidate depth out of expected range");
+    require(FastFine::candidate_depth_for(10,100'000'000,0.11)==tq::tieredq_detail::split_max_auto_candidates,
+            "high-residual candidate depth exceeded auto cap");
+    require(FastFine::candidate_depth_for(400,100'000'000,0.11)==1600,"large-k candidate depth dropped below 4k");
+    require(FastFine::candidate_depth_for(10,50,0.11)==50,"candidate depth exceeded document count");
+  }
+  // End-to-end 3-bit-dominated 200-D flat-spectrum monotonicity & fast-vs-full recall test (#89):
+  // recall@10 must rise strictly with code_bits across the 512-bit / 3-bit boundary (both Cosine and L2),
+  // and fast-scan recall at 600 bits must stay close to full-scan recall.
+  {
+    constexpr uint32_t d=200,c=64;
+    constexpr size_t n=20000,train_n=8192,qn=128,topk=10;
+    std::mt19937 rng(89);
+    std::normal_distribution<float> norm;
+    auto make_unit=[&](size_t count) {
+      std::vector<float> out(count*d);
+      for (size_t i=0;i<count;++i) {
+        double s2=0;
+        for (uint32_t j=0;j<d;++j) {
+          const float v=norm(rng)*(1.0f-0.001f*float(j));
+          out[i*d+j]=v;
+          s2+=double(v)*v;
+        }
+        const float inv=float(1.0/std::sqrt(s2));
+        for (uint32_t j=0;j<d;++j) out[i*d+j]*=inv;
+      }
+      return out;
+    };
+    const auto base=make_unit(n);
+    // Construct queries near random base points so exact top-10 neighbors span a smooth recall curve across 1-4 b/d.
+    std::vector<float> probe(qn*d);
+    for (size_t q=0;q<qn;++q) {
+      const float* anchor=base.data()+((q*151)%n)*d;
+      double s2=0;
+      for (uint32_t j=0;j<d;++j) {
+        const float v=anchor[j]+0.85f*norm(rng)/std::sqrt(float(d));
+        probe[q*d+j]=v;
+        s2+=double(v)*v;
+      }
+      const float inv=float(1.0/std::sqrt(s2));
+      for (uint32_t j=0;j<d;++j) probe[q*d+j]*=inv;
+    }
+    std::vector<uint32_t> truth(qn*topk);
+    for (size_t q=0;q<qn;++q) {
+      const float* qv=probe.data()+q*d;
+      std::vector<float> s(n);
+      std::vector<uint32_t> id(n);
+      std::iota(id.begin(),id.end(),0u);
+      for (size_t i=0;i<n;++i) s[i]=std::inner_product(qv,qv+d,base.data()+i*d,0.f);
+      std::partial_sort(id.begin(),id.begin()+topk,id.end(),[&](uint32_t a,uint32_t b) { return s[a]>s[b]; });
+      std::copy_n(id.begin(),topk,truth.data()+q*topk);
+    }
+    auto recall_of=[&](const std::vector<uint32_t>& ids) {
+      size_t hits=0;
+      for (size_t q=0;q<qn;++q)
+        for (size_t i=0;i<topk;++i)
+          hits+=std::count(truth.begin()+q*topk,truth.begin()+(q+1)*topk,ids[q*topk+i]);
+      return double(hits)/double(qn*topk);
+    };
+    auto eval_metric=[&](tq::TieredQMetric metric,const std::vector<uint32_t>& budgets) {
+      double prev_recall=-1.0;
+      for (uint32_t budget:budgets) {
+        auto cfg=tq::TieredQConfig::target_code_bits(d,budget);
+        cfg.num_centroids=c;
+        cfg.metric=metric;
+        cfg.target_mode=tq::TieredQIndexMode::fast;
+        cfg.expected_rows=n;
+        const auto codec=tq::TieredQ::train(cfg,base.data(),train_n,0);
+        tq::TieredQIndex fast(codec,tq::TieredQIndexMode::fast);
+        fast.add(base.data(),n);
+        std::vector<float> fscores(qn*topk);
+        std::vector<uint32_t> fids(qn*topk);
+        fast.search_batch(probe.data(),qn,topk,fscores.data(),fids.data());
+        const double r_fast=recall_of(fids);
+        require(r_fast>prev_recall,"fast-scan recall@10 failed to rise monotonically with bit budget (#89)");
+        prev_recall=r_fast;
+        if (budget==600u) {
+          size_t three_bit_dims=0;
+          for (const auto& t:codec.tiers()) if (t.bits==3) three_bit_dims+=t.dimensions;
+          require(three_bit_dims>=150,"fixture is not dominated by 3-bit tiers");
+          tq::TieredQIndex full(codec,tq::TieredQIndexMode::full);
+          full.add(base.data(),n);
+          std::vector<float> escores(qn*topk);
+          std::vector<uint32_t> eids(qn*topk);
+          full.search_batch(probe.data(),qn,topk,escores.data(),eids.data());
+          const double r_full=recall_of(eids);
+          require(r_fast>=r_full-0.02,"3-bit-dominated fast-scan recall@10 drifted below full scan (#89)");
+        }
+      }
+    };
+    eval_metric(tq::TieredQMetric::cosine,{200u,400u,520u,600u,700u,800u});
+    eval_metric(tq::TieredQMetric::l2,{400u,600u,800u});
+  }
+}
 } // namespace
 
 void tieredq_fast_fine_tests() {
@@ -404,4 +587,5 @@ void tieredq_fast_fine_tests() {
   high_bit_l2_monotonicity_test();
   rescoring_test(8,tq::TieredQIndexMode::fast,tq::TieredQMetric::cosine);
   narrow_split_l2_test();
+  flat_three_bit_split_regression_test();
 }

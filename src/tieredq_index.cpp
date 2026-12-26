@@ -264,10 +264,11 @@ void TieredQIndex::configure_split_pieces(const std::vector<std::pair<uint32_t,u
   size_t fine_bytes=0;
   auto tiers=FastFine::layout_pieces(codec_.tiers_,plan,fine_bytes);
   if (!fine_bytes) bad("empty fine suffix");
-  auto prefix_books=tieredq_detail::FastFine::build_prefix_books(tiers,codec_.levels_);
-  auto prefix=codec_.prefix_view(tieredq_detail::FastFine::prefix_tiers(tiers));
-  auto fine=std::make_shared<tieredq_detail::FastFine>(
-        tieredq_detail::FastFine{std::move(prefix),std::move(tiers),fine_bytes,nullptr,std::move(prefix_books)});
+  const double prefix_residual=FastFine::compute_prefix_residual(tiers,codec_.levels_,codec_.sigma_);
+  auto prefix_books=FastFine::build_prefix_books(tiers,codec_.levels_);
+  auto prefix=codec_.prefix_view(FastFine::prefix_tiers(tiers));
+  auto fine=std::make_shared<FastFine>(
+        FastFine{std::move(prefix),std::move(tiers),fine_bytes,nullptr,std::move(prefix_books),prefix_residual});
   fine_tiers_=fine;
   const auto geometry=make_fast_storage(nullptr,0);
   const TieredQ& view=fine->prefix;
