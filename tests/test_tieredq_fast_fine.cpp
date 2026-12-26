@@ -5,6 +5,7 @@
 #include "tieredq/tieredq_blocks.h"
 #include "tieredq/tieredq_refinement.h"
 #include "tieredq_train_codebook.h"
+#include "tieredq_train_codebook_data.h"
 #include "tieredq_lookup_layout.h"
 #include <algorithm>
 #include <cmath>
@@ -25,8 +26,8 @@ constexpr double score_tolerance=1e-4;
 
 // Every refined level lies inside its prefix level's nearest-level cell, sorted and cell major.
 void refined_book_test() {
-  for (unsigned width=tq::tieredq_detail::additive_wide_max_bits;width<=tq::tieredq_detail::widest_code_bits;++width) {
-    const auto& prefix=tq::tieredq_detail::additive_wide_codebook(width);
+  for (unsigned width=tq::tieredq_detail::min_fine_prefix_bits;width<=tq::tieredq_detail::widest_code_bits;++width) {
+    const auto& prefix=tq::tieredq_detail::gaussian_codebooks()[width];
     for (unsigned fine=1;width+fine<=widest_fast_bits;++fine) {
       const auto book=tq::tieredq_detail::refined_prefix_codebook(prefix,fine);
       require(book.size()==prefix.size()<<fine,"refined book size");
@@ -52,6 +53,7 @@ std::vector<float> decaying_rows(size_t count,std::mt19937& random,double decay=
 tq::TieredQ train(const std::vector<float>& data,uint32_t bits_per_dim,bool fine,
                   tq::TieredQIndexMode target=tq::TieredQIndexMode::fast,tq::TieredQMetric metric=tq::TieredQMetric::inner_product) {
   tq::TieredQConfig config{dimensions,bits_per_dim*dimensions,centroids};
+  if (target==tq::TieredQIndexMode::fast && metric!=tq::TieredQMetric::l2 && bits_per_dim<8) config.max_scan_bits=bits_per_dim;
   config.fine_tiers=fine; config.target_mode=target; config.metric=metric;
   // Fine tiers need the 1.5 power's wide top ranks; these rows vary in norm and would default to 0.5 (#76).
   if (metric==tq::TieredQMetric::inner_product) config.allocation_power=1.5;
@@ -63,13 +65,10 @@ uint32_t widest(const tq::TieredQ& codec) {
   return out;
 }
 
-// Training adds fine tiers to steep spectra at the automatic prefix width unless switched off: fast IP/cosine
-// targets over the additive prefix, full IP/cosine targets (exact fast scores) and L2 targets over the 8-bit
-// Lloyd-Max prefix.
 void policy_test() {
   std::mt19937 random(26);
   const auto steep=decaying_rows(rows,random);
-  for (uint32_t bits_per_dim=tq::tieredq_detail::additive_wide_max_bits;bits_per_dim<=tq::tieredq_detail::widest_code_bits;++bits_per_dim) {
+  for (uint32_t bits_per_dim=tq::tieredq_detail::min_fine_prefix_bits;bits_per_dim<=tq::tieredq_detail::widest_code_bits;++bits_per_dim) {
     const auto codec=train(steep,bits_per_dim,true);
     require(codec.fast_prefix_bits()==bits_per_dim && widest(codec)>bits_per_dim,"training skipped fine tiers");
     const auto off=train(steep,bits_per_dim,false);
@@ -186,15 +185,13 @@ void blocks_test(const tq::TieredQ& codec,const std::vector<float>& data,const s
   require(double(agree)/double(queries*k)>=min_agreement,"fine-tier blocks hits differ from the flat index");
 }
 
-// Fine-tier fast search of a fast target (nibble prefix scan) or a full target (exact prefix scan): batch equals single
+// Fine-tier fast search of a fast target (per-tier prefix scan) or a full target (exact prefix scan): batch equals single
 // search, rescored scores equal the full-width codes' exact scores, and the index round-trips.
 void rescoring_test(uint32_t bits_per_dim,tq::TieredQIndexMode target,tq::TieredQMetric metric=tq::TieredQMetric::inner_product) {
   std::mt19937 random(26);
   const auto data=decaying_rows(rows,random),probe=decaying_rows(queries,random);
   const auto codec=train(data,bits_per_dim,true,target,metric);
-  const uint32_t prefix=(target==tq::TieredQIndexMode::fast && metric!=tq::TieredQMetric::l2)
-                            ? bits_per_dim
-                            : tq::tieredq_detail::widest_code_bits;
+  const uint32_t prefix=codec.config().max_scan_bits ? codec.config().max_scan_bits : 8;
   require(codec.fast_prefix_bits()==prefix && widest(codec)>prefix+(metric==tq::TieredQMetric::l2 ? 0u : 2u),
           "fixture allocates no fine tier past its prefix");
   require(codec.config().code_bits<=bits_per_dim*dimensions,"fine-tier model exceeds its code budget");
@@ -334,10 +331,11 @@ void narrow_split_l2_test() {
 void tieredq_fast_fine_tests() {
   refined_book_test();
   policy_test();
-  for (uint32_t bits_per_dim=tq::tieredq_detail::additive_wide_max_bits;bits_per_dim<=tq::tieredq_detail::widest_code_bits;++bits_per_dim)
+  for (uint32_t bits_per_dim=tq::tieredq_detail::min_fine_prefix_bits;bits_per_dim<=tq::tieredq_detail::widest_code_bits;++bits_per_dim)
     rescoring_test(bits_per_dim,tq::TieredQIndexMode::fast);
   rescoring_test(tq::tieredq_detail::widest_code_bits,tq::TieredQIndexMode::full);
   rescoring_test(tq::tieredq_detail::widest_code_bits,tq::TieredQIndexMode::fast,tq::TieredQMetric::l2);
   high_bit_l2_monotonicity_test();
+  rescoring_test(8,tq::TieredQIndexMode::fast,tq::TieredQMetric::cosine);
   narrow_split_l2_test();
 }

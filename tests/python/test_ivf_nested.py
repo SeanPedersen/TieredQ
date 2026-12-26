@@ -91,7 +91,7 @@ def test_ivf_fine_tiers_match_the_flat_index_and_round_trip(tmp_path):
     flat = TieredQIndex(DIMENSIONS, bits)
     ivf.build(vectors)
     flat.add(vectors)
-    assert flat.fast_prefix_bits > 0
+    assert flat.fast_prefix_bits == 8
     scores, ids = ivf.search(queries, k=K, nprobe=ivf.lists)
     flat_scores, flat_ids = flat.search(queries, k=K)
     np.testing.assert_array_equal(ids, flat_ids)

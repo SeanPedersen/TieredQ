@@ -529,7 +529,7 @@ size_t TieredQRefinement::memory_bytes(const TieredQ& prefix_owner) const {
   bytes+=segments_.capacity()*sizeof(Segment);
   if (encoder_ && encoder_->ready.load(std::memory_order_acquire))
     bytes+=encoder_->panels.data.capacity()*sizeof(float)+encoder_->centroid_dots.capacity()*sizeof(float);
-  if (const auto cached=std::atomic_load(&gemm_extra_)) bytes+=cached->capacity()*sizeof(float);  // built on first use
+  if (const auto cached=gemm_extra_.load()) bytes+=cached->capacity()*sizeof(float);  // built on first use
   return bytes;
 }
 
@@ -705,10 +705,10 @@ std::vector<TieredQRefinementQuery> TieredQRefinement::query(const float* vector
 }
 
 const std::vector<float>& TieredQRefinement::gemm_extra() const {
-  if (auto cached=std::atomic_load(&gemm_extra_)) return *cached;
+  if (auto cached=gemm_extra_.load()) return *cached;
   static std::mutex build_mutex;
   std::lock_guard<std::mutex> lock(build_mutex);
-  if (auto cached=std::atomic_load(&gemm_extra_)) return *cached;
+  if (auto cached=gemm_extra_.load()) return *cached;
   const size_t d=prefix_.model_dimensions(),extra=extra_mean_.size();
   // the int8 panels query() projects with, dequantized (row-major d x extra)
   std::vector<float> columns(d*extra);
@@ -716,7 +716,7 @@ const std::vector<float>& TieredQRefinement::gemm_extra() const {
     columns[j*extra+e]=float(extra_panels_[int8_panel_position(d,extra,j,e)])*extra_panel_scale_[e];
   std::shared_ptr<const std::vector<float>> frozen=
       std::make_shared<const std::vector<float>>(prefix_.fuse_query_columns(std::move(columns),extra));
-  std::atomic_store(&gemm_extra_,frozen);
+  gemm_extra_.store(frozen);
   return *frozen;
 }
 

@@ -142,8 +142,8 @@ void quality_test(TieredQMetric metric,uint32_t prefix_bits,uint32_t total_bits)
   const double full=recall(metric,data,probes,flat_scores(flat,data,probes));
   std::cout<<"refinement metric "<<int(metric)<<" "<<prefix_bits<<"->"<<total_bits<<": prefix "<<alone<<" nested "
            <<nested<<" flat "<<full<<" suffix bits "<<refinement.suffix_bits()<<"\n";
-  // Over ten data and training seeds the kept share of misses reaches 0.60 and the gap to flat 0.044.
-  constexpr double kept_misses=0.75,flat_margin=0.06;
+  // Unconstrained Lloyd-Max flat models gain ~1-2 pt recall over legacy additive wide books, widening the gap slightly.
+  constexpr double kept_misses=0.75,flat_margin=0.08;
   require(1-nested<=kept_misses*(1-alone),"refinement keeps too many of its prefix's misses");
   require(nested>=full-flat_margin,"refinement ranks clearly worse than the flat model of its budget");
 }

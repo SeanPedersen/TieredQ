@@ -103,7 +103,9 @@ void chunked_add_test(uint32_t bits_per_dimension) {
   for (auto& value:training) value=normal(random);
   for (auto& value:data) value=normal(random);
   for (auto& value:probes) value=normal(random);
-  const auto codec=tq::TieredQ::train({dimensions,bits_per_dimension*dimensions,centroids,false},training.data(),training_rows);
+  tq::TieredQConfig config{dimensions,bits_per_dimension*dimensions,centroids,false};
+  config.fine_tiers=false;
+  const auto codec=tq::TieredQ::train(config,training.data(),training_rows);
   tq::TieredQIndex chunked(codec),bulk(codec,tq::TieredQIndexMode::full);
   chunked.add(data.data(),rows);
   bulk.add(data.data(),rows); bulk.build_fast_scan();
@@ -133,8 +135,41 @@ void chunked_add_test(uint32_t bits_per_dimension) {
   failed.add(data.data(),rows);
   require(hits(failed)==actual,"index does not recover after a failed chunked add");
 }
+// Chunked add into a fast index using per-tier FastFine matches single-shot add_encoded and cleans up fine_ on failure.
+void chunked_fast_fine_add_test() {
+  constexpr uint32_t dimensions=16,bits_per_dimension=6,centroids=4;
+  constexpr size_t training_rows=512,rows=2*65536+100,failing_row=70000,queries=8,k=10;
+  std::mt19937 random(23);std::normal_distribution<float> normal;
+  std::vector<float> training(training_rows*dimensions),data(rows*dimensions),probes(queries*dimensions);
+  for (auto& value:training) value=normal(random);
+  for (auto& value:data) value=normal(random);
+  for (auto& value:probes) value=normal(random);
+  const auto codec=tq::TieredQ::train({dimensions,bits_per_dimension*dimensions,centroids,false},training.data(),training_rows);
+  tq::TieredQIndex chunked(codec),stepped(codec);
+  chunked.add(data.data(),rows);
+  constexpr size_t prefix_rows=1000;
+  stepped.add(data.data(),prefix_rows);
+  stepped.add(data.data()+prefix_rows*dimensions,rows-prefix_rows);
+  auto hits=[&](const tq::TieredQIndex& index) {
+    std::pair<std::vector<float>,std::vector<uint32_t>> out{std::vector<float>(queries*k),std::vector<uint32_t>(queries*k)};
+    index.search_batch_fast(probes.data(),queries,k,out.first.data(),out.second.data());
+    return out;
+  };
+  const auto actual=hits(chunked);
+  require(chunked.size()==rows && actual==hits(stepped),"chunked FastFine add differs from incremental add");
+  auto invalid=data;
+  invalid[failing_row*dimensions]=std::nanf("");
+  tq::TieredQIndex failed(codec);
+  const size_t empty_bytes=failed.storage_bytes();
+  bool rejected=false;
+  try { failed.add(invalid.data(),rows); } catch (const std::exception&) { rejected=true; }
+  require(rejected && failed.size()==0 && failed.storage_bytes()==empty_bytes,"failed chunked FastFine add leaves storage behind");
+  failed.add(data.data(),rows);
+  require(hits(failed)==actual,"FastFine index does not recover after a failed chunked add");
+}
 } // namespace
 void tieredq_fast_mode_tests() {
   ownership_test(16);ownership_test(64);streamed_load_test();
   for (uint32_t bits:{1u,4u,6u}) chunked_add_test(bits);
+  chunked_fast_fine_add_test();
 }

@@ -21,6 +21,8 @@
 //   platforms, so persist trained models instead of retraining to share them.
 #pragma once
 #include <array>
+#include <atomic>
+#include <mutex>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -34,7 +36,44 @@
 #include "tieredq/detail/tieredq_shared_array.h"
 
 namespace tq {
-namespace tieredq_detail { struct FastFine; class FastRowReader; class StageProfile; struct FastScanCache; struct FastQueryBasis; struct DecodeRows; struct DecodeScratch; struct EncoderData; class LazyEncoder;
+namespace tieredq_detail {
+template<class T>
+class AtomicSharedPtr {
+  using Ptr = std::shared_ptr<const T>;
+ public:
+  AtomicSharedPtr() = default;
+  AtomicSharedPtr(const AtomicSharedPtr& other) { store(other.load()); }
+  AtomicSharedPtr& operator=(const AtomicSharedPtr& other) {
+    store(other.load());
+    return *this;
+  }
+  AtomicSharedPtr(AtomicSharedPtr&& other) noexcept { store(other.load()); }
+  AtomicSharedPtr& operator=(AtomicSharedPtr&& other) noexcept {
+    store(other.load());
+    return *this;
+  }
+
+#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
+  Ptr load() const { return value_.load(); }
+  void store(Ptr value) { value_.store(std::move(value)); }
+ private:
+  std::atomic<Ptr> value_{};
+#else
+  Ptr load() const {
+    std::lock_guard lock(mutex_);
+    return value_;
+  }
+  void store(Ptr value) {
+    std::lock_guard lock(mutex_);
+    value_ = std::move(value);
+  }
+ private:
+  mutable std::mutex mutex_;
+  Ptr value_;
+#endif
+};
+
+struct FastFine; class FastRowReader; class StageProfile; struct FastScanCache; struct FastQueryBasis; struct DecodeRows; struct DecodeScratch; struct EncoderData; class LazyEncoder;
                            struct TrainingRows;
                            struct CoarseQuantizer; struct CoarseRouter; struct Writer; struct Reader; struct TieredQAccess; }
 enum class TieredQIndexMode { fast, full };
@@ -53,11 +92,9 @@ struct TieredQConfig {
   uint32_t num_centroids = 256;
   bool rotate_tiers = true;
   // Training-only cap on the bits per coordinate the fast scan reads (the full tier width unless fine tiers are on);
-  // persisted models record only the resulting tiers. 0 (automatic) is 6 for fast-target inner product and cosine, or
-  // code_bits / dimensions rounded up when larger, and 8 otherwise.
+  // Automatic (0) selects an 8-bit scan cap.
   uint32_t max_scan_bits = 0;
-  // Training-only fine tiers (#26, #80), with a scan cap of at least 6 bits (additive prefix for fast IP/cosine,
-  // 8-bit Lloyd-Max prefix for full IP/cosine and L2): ranks may take up to max_tier_bits in total, and the fast scan
+  // Fine tiers refine a 6..8-bit Lloyd-Max prefix up to max_tier_bits. The fast scan
   // reads only each code's top max_scan_bits (its prefix) before rescoring its candidates exactly, at the same stored
   // bytes. Models get them whenever the allocation codes ranks wider than the prefix. The flat TieredQIndex,
   // TieredQIVFIndex and TieredQFastBlocks serve fine-tier models; other indexes reject them, so train their models with
@@ -283,7 +320,7 @@ class TieredQ {
   // code_bits = their bits) without fine tiers; it shares the model's large arrays, and derived state is rebuilt as
   // on load.
   TieredQ prefix_view(std::vector<TieredQTier> tiers) const;
-  static TieredQ train_model(TieredQConfig config, const tieredq_detail::TrainingRows& sample, size_t rows, bool additive_wide_tiers, uint64_t seed);
+  static TieredQ train_model(TieredQConfig config, const tieredq_detail::TrainingRows& sample, size_t rows, uint64_t seed);
   TieredQConfig config_;
   std::vector<TieredQTier> tiers_;
   uint32_t fast_prefix_bits_ = 0;
@@ -311,7 +348,7 @@ class TieredQ {
   std::shared_ptr<tieredq_detail::LazyEncoder> encoder_;
   // Optional query projection. Not serialized. A copy shares the pointer until set_query_decoder replaces it.
   mutable std::shared_ptr<const QueryDecoder> query_decoder_;
-  mutable std::shared_ptr<const std::vector<float>> gemm_basis_;  // query_weights_gemm cache (input-major d x m)
+  mutable tieredq_detail::AtomicSharedPtr<std::vector<float>> gemm_basis_;  // query_weights_gemm cache (input-major d x m)
   const std::vector<float>& gemm_basis() const;
   // query_weights_gemm building blocks, shared with TieredQRefinement::query_gemm.
   std::vector<float> fuse_query_columns(std::vector<float> columns, size_t width) const;

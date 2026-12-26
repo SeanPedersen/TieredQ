@@ -28,7 +28,6 @@ void require(bool condition,const char* message) { if (!condition) throw std::ru
 // A byte-table range kernel: scores [first, first + count) of one query.
 using LookupRangeKernel=void(*)(const FastScanCache&,const FastScanLookupQuery&,size_t,size_t,float*);
 // Its pruned counterpart: rejected documents score -inf.
-using LookupPrunedKernel=void(*)(const FastScanCache&,const FastScanLookupQuery&,size_t,size_t,float*,const LookupRangeCheckpoint&);
 #ifdef TQ_TEST_X86_LOOKUP
 void wide_kernel_range_test(bool avx512) {
   constexpr size_t dimensions=5,count=4097,code_bytes=4,stride=9;
@@ -211,66 +210,16 @@ void lookup_kernel_test(size_t count,LookupRangeKernel kernel,const LookupLayout
   scan(zero_query,0,count,scores.data());
   require(std::all_of(scores.begin(),scores.begin()+count,[](float x){return x==0;}),"zero byte-table query differs");
 }
-// Range checkpoint: survivors keep the unpruned kernel's score bits; with the exact bound only scores below the
-// threshold drop. Range starts at first_offset exercise chunks that begin inside a block. Prefixes are automatic
-// (a share of sections) and explicit (fast_range_prefix_tiers tiers).
-void lookup_range_checkpoint_test(const FastScanCache& cache,const std::vector<TieredQTier>& tiers,
-    const std::vector<FastScanLookupQuery>& queries,LookupRangeKernel full,LookupPrunedKernel pruned_kernel) {
-  const size_t sections=cache.lookup->section_ends.size();
-  for (double confidence:{0.0,8.0}) {
-    const double share=confidence>0 ? lookup_confident_suffix_share : lookup_exact_suffix_share;
-    const size_t suffix=std::max<size_t>(1,size_t(std::lround(share*double(sections))));
-    const size_t tiered=lookup_tier_prefix_sections(*cache.lookup,tiers,fast_range_prefix_tiers);
-    const size_t expected=tiered ? std::min(tiered,sections-suffix) : sections-suffix;
-    require(lookup_prefix_sections(*cache.lookup,tiers,TieredQPruning::automatic_prefix,confidence)==expected,
-        "automatic prefix leaves the wrong suffix share");
-  }
-  constexpr size_t first_offset=3*fast_list_alignment,offset_count=700;
-  const size_t count=cache.count;
-  for (size_t prefix_tiers:{size_t(TieredQPruning::automatic_prefix),fast_range_prefix_tiers}) {
-    require(lookup_range_checkpoint_supported(cache,tiers,prefix_tiers),"wide test model has no lookup suffix");
-    size_t rejected=0;
-    for (const auto& query:queries) {
-      std::vector<float> reference(count);
-      full(cache,query,0,count,reference.data());
-      std::vector<float> sorted(reference);
-      std::sort(sorted.begin(),sorted.end());
-      for (double confidence:{0.0,8.0}) for (float threshold:{-std::numeric_limits<float>::infinity(),sorted[count/2],
-          sorted[count*9/10],sorted[count-1],std::numeric_limits<float>::infinity()}) for (size_t first:{size_t(0),first_offset}) {
-        const size_t n=first ? offset_count : count;
-        const LookupRangeCheckpoint checkpoint{prepare_lookup_range_bounds(cache,tiers,query,prefix_tiers,confidence),threshold};
-        std::vector<float> pruned(n);
-        pruned_kernel(cache,query,first,n,pruned.data(),checkpoint);
-        for (size_t i=0;i<n;++i) {
-          const float unpruned=reference[first+i];
-          const bool dropped=pruned[i]==-std::numeric_limits<float>::infinity();
-          require(dropped || std::bit_cast<uint32_t>(pruned[i])==std::bit_cast<uint32_t>(unpruned),"pruned lookup changed a surviving score");
-          require(!dropped || confidence>0 || unpruned<threshold,"exact lookup bound rejected a competitive document");
-          rejected+=dropped;
-        }
-      }
-    }
-    require(rejected>0,"lookup range checkpoint rejected nothing");
-  }
-}
-// Wide additive models: range-sorted groups and fine sections score alike on every backend and query grouping (#13).
-void wide_additive_backend_test(bool fine) {
-  constexpr size_t dimensions=48,count=1031,centroids=3,query_count=19;
-  constexpr float tolerance=2e-5f;
+using LookupPrunedKernel=void(*)(const FastScanCache&,const FastScanLookupQuery&,size_t,size_t,float*,const LookupRangeCheckpoint&);
+void lookup_range_checkpoint_test(LookupRangeKernel full,LookupPrunedKernel pruned_kernel) {
+  constexpr size_t dimensions=288,count=1031,centroids=3,query_count=8,first_offset=3*fast_list_alignment,offset_count=700;
   std::vector<std::vector<float>> levels(gaussian_codebooks().begin(),gaussian_codebooks().end());
   levels[split_code_bits]=additive_three_codebook();
-  for (uint32_t b=lookup_code_bits+1;b<=widest_code_bits;++b) levels[b]=additive_wide_codebook(b);
-  std::vector<TieredQTier> tiers;
-  uint32_t start=0,offset=0;
-  for (uint32_t bits:{8u,7u,6u,5u,4u,3u,2u,1u}) {
-    if (!fine && bits>=fine_section_min_bits) continue;
-    constexpr uint32_t tier_dimensions=5;
-    tiers.push_back({start,tier_dimensions,bits,0,offset}); start+=tier_dimensions; offset+=tier_dimensions*bits;
-  }
-  const size_t weights=start,code_bytes=(offset+CHAR_BIT-1)/CHAR_BIT,stride=code_bytes+TieredQ::metadata_bytes;
-  std::vector<float> basis(dimensions*weights),sigma(weights),mean(weights),centers(dimensions*centroids),norms(centroids,1);
+  const std::vector<TieredQTier> tiers{{0,64,4,0,0},{64,32,3,0,256},{96,64,2,0,352},{160,128,1,0,480}};
+  constexpr size_t code_bytes=76,stride=code_bytes+TieredQ::metadata_bytes;
+  std::vector<float> basis(dimensions*dimensions),sigma(dimensions),mean(dimensions),centers(dimensions*centroids),norms(centroids,1);
   for (size_t i=0;i<basis.size();++i) basis[i]=std::sin(float(i));
-  for (size_t i=0;i<weights;++i) { sigma[i]=1/float(i+1); mean[i]=std::cos(float(i)); }
+  for (size_t i=0;i<dimensions;++i) { sigma[i]=1/float(i+1); mean[i]=std::cos(float(i)); }
   for (size_t i=0;i<centers.size();++i) centers[i]=float(i)/centers.size();
   const std::vector<uint16_t> fp32_basis_only;
   const FastQueryBasis source{basis,fp32_basis_only,sigma,centers,norms,dimensions};
@@ -285,60 +234,40 @@ void wide_additive_backend_test(bool fine) {
     layout.store_half(row,layout.factor_offset(),1);
     layout.store_half(row,layout.correction_offset(),.25);
   }
-  const auto cache=build_fast_lookup_cache(levels,tiers,map,count,stride,code_bytes,centroids,rows.data(),sigma);
+  const auto cache=build_fast_lookup_cache(levels,tiers,map,count,stride,code_bytes,centroids,rows.data());
   const auto& lookup=*cache->lookup;
-  require(lookup.section_ends.back()==lookup.groups.size(),"sections do not cover the groups");
-  require(fine==(lookup.section_ends.front()==lookup_fine_scale_groups),"wrong section size");
+  require(lookup.section_ends.size()>=2 && lookup.section_ends.back()==lookup.groups.size(),"multi-section narrow lookup layout");
   std::vector<FastScanLookupQuery> queries(query_count);
-  std::vector<FastScanScalarQuery> scalar(query_count);
-  std::vector<std::vector<float>> outputs(query_count);
   for (size_t q=0;q<query_count;++q) {
     std::vector<float> input(dimensions);
     for (size_t i=0;i<dimensions;++i) input[i]=std::cos(float(q*dimensions+i));
     queries[q]=prepare_fast_lookup_query(lookup,input.data(),source);
-    scalar[q].lookup=queries[q];
-    outputs[q]=project_fast_query(map,input.data(),source);
-    FastScanLookupQuery portable; portable.tables.assign(queries[q].tables.size(),0);
-    fast_lookup_tables_scalar(lookup,outputs[q].data(),portable);
-    require(portable.tables==queries[q].tables && portable.scales==queries[q].scales,"wide tables differ from portable build");
   }
-  std::vector<float> reference(query_count*count);
-  for (size_t q=0;q<query_count;++q) scan_fast_scalar_tile(*cache,&scalar[q],1,0,count,reference.data()+q*count,count);
-  auto same=[&](const std::vector<float>& scores,const char* message) {
-    for (size_t i=0;i<reference.size();++i) require(std::fabs(scores[i]-reference[i])<=tolerance*(1+std::fabs(reference[i])),message);
-  };
-#ifdef TQ_TEST_X86_LOOKUP
-  std::vector<FastScanQueryX86> x86(query_count);
-  for (size_t q=0;q<query_count;++q) x86[q].lookup=queries[q];
-  // Grouped calls span full and partial query groups, as the batch drivers issue them.
-  auto grouped=[&](auto scan,size_t group) {
-    std::vector<float> scores(query_count*count);
-    for (size_t q=0;q<query_count;q+=group) scan(*cache,x86.data()+q,std::min(group,query_count-q),0,count,scores.data()+q*count,count);
-    return scores;
-  };
-  if (__builtin_cpu_supports("avx2")) same(grouped(scan_fast_avx2_tile,fast_scan_query_tile_avx2),"wide AVX2 scores differ from scalar");
-  if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw"))
-    same(grouped(scan_fast_avx512_tile,fast_scan_query_tile_x86),"wide AVX-512 scores differ from scalar");
-#endif
-  // Independent score from whole levels: table rounding bounds the error by half a scale per group.
-  for (size_t q=0;q<query_count;++q) for (size_t d=0;d<count;++d) {
-    const size_t cid=d%centroids;
-    double exact=queries[q].centroid_scores[cid]+queries[q].correction_weights[cid]*.25,bound=1e-3;
-    for (const auto& tier:tiers) for (uint32_t j=0;j<tier.dimensions;++j)
-      exact+=outputs[q][tier.start+j]*levels[tier.bits][read_code(rows.data()+d*stride,tier.bit_offset+j*tier.bits,tier.bits)];
-    for (size_t section=0,first=0;section<lookup.section_ends.size();first=lookup.section_ends[section++])
-      bound+=(lookup.section_ends[section]-first)*queries[q].scales[section]/2;
-    require(std::fabs(reference[q*count+d]-exact)<=bound,"wide nibble score differs from whole-code levels");
+  for (size_t prefix_tiers:{size_t(TieredQPruning::automatic_prefix),size_t(2)}) {
+    require(lookup_range_checkpoint_supported(*cache,tiers,prefix_tiers),"narrow test model has no lookup suffix");
+    size_t rejected=0;
+    for (const auto& query:queries) {
+      std::vector<float> reference(count);
+      full(*cache,query,0,count,reference.data());
+      std::vector<float> sorted(reference);
+      std::sort(sorted.begin(),sorted.end());
+      for (double confidence:{0.0,8.0}) for (float threshold:{-std::numeric_limits<float>::infinity(),sorted[count/2],
+          sorted[count*9/10],sorted[count-1],std::numeric_limits<float>::infinity()}) for (size_t first:{size_t(0),first_offset}) {
+        const size_t n=first ? offset_count : count;
+        const LookupRangeCheckpoint checkpoint{prepare_lookup_range_bounds(*cache,tiers,query,prefix_tiers,confidence),threshold};
+        std::vector<float> pruned(n);
+        pruned_kernel(*cache,query,first,n,pruned.data(),checkpoint);
+        for (size_t i=0;i<n;++i) {
+          const float unpruned=reference[first+i];
+          const bool dropped=pruned[i]==-std::numeric_limits<float>::infinity();
+          require(dropped || std::bit_cast<uint32_t>(pruned[i])==std::bit_cast<uint32_t>(unpruned),"pruned lookup changed a surviving score");
+          require(!dropped || confidence>0 || unpruned<threshold,"exact lookup bound rejected a competitive document");
+          rejected+=dropped;
+        }
+      }
+    }
+    require(rejected>0,"lookup range checkpoint rejected nothing");
   }
-  if (!fine) return;
-#ifdef TQ_TEST_NEON_LOOKUP
-  lookup_range_checkpoint_test(*cache,tiers,queries,scan_fast_lookup_neon_range,scan_range_lookup_neon);
-#else
-  if (__builtin_cpu_supports("avx2"))
-    lookup_range_checkpoint_test(*cache,tiers,queries,scan_fast_lookup_avx2_range,scan_range_lookup_avx2);
-  if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw"))
-    lookup_range_checkpoint_test(*cache,tiers,queries,scan_fast_lookup_avx512_range,scan_range_lookup_avx512);
-#endif
 }
 constexpr size_t lookup_test_counts[]={1,7,8,9,15,16,17,31,32,33,63,64,65,255,256,257,511,512,4097};
 void lookup_kernel_tests(LookupRangeKernel kernel) {
@@ -348,10 +277,8 @@ void lookup_kernel_tests(LookupRangeKernel kernel) {
 } // namespace
 #endif
 void tieredq_lookup_tests() {
-#if defined(TQ_TEST_X86_LOOKUP) || defined(TQ_TEST_NEON_LOOKUP)
-  for (bool fine:{false,true}) wide_additive_backend_test(fine);
-#endif
 #ifdef TQ_TEST_NEON_LOOKUP
+  lookup_range_checkpoint_test(scan_fast_lookup_neon_range,scan_range_lookup_neon);
   lookup_kernel_tests(scan_fast_lookup_neon_range);
 #endif
 #ifdef TQ_TEST_X86_LOOKUP
@@ -360,6 +287,8 @@ void tieredq_lookup_tests() {
         : bool(__builtin_cpu_supports("avx2"));
     if (!available) continue;
     wide_kernel_range_test(avx512);
+    lookup_range_checkpoint_test(avx512 ? scan_fast_lookup_avx512_range : scan_fast_lookup_avx2_range,
+                                 avx512 ? scan_range_lookup_avx512 : scan_range_lookup_avx2);
     lookup_kernel_tests(avx512 ? scan_fast_lookup_avx512_range : scan_fast_lookup_avx2_range);
   }
 #endif

@@ -25,7 +25,7 @@ std::shared_ptr<tieredq_detail::FastScanCache> TieredQIndex::make_fast_storage(
     auto projection=tieredq_detail::build_fast_query_projection(codec.model_dimensions(),
         tieredq_detail::FastQueryBasis::from(codec),codec.mean_);
     return tieredq_detail::build_fast_lookup_cache(codec.levels_,codec.tiers_,std::move(projection),
-        count,codec.bytes_per_vector(),codec.code_bytes(),codec.config().num_centroids,rows,codec.sigma_,compact_meta,
+        count,codec.bytes_per_vector(),codec.code_bytes(),codec.config().num_centroids,rows,compact_meta,
         fine_tiers_ ? fine_tiers_->prefix_books : std::vector<std::vector<float>>{});
   }
   return tieredq_detail::build_fast_scan_cache(codec.levels_,codec.tiers_,codec.coded_dimensions(),
@@ -37,9 +37,8 @@ std::shared_ptr<tieredq_detail::FastScanCache> TieredQIndex::make_fast_storage(
   // code error is tiny so FP16 metadata avoids ~0.5 pp outlier-stretch loss for < 0.7% RAM.
   const bool use_compact=compact_meta &&
       uint64_t(codec_.config().code_bits)*4<=uint64_t(codec_.config().dimensions)*9;
-  // Additive wide tiers leave the FP32 code lookup for nibble tables (#13) on x86 and NEON alike.
   const TieredQ& codec=scan_codec();
-  const bool lookup=tieredq_detail::fast_lookup_supported(codec.tiers_,codec.levels_);
+  const bool lookup=tieredq_detail::fast_lookup_supported(codec.tiers_);
   if (lookup) return make_fast_storage(rows,count,true,tieredq_detail::x86_fast_level_max,use_compact);
   if (tieredq_detail::fast_code_lookup_supported(codec.tiers_))
     return make_fast_storage(rows,count,false,tieredq_detail::fast_code_lookup_levels,use_compact);
@@ -146,7 +145,7 @@ void TieredQIndex::add(const float* rows,size_t count) {
       add_encoded(encoded.data(),n);
       if (!first) reserve_rows(count);
     }
-  } catch (...) { fast_.reset(); count_=0; throw; }
+  } catch (...) { fast_.reset(); std::vector<uint8_t>().swap(fine_); count_=0; throw; }
 }
 void TieredQIndex::reserve_rows(size_t count) {
   tieredq_detail::reserve_fast_rows(*fast_,count);

@@ -92,7 +92,7 @@ class TieredQRefinement {
   // Encoder-only state (every position's basis as FP32 panels, centroid projections), built on first use.
   std::shared_ptr<tieredq_detail::RefinementEncoder> encoder_;
   // query_gemm's fused (prefix lift input width x suffix-only ranks) map, built on first use.
-  mutable std::shared_ptr<const std::vector<float>> gemm_extra_;
+  mutable tieredq_detail::AtomicSharedPtr<std::vector<float>> gemm_extra_;
   const std::vector<float>& gemm_extra() const;
   void initialize_layout(const TieredQ& finer, uint64_t seed, uint32_t bit_cap);
   void prepare();

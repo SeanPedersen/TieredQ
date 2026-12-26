@@ -76,7 +76,6 @@ void automatic_search_test() {
   std::vector<float> training(training_rows*dimensions),rows((documents+append_rows)*dimensions),queries(query_count*dimensions);
   for (auto* values:{&training,&rows,&queries}) for (size_t i=0;i<values->size();++i)
     (*values)[i]=std::ldexp(normal(random),-int(i%dimensions/8));
-  // Full-target training keeps Lloyd-Max books; additive wide tiers would leave the code lookup this test covers.
   tq::TieredQConfig config{dimensions,bits,centroids,false};
   config.target_mode=tq::TieredQIndexMode::full; config.fine_tiers=false;
   auto codec=tq::TieredQ::train(config,training.data(),training_rows);

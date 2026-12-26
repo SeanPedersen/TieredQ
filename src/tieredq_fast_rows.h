@@ -1,5 +1,5 @@
 // Exact codec rows of documents held in fast storage (#23): fast layouts keep codes only in their scan layout - nibble
-// lookup groups (narrow and additive x86 models), packed code words (wide tiers) or int8 levels (NEON) - and each is
+// lookup groups (narrow models), packed code words (wide tiers) or int8 levels (NEON) - and each is
 // inverted here, for IVF list recovery and for TieredQFastBlocks::unpack.
 #pragma once
 #include "tieredq/tieredq.h"
@@ -41,7 +41,7 @@ struct LookupProgram {
   std::vector<uint32_t> group_end;  // exclusive end of each group's slots
   std::vector<uint32_t> bit, width;
   std::vector<const uint8_t*> code_of;
-  std::array<std::vector<uint8_t>,widest_code_bits+1> split_inverse, identity;
+  std::array<std::vector<uint8_t>,lookup_code_bits+1> split_inverse, identity;
   bool contiguous = false;  // ranks' codes fill the row from bit 0 in rank order
   // The same slots by rank (sources of rank r: [rank_end[r - 1], rank_end[r])): the pair byte, the field's shift in
   // it, its mask and the part shift, so a contiguous row decodes in one pass over the ranks.
@@ -53,11 +53,11 @@ struct LookupProgram {
 inline void build_lookup_program(const FastScanLookupCache& lookup,size_t ranks,LookupProgram& program) {
   program.slots.clear(); program.group_end.clear();
   program.bit.assign(ranks,0); program.width.assign(ranks,0); program.code_of.assign(ranks,nullptr);
-  for (size_t bits=0;bits<=widest_code_bits;++bits) {
+  for (size_t bits=0;bits<=lookup_code_bits;++bits) {
     program.identity[bits].resize(size_t(1)<<bits);
     std::iota(program.identity[bits].begin(),program.identity[bits].end(),uint8_t(0));
     program.split_inverse[bits].clear();
-    if (bits>=lookup.splits.size() || !lookup.splits[bits]) continue;
+    if (!lookup.splits[bits]) continue;
     const auto& code=lookup.splits[bits]->code;
     program.split_inverse[bits].resize(code.size());
     for (size_t whole=0;whole<code.size();++whole) program.split_inverse[bits][code[whole]]=uint8_t(whole);

@@ -1,6 +1,6 @@
 // Fine tiers in fast indexes (#26, #86): splits one unified TieredQ code into a fast-scanned prefix stored in the
 // nibble-lookup cache and the remaining fine bits packed into a compact side row, with zero duplicate code or
-// metadata bytes. Supports both legacy uniform wide prefixes (codec.fast_prefix_bits() > 0) and automatic per-tier
+// metadata bytes. Supports both uniform wide prefixes (codec.fast_prefix_bits() > 0) and automatic per-tier
 // prefix splits (p_t in {0, 1, 2, 4}) with exact Gaussian conditional-expectation prefix codebooks.
 #pragma once
 #include "tieredq/tieredq.h"
@@ -124,7 +124,7 @@ struct FastFine {
                                                  bool has_query_decoder) {
     if (!config.fine_tiers || config.target_mode==TieredQIndexMode::full || has_query_decoder) return {};
     if (model_tiers.empty() || sigma.size()<16 || config.code_bits<64) return {};
-    const bool needs_lookup=!fast_lookup_supported(model_tiers,levels);
+    const bool needs_lookup=!fast_lookup_supported(model_tiers);
     const uint32_t model_dims=uint32_t(config.dimensions+(config.metric==TieredQMetric::l2 ? 1 : 0));
     // Already-nibble-scannable models only benefit from two-stage splitting once their code payload is wide enough
     // (>= 512 bits and > 2 bits/dim) to outweigh Pass-2 rescoring and metadata epilogue overhead.

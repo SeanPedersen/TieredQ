@@ -9,7 +9,7 @@ ROWS = 1024
 QUERIES = 8
 K = 10
 DECAY = 0.85  # per-dimension spectrum decay steep enough that 8 bits/dim allocates codes past 8 bits
-LLOYD_MAX_PREFIX_BITS = 8  # exact fast scores scan the 8-bit Lloyd-Max prefix of their fine tiers
+LLOYD_MAX_PREFIX_BITS = 8
 
 
 def steep_rows(count, seed):
@@ -29,20 +29,24 @@ def test_out_of_range_caps_are_rejected(options):
         TieredQIndex(DIMENSIONS, BITS_PER_DIM * DIMENSIONS, **options)
 
 
-def test_fine_tiers_search_and_round_trip(tmp_path):
+@pytest.mark.parametrize("scan_bits", [0, 6, 7, 8])
+def test_fine_tiers_search_and_round_trip(tmp_path, scan_bits):
+    rate = scan_bits or BITS_PER_DIM
+    prefix = scan_bits or LLOYD_MAX_PREFIX_BITS
     vectors, queries = steep_rows(ROWS, 26), steep_rows(QUERIES, 27)
-    plain = TieredQIndex(DIMENSIONS, BITS_PER_DIM * DIMENSIONS, fine_tiers=False)
-    fine = TieredQIndex(DIMENSIONS, BITS_PER_DIM * DIMENSIONS)
+    plain = TieredQIndex(DIMENSIONS, rate * DIMENSIONS, max_scan_bits=scan_bits, fine_tiers=False)
+    fine = TieredQIndex(DIMENSIONS, rate * DIMENSIONS, max_scan_bits=scan_bits)
     plain.add(vectors)
     fine.add(vectors)
-    assert fine.fast_prefix_bits == BITS_PER_DIM and plain.fast_prefix_bits == 0
-    assert fine.bytes_per_vector == plain.bytes_per_vector
+    assert fine.fast_prefix_bits == prefix and plain.fast_prefix_bits == 0
+    # Per-tier split aligns prefix and fine streams to separate byte boundaries (at most +1 byte vs packed plain).
+    assert fine.bytes_per_vector <= plain.bytes_per_vector + 1
     scores, ids = fine.search(queries, K)
     assert ids.shape == (QUERIES, K) and np.all(np.diff(scores, axis=1) <= 0)
     path = str(tmp_path / "fine.tq")
     fine.save(path)
     loaded = TieredQIndex.load(path)
-    assert loaded.fast_prefix_bits == BITS_PER_DIM
+    assert loaded.fast_prefix_bits == prefix
     for actual, reference in zip(loaded.search(queries, K), (scores, ids)):
         np.testing.assert_array_equal(actual, reference)
 

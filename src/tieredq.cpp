@@ -401,15 +401,14 @@ TieredQ TieredQ::train(TieredQConfig config,const float* sample,size_t rows,uint
       finite_rows(model_rows.data(),model_rows.size());
       model_sample=tieredq_detail::TrainingRows{model_rows.data(),lifted.model_dimensions()};
     }
-    // Additive wide tiers lost up to 0.72 pt R@10 on SIFT1M under L2, so its whitened queries keep Lloyd-Max books (#13).
-    auto c=train_model(model_config,model_sample,rows,config.metric!=TieredQMetric::l2,seed);
+    auto c=train_model(model_config,model_sample,rows,seed);
     c.config_.dimensions=config.dimensions; c.config_.metric=config.metric; c.config_.allocation_power=config.allocation_power;
     c.lift_scale_=lifted.lift_scale_; c.lift_base_map_=std::move(lifted.lift_base_map_);
     c.prepare_lift(); c.validate_model();
     return c;
   }
   finite_rows(sample,product(rows,config.dimensions));
-  return train_model(config,tieredq_detail::TrainingRows{sample,config.dimensions},rows,true,seed);
+  return train_model(config,tieredq_detail::TrainingRows{sample,config.dimensions},rows,seed);
 }
 TieredQ TieredQ::train_sampled(TieredQConfig config,const float* data,size_t count,const uint32_t* sample_ids,
                                size_t sample_rows,uint64_t seed) {
@@ -439,16 +438,16 @@ TieredQ TieredQ::train_sampled(TieredQConfig config,const float* data,size_t cou
   } else {
     for (size_t i=0;i<sample_rows;++i) finite_rows(rows.row(i),config.dimensions);
   }
-  if (config.metric==TieredQMetric::inner_product) return train_model(config,rows,sample_rows,true,seed);
+  if (config.metric==TieredQMetric::inner_product) return train_model(config,rows,sample_rows,seed);
   auto model_config=config;
   model_config.metric=TieredQMetric::inner_product;
-  auto c=train_model(model_config,rows.normalized(sample_rows),sample_rows,config.metric!=TieredQMetric::l2,seed);
+  auto c=train_model(model_config,rows.normalized(sample_rows),sample_rows,seed);
   c.config_.metric=config.metric; c.config_.allocation_power=config.allocation_power;
   c.prepare_lift(); c.validate_model();
   return c;
 }
 // Inner-product training on model-space rows, which the caller has checked to be finite.
-TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::TrainingRows& sample,size_t rows,bool additive_wide_tiers,uint64_t seed) {
+TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::TrainingRows& sample,size_t rows,uint64_t seed) {
   const int d=int(config.dimensions), n=int(rows); const unsigned k=config.num_centroids;
   tieredq_detail::StageProfile profile;
   const auto& linalg=tieredq_detail::TrainingLinalg::get();
@@ -630,22 +629,13 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   tieredq_detail::DistortionTable gaussian{1};
   for (unsigned b=1;b<=tieredq_detail::widest_code_bits;++b) { c.levels_[b]=tieredq_detail::gaussian_codebooks()[b]; gaussian[b]=tieredq_detail::distortion(c.levels_[b]); }
   auto additive_gaussian=gaussian; additive_gaussian[tieredq_detail::split_code_bits]=tieredq_detail::distortion(additive);
-  // Automatic max_scan_bits keeps fast IP/cosine models below fine-section widths: RaBitQ's 4-bit recall on OpenAI then took
-  // -0.3/+1.2% code bits and ran 1.4-1.7x faster (#13). Budgets above that per rank still get the width they need.
-  const bool fast_additive=config.target_mode==TieredQIndexMode::fast && additive_wide_tiers;
-  if (!config.max_scan_bits)
-    config.max_scan_bits=fast_additive
-        ? std::max(tieredq_detail::additive_wide_max_bits,(config.code_bits+uint32_t(d)-1)/uint32_t(d))
-        : tieredq_detail::widest_code_bits;
-  // Fine tiers (#26, #31, #80) refine the prefix book: additive for fast IP/cosine targets, and Lloyd-Max for full
-  // IP/cosine targets (exact fast scores) and L2 (whose wide tiers stay Lloyd-Max).
-  const bool lloyd_max_fine=!fast_additive;
-  const bool fine_possible=config.max_scan_bits>=tieredq_detail::additive_wide_max_bits;
+  if (!config.max_scan_bits) config.max_scan_bits=tieredq_detail::widest_code_bits;
+  const bool fine_possible=config.max_scan_bits>=tieredq_detail::min_fine_prefix_bits;
   const bool fine_tiers=fine_possible && config.fine_tiers && config.max_tier_bits>config.max_scan_bits;
   tieredq_detail::AllocationModel allocation{std::vector<double>(d),std::vector<uint32_t>(d),std::vector(d,gaussian)};
   for (int j=0;j<d;++j) {
     allocation.variance[j]=eigenvalues[d-1-j];
-    allocation.cap[j]=uint32_t(j)<config.wide_dims ? config.max_scan_bits : std::min<uint32_t>(config.max_scan_bits,6);
+    allocation.cap[j]=uint32_t(j)<config.wide_dims ? config.max_scan_bits : std::min<uint32_t>(config.max_scan_bits,tieredq_detail::min_fine_prefix_bits);
   }
   auto bits=tieredq_detail::greedy_allocation(allocation,config.code_bits,false);
   // Allocation uses variance^1.5 instead of the MSE-optimal variance by default from 1 bit per dimension up: for
@@ -676,23 +666,7 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
     auto fast=tieredq_detail::exact_lookup_allocation(weighted.variance,additive_gaussian,limit,config.max_scan_bits);
     if (fast.additive_three) c.levels_[3]=additive;
     bits=std::move(fast.bits);
-  } else if (fast_target && additive_wide_tiers) {
-    // Wide tiers use additive books so every code scores through nibble tables (#13). Allocation sees their distortion.
-    for (auto& table:weighted.error) {
-      table[tieredq_detail::split_code_bits]=tieredq_detail::distortion(additive);
-      for (unsigned b=tieredq_detail::lookup_code_bits+1;b<=tieredq_detail::widest_code_bits;++b)
-        table[b]=tieredq_detail::distortion(tieredq_detail::additive_wide_codebook(b));
-    }
-    c.levels_[tieredq_detail::split_code_bits]=additive;
-    for (unsigned b=tieredq_detail::lookup_code_bits+1;b<=tieredq_detail::widest_code_bits;++b)
-      c.levels_[b]=tieredq_detail::additive_wide_codebook(b);
-    bits=tieredq_detail::additive_wide_allocation(weighted,config.code_bits);
-    if (fine_tiers) {
-      auto books=tieredq_detail::fine_codebooks(tieredq_detail::additive_wide_codebook(config.max_scan_bits),config.max_scan_bits);
-      if (auto fine=tieredq_detail::additive_fine_allocation(weighted,books,config.max_tier_bits,config.wide_dims,config.code_bits))
-        use_fine_tiers(std::move(*fine),std::move(books));
-    }
-  } else if (fine_tiers && lloyd_max_fine) {
+  } else if (fine_tiers) {
     auto books=tieredq_detail::fine_codebooks(c.levels_[config.max_scan_bits],config.max_scan_bits);
     if (auto fine=tieredq_detail::lloyd_max_fine_allocation(weighted,books,config.max_tier_bits,config.wide_dims,config.code_bits))
       use_fine_tiers(std::move(*fine),std::move(books));
@@ -1121,10 +1095,10 @@ void TieredQ::gemm_rows(const float* a,size_t rows,size_t inner,const float* b,s
   tieredq_detail::TrainingLinalg::get().gemm(&normal,&normal,&wi,&n_rows,&ki,&one,b,&wi,a,&ki,&zero,out,&wi);
 }
 const std::vector<float>& TieredQ::gemm_basis() const {
-  if (auto cached=std::atomic_load(&gemm_basis_)) return *cached;
+  if (auto cached=gemm_basis_.load()) return *cached;
   static std::mutex build_mutex;
   std::lock_guard<std::mutex> lock(build_mutex);
-  if (auto cached=std::atomic_load(&gemm_basis_)) return *cached;
+  if (auto cached=gemm_basis_.load()) return *cached;
   const size_t d=model_dimensions(),m=coded_dimensions(),c=config_.num_centroids,width=m+c;
   std::vector<float> right(d*width);  // [basis | centroids^T] in model space
   for (size_t i=0;i<d;++i) {
@@ -1134,7 +1108,7 @@ const std::vector<float>& TieredQ::gemm_basis() const {
     for (size_t id=0;id<c;++id) right[i*width+m+id]=centroids_[id*d+i];
   }
   std::shared_ptr<const std::vector<float>> frozen=std::make_shared<const std::vector<float>>(fuse_query_columns(std::move(right),width));
-  std::atomic_store(&gemm_basis_,frozen);
+  gemm_basis_.store(frozen);
   return *frozen;
 }
 std::vector<TieredQQuery> TieredQ::query_weights_gemm(const float* vectors,size_t rows) const {
@@ -1250,7 +1224,7 @@ void TieredQ::validate_model() const {
   const size_t tables=(fast_prefix_bits_ ? tieredq_detail::widest_fine_code_bits : tieredq_detail::widest_code_bits)+1;
   if (!m || m>d || tiers_.empty() || tiers_.size()>tieredq_detail::widest_fine_code_bits || levels_.size()!=tables)
     bad("invalid model layout");
-  if (fast_prefix_bits_ && (fast_prefix_bits_<tieredq_detail::additive_wide_max_bits || fast_prefix_bits_>tieredq_detail::widest_code_bits ||
+  if (fast_prefix_bits_ && (fast_prefix_bits_<tieredq_detail::min_fine_prefix_bits || fast_prefix_bits_>tieredq_detail::widest_code_bits ||
       tiers_.front().bits<=fast_prefix_bits_))
     bad("invalid fine-tier prefix");
   if (!basis_.empty() && !basis_half_.empty()) bad("model holds two basis encodings");
@@ -1490,7 +1464,7 @@ size_t TieredQ::memory_bytes() const {
   for (const auto& v:levels_) n+=v.capacity()*sizeof(float);
   n+=centroid_half_norms_.capacity()*sizeof(float)+scan_plan_.capacity()*sizeof(tieredq_detail::ScanGroupPlan);
   n+=lift_base_map_.bytes()+lift_query_map_.bytes();
-  if (const auto cached=std::atomic_load(&gemm_basis_)) n+=cached->capacity()*sizeof(float);  // built on first use
+  if (const auto cached=gemm_basis_.load()) n+=cached->capacity()*sizeof(float);  // built on first use
   return n+encoder_->bytes();
 }
 size_t TieredQ::memory_bytes_beyond(const TieredQ& owner) const {

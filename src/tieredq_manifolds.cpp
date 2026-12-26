@@ -100,11 +100,7 @@ const std::array<double, 9>& gate_distortion_table() {
 // Per-rank bit cap matching TieredQ::train_model, with headroom so global distortion inversion never saturates.
 unsigned gate_max_bits(const TieredQConfig& config) {
   const uint32_t d = config.dimensions;
-  const bool fast_additive = config.target_mode == TieredQIndexMode::fast && config.metric != TieredQMetric::l2;
-  const uint32_t ceil_rate = (config.code_bits + d - 1) / d;
-  unsigned cap = config.max_scan_bits
-      ? std::min<unsigned>(config.max_scan_bits, 8u)
-      : (fast_additive ? std::clamp<unsigned>(ceil_rate, 4u, 8u) : 8u);
+  unsigned cap = config.max_scan_bits ? std::min<unsigned>(config.max_scan_bits, 8u) : 8u;
   if (uint64_t(config.code_bits) > uint64_t(cap - 1) * d) cap = std::min<unsigned>(8u, cap + 1);
   return cap;
 }

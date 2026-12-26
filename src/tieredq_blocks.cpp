@@ -179,7 +179,7 @@ TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec, uint32_t format)
   const bool lookup = (format & format_flags) == lookup_format_flag;
   const int level_max = int(format >> format_level_shift);
   if (!lookup && (format & format_flags) != levels_format_flag) bad("unknown fast block format");
-  if (lookup ? !(fast_lookup_supported(codec_.tiers_, codec_.levels_) && level_max == 0) :
+  if (lookup ? !(fast_lookup_supported(codec_.tiers_) && level_max == 0) :
       level_max == fast_code_lookup_levels ? !fast_code_lookup_supported(codec_.tiers_) :
       level_max != x86_fast_level_max && level_max != arm_fast_level_max)
     bad("fast block format does not fit this model");

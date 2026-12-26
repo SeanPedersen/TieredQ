@@ -185,9 +185,9 @@ void bind_index(nb::module_& module) {
            "rows. exact_fast_scores trains\n"
            "Lloyd-Max books scanned in exact FP32 instead of approximate byte tables: faster batch search at 6-8\n"
            "bits/dim, slower single queries.\n"
-           "max_scan_bits caps the bits per coordinate the scan reads (0: automatic, at most 8). fine_tiers lets fast\n"
+           "max_scan_bits caps the bits per coordinate the scan reads (0: automatic, 8 bits). fine_tiers lets fast\n"
            "indexes code ranks with up to max_tier_bits (at most 12) at the same bytes: the scan reads each code's top\n"
-           "max_scan_bits (8 with exact_fast_scores or l2) and rescores its candidates exactly. Full mode ignores it.\n"
+           "max_scan_bits and rescores its candidates exactly. Full mode ignores it.\n"
            "scale_search_stride > 1 is a fast build: each row's scale search reads every stride-th rank of each tier\n"
            "(4: 1.7x faster encode-heavy builds for about -0.15 to -0.4 pt recall@10; not saved with the index).")
       .def("__len__", &PythonIndex::size, nb::call_guard<nb::gil_scoped_release>())

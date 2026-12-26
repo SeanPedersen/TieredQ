@@ -79,7 +79,6 @@ size_t mean_overlap(const TieredQIndex& fast,const TieredQIndex& full,const std:
   }
   return overlap/queries;
 }
-constexpr double max_wide_distortion_ratio=1.5;
 void require_same(const std::vector<TieredQHit>& a,const std::vector<TieredQHit>& b,const char* message) {
   require(a.size()==b.size(),message);
   for (size_t i=0;i<a.size();++i) require(a[i].id==b[i].id && a[i].score==b[i].score,message);
@@ -108,38 +107,6 @@ void split_derivation_test() {
   Allocation bits(200,2); bits[0]=3;
   require(lookup_stored_bits(bits,true)==408 && lookup_stored_bits(Allocation(200,2),true)==400,"padded storage");
 }
-// Exact allocation stays within the padded storage of the 2/4-bit rule and never predicts more distortion than its
-// 2/4-bit fallback or than a dense greedy allocation whose padded size also fits; mildly decaying spectra keep
-// additive 3-bit tiers. On a flat spectrum at 2 bits/dim uniform 2-bit tiers win.
-// Wide canonical books: every sorted level equals its parts' sum, parts fit nibble streams and codes are a bijection.
-void wide_split_test() {
-  for (uint32_t bits=lookup_code_bits+1;bits<=widest_code_bits;++bits) {
-    const auto& book=additive_wide_codebook(bits);
-    require(book.size()==size_t(1)<<bits && std::is_sorted(book.begin(),book.end()),"wide book is not sorted");
-    std::vector<std::vector<float>> levels(widest_code_bits+1);
-    levels[bits]=book;
-    const auto split=additive_splits(levels)[bits];
-    require(split.has_value(),"canonical wide book does not split");
-    uint32_t total=0;
-    for (uint32_t part:split->part_bits) { require(part==1 || part==2 || part==lookup_code_bits,"part wider than a stream"); total+=part; }
-    require(total==bits,"parts do not cover the code");
-    std::vector<bool> seen(book.size(),false);
-    for (size_t code=0;code<book.size();++code) {
-      uint32_t packed=split->code[code]; float sum=0;
-      require(!seen[packed],"split codes collide"); seen[packed]=true;
-      for (size_t part=0;part<split->part_bits.size();++part) {
-        sum+=split->part_levels[part][packed&((1u<<split->part_bits[part])-1)];
-        packed>>=split->part_bits[part];
-      }
-      require(sum==book[code],"split does not reproduce the level");
-    }
-    require(distortion(book)<distortion(gaussian_codebooks()[bits])*max_wide_distortion_ratio,"wide book distortion regressed");
-    levels[bits]=gaussian_codebooks()[bits];
-    require(!additive_splits(levels)[bits],"Lloyd-Max wide book splits");
-  }
-}
-// Fast-target wide models use additive books and approximate nibble scores close to the codec's exact ones; both
-// survive persistence unchanged.
 void wide_index_test() {
   constexpr uint32_t dimensions=64,wide_bits=4*dimensions,centroids=4;
   constexpr size_t training_rows=512,documents=2048,k=10;
@@ -151,18 +118,18 @@ void wide_index_test() {
   TieredQConfig config{dimensions,wide_bits,centroids,true}; config.fine_tiers=false;
   const auto codec=TieredQ::train(config,training.data(),training_rows);
   require(codec.tiers().front().bits>lookup_code_bits,"wide test needs a wide tier");
-  require(persisted_levels(codec,codec.tiers().front().bits)==additive_wide_codebook(codec.tiers().front().bits),"fast wide tier is not additive");
+  require(persisted_levels(codec,codec.tiers().front().bits)==gaussian_codebooks()[codec.tiers().front().bits],"expected Lloyd-Max wide tier");
   TieredQIndex fast(codec,TieredQIndexMode::fast),full(codec,TieredQIndexMode::full);
   fast.add(rows.data(),documents); full.add(rows.data(),documents);
   const auto approximate=fast.search(query.data(),k),exact=full.search(query.data(),k);
   size_t overlap=0;
   for (const auto& hit:approximate) overlap+=std::any_of(exact.begin(),exact.end(),[&](const auto& other){return other.id==hit.id;});
-  require(double(overlap)>=min_overlap*k,"nibble scores lost the exact top hits");
+  require(double(overlap)>=min_overlap*k,"fast scores lost the exact top hits");
   const auto path=std::filesystem::temp_directory_path()/("tieredq-wide-"+std::to_string(getpid()));
   fast.save(path.string());
   const auto loaded=TieredQIndex::load(path.string());
   std::filesystem::remove(path);
-  require_same(fast.search(query.data(),k),loaded.search(query.data(),k),"wide nibble index changed on reload");
+  require_same(fast.search(query.data(),k),loaded.search(query.data(),k),"wide index changed on reload");
   // Single-query and IVF searches prune by default; the exact bound keeps the unpruned hits.
   std::vector<float> pair(2*dimensions);
   std::copy(query.begin(),query.end(),pair.begin()); std::copy(rows.begin(),rows.begin()+dimensions,pair.begin()+dimensions);
@@ -174,6 +141,9 @@ void wide_index_test() {
   const auto unpruned=ivf.search(query.data(),k,centroids,TieredQPruning{0,uint32_t(codec.tiers().size())});
   require_same(ivf.search(query.data(),k,centroids),unpruned,"pruned IVF search changed hits");
 }
+// Exact allocation stays within the padded storage of the 2/4-bit rule and never predicts more distortion than its
+// 2/4-bit fallback or than a dense greedy allocation whose padded size also fits; mildly decaying spectra keep
+// additive 3-bit tiers. On a flat spectrum at 2 bits/dim uniform 2-bit tiers win.
 void padded_allocation_test() {
   constexpr int ranks=200;
   DistortionTable error{1};
@@ -324,7 +294,6 @@ void lloyd_max_fast_test() {
 } // namespace
 void tieredq_additive_tests() {
   split_derivation_test();
-  wide_split_test();
   wide_index_test();
   padded_allocation_test();
   exact_allocation_test();
