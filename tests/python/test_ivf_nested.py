@@ -266,17 +266,77 @@ def test_nested_rescoring_beats_the_prefix_scan(data):
 
 def test_explicit_sample_trains_the_same_model_and_fixes_the_lists(data):
     vectors, queries = data
+    def results(index, rows):
+        index.attach_tier(index.encode_tier(rows))
+        return (index.candidates(queries, CANDIDATES, nprobe=NPROBE),
+                index.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES))
+
     implicit = nested(vectors, "suffix")
     explicit = nested(vectors, "suffix", sample=vectors)
     np.testing.assert_array_equal(explicit.encode_tier(vectors), implicit.encode_tier(vectors))
+    ids, hits = results(implicit, vectors)
+    explicit_ids, explicit_hits = results(explicit, vectors)
+    np.testing.assert_array_equal(explicit_ids, ids)
+    assert_same(explicit_hits, hits)
 
-    earlier = vectors[: ROWS // 2]
-    later = nested(vectors[ROWS // 2:], "suffix", sample=earlier)
-    reference = TieredQIVFIndex(DIMENSIONS, PREFIX_BITS, lists=LISTS)
-    reference.train_lists(earlier)
-    reference.build(vectors[ROWS // 2:])
-    later.attach_tier(later.encode_tier(vectors[ROWS // 2:]))
-    assert_same(later.candidates(queries, K, nprobe=NPROBE), reference.search(queries, k=K, nprobe=NPROBE)[1])
+    earlier, rows = np.split(vectors, 2)
+    later = nested(rows, "suffix", sample=earlier)
+    ids, hits = results(later, rows)
+    for index in (later, nested(rows, "suffix", sample=earlier)):
+        repeated_ids, repeated_hits = results(index, rows)
+        np.testing.assert_array_equal(repeated_ids, ids)
+        assert_same(repeated_hits, hits)
+    default_ids, default_hits = results(nested(rows, "suffix"), rows)
+    assert not np.array_equal(default_ids, ids)
+    assert not np.array_equal(default_hits[0], hits[0])
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("manifolds", [1, 2])
+def test_nested_single_pass_tier_path_matches_write_tier(data, tmp_path, layout, manifolds):
+    vectors, queries = data
+    path = tmp_path / "single.rows"
+    reference = tmp_path / "two.rows"
+    single = nested(vectors, layout, manifolds=manifolds, tier_path=path)
+    two = nested(vectors, layout, manifolds=manifolds)
+    two.write_tier(reference, vectors)
+    assert path.read_bytes() == reference.read_bytes()
+    single.attach_tier(path)
+    two.attach_tier(reference)
+    assert_same(single.search(queries, k=K, nprobe=NPROBE), two.search(queries, k=K, nprobe=NPROBE))
+
+
+@pytest.mark.parametrize("metric", ["ip", "cosine", "l2"])
+@pytest.mark.parametrize("manifolds", [2, 0])
+def test_nested_multi_manifold_metrics(data, tmp_path, metric, manifolds):
+    vectors, queries = data
+    index = nested(vectors, "suffix", metric=metric, manifolds=manifolds)
+    tier = index.encode_tier(vectors)
+    index.attach_tier(tier)
+    options = dict(k=K, nprobe=NPROBE, candidates=CANDIDATES)
+    expected = index.search(queries, **options)
+    ids = index.candidates(queries, CANDIDATES, nprobe=NPROBE)
+    fetched = np.zeros(ids.shape + (index.tier_bytes_per_vector,), np.uint8)
+    found = ids != PADDING_ID
+    fetched[found] = tier[ids[found]]
+    assert_same(index.rescore(queries, ids, fetched, k=K), expected)
+
+    path = tmp_path / "tier.rows"
+    index.write_tier(path, vectors)
+    restored = TieredQNestedIVFIndex.deserialize(index.serialize())
+    for reads in ("cached", "direct"):
+        restored.attach_tier(path, reads=reads, queue_depth=8)
+        assert_same(restored.search(queries, **options), expected)
+
+    codes, scales, offsets = sq8(vectors)
+    for model in (index, restored):
+        model.attach_exact(codes, scales, offsets, finals=CANDIDATES)
+    assert_same(restored.search(queries, **options), index.search(queries, **options))
+
+
+def test_nested_rejects_v2_payload():
+    with pytest.raises(RuntimeError, match="version 2"):
+        TieredQNestedIVFIndex.deserialize((2).to_bytes(4, "little"))
 
 
 def test_nested_rejects_bad_inputs(data, tmp_path):
@@ -295,17 +355,16 @@ def test_nested_rejects_bad_inputs(data, tmp_path):
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("metric", ["ip", "cosine"])
 @pytest.mark.parametrize("prefix_bits", [1, 2 * DIMENSIONS])
-def test_nested_fine_suffix_preserves_prefix_and_round_trips(tmp_path, layout, metric, prefix_bits):
+def test_nested_fine_suffix_round_trips(tmp_path, layout, metric, prefix_bits):
     rng = np.random.default_rng(3)
     vectors = (rng.normal(size=(ROWS, DIMENSIONS)) * 0.85 ** np.arange(DIMENSIONS)).astype(np.float32)
     queries = (rng.normal(size=(QUERIES, DIMENSIONS)) * 0.85 ** np.arange(DIMENSIONS)).astype(np.float32)
     options = dict(prefix_bits=prefix_bits, total_bits=8 * DIMENSIONS, lists=LISTS,
-                   tier_rows=layout, metric=metric)
+                   tier_rows=layout, metric=metric, manifolds=1)
     baseline = TieredQNestedIVFIndex.build(vectors, fine_tiers=False, **options)
     fine = TieredQNestedIVFIndex.build(vectors, fine_tiers=True, **options)
     assert baseline.max_refinement_bits <= 8 < fine.max_refinement_bits <= 12
     ids = fine.candidates(queries, k=CANDIDATES, nprobe=NPROBE)
-    np.testing.assert_array_equal(ids, baseline.candidates(queries, k=CANDIDATES, nprobe=NPROBE))
     tier = fine.encode_tier(vectors)
     fine.attach_tier(tier)
     expected = fine.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES)

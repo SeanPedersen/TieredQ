@@ -116,14 +116,15 @@ Search takes `effort=1.0` (scales beam `ef`, seeding cells, and `rerank` automat
 
 ### `TieredQNestedIVFIndex` (Lowest RAM / SSD Refinement)
 
-Keeps a compact 1-bit prefix IVF in RAM and rescores the top candidates (`max(40, 2k)`) from a nested refinement tier stored in RAM or on NVMe SSD (`io_uring` direct reads on Linux). Accepts float32 arrays, memory-mapped SQ8 stores (`codes=`, `scales=`, `offsets=`), or a chunk `loader=`.
+Trains one FastFine model at the total budget with automatic or explicit local manifolds (`manifolds=0` or `2..16`, respectively). It keeps a compact 1-bit-per-dimension prefix IVF in RAM and rescores the top candidates (`max(40, 2k)`) from a nested refinement tier stored in RAM or on NVMe SSD (`io_uring` direct reads on Linux). Accepts float32 arrays, memory-mapped SQ8 stores (`codes=`, `scales=`, `offsets=`), or a chunk `loader=`.
 
 ```python
 from tieredq import TieredQNestedIVFIndex
 
 # Defaults: 1-bit prefix in RAM, automatic lists & router, 8-bit fine-tier suffix
-index = TieredQNestedIVFIndex.build(vectors, metric="cosine")
-index.write_tier("/nvme/tier.rows", vectors)           # or attach_tier(index.encode_tier(vectors)) for RAM
+index = TieredQNestedIVFIndex.build(vectors, metric="cosine", tier_path="/nvme/tier.rows")
+# Alternatively, omit tier_path and call index.write_tier("/nvme/tier.rows", vectors) in a second pass.
+# Both files use stored order. For RAM, use index.attach_tier(index.encode_tier(vectors)).
 index.attach_tier("/nvme/tier.rows", reads="direct")   # 32 concurrent reads via io_uring
 scores, ids = index.search(queries, k=10, nprobe=64)
 
@@ -182,6 +183,7 @@ Link `TieredQ::TieredQ` via `find_package(TieredQ CONFIG REQUIRED)` or `FetchCon
 - `<tieredq/ivf_graph.h>` — `tq::IVFGraphIndex` (`IVFGraphFinal::sq8`, `fp16`, `tieredq`)
 - `<tieredq/tieredq.h>` — `tq::TieredQ`, `tq::TieredQIndex`, `tq::TieredQIVFIndex`
 - `<tieredq/tieredq_nested.h>` — `tq::TieredQNestedIVFIndex`
+- `<tieredq/tieredq_rows.h>` — `tq::TieredQRowSource`, `tq::TieredQMemoryRows`, `tq::TieredQFileRows` (`io_uring`), `tq::TieredQSQ8Rows`
 - `<tieredq/tieredq_ivf_flat.h>` — `tq::TieredQIVFFlatIndex`
 
 ```cpp

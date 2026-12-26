@@ -10,6 +10,7 @@ namespace tq::tieredq_detail {
 // Version 4 payloads omit per-document centroid bytes when documents are grouped by codec centroid (TieredQIVFIndex lists=0).
 // Version 5 payloads store compact per-centroid 8+8 metadata (2 B/doc) with flags for implicit centroid and fine tiers.
 // Version 6 payloads store narrow per-tier bit-split storage (#86) with flags for compact metadata and implicit centroid.
+constexpr uint32_t fast_external_split_version=7,fast_flag_external_fine=1u<<3;
 constexpr uint32_t fine_payload_version=3,fast_implicit_centroid_version=4,fast_compact_meta_version=5,fast_narrow_split_version=6;
 constexpr uint32_t fast_flag_implicit_centroid=1u<<0,fast_flag_fine_tiers=1u<<1,fast_flag_compact_meta=1u<<2;
 constexpr uint32_t fast_payload_version=2,fast_lookup_kind=1,fast_levels_kind=2,fast_byte_code_kind=3,fast_packed_code_kind=4;
@@ -151,11 +152,19 @@ template<class R,class C> void read_fast_bytes(R& reader,C& bytes,size_t expecte
   reader.bytes(bytes.data(),expected);
 }
 inline std::vector<uint8_t> serialize_fast_storage(const FastScanCache& cache,uint32_t version=fast_payload_version,
-                                                   uint32_t flags=0) {
+                                                   uint32_t flags=0,
+                                                   const std::vector<std::pair<uint32_t,uint8_t>>& pieces={}) {
   Writer writer;writer.u32(version);
-  const bool has_flags=version==fast_compact_meta_version || version==fast_narrow_split_version;
-  const bool compact=version==fast_compact_meta_version || (version==fast_narrow_split_version && (flags&fast_flag_compact_meta));
+  const bool has_flags=version==fast_compact_meta_version || version>=fast_narrow_split_version;
+  const bool compact=version==fast_compact_meta_version || (version>=fast_narrow_split_version && (flags&fast_flag_compact_meta));
   if (has_flags) writer.u32(flags);
+  if (version==fast_external_split_version) {
+    writer.u32(uint32_t(pieces.size()));
+    for (const auto& [dims,width]:pieces) {
+      writer.u32(dims);
+      writer.data.push_back(width);
+    }
+  }
   writer.u32(cache.lookup ? fast_lookup_kind : cache.code_lookup() ? fast_packed_code_kind : fast_levels_kind);
   writer.u32(cache.lookup ? 0 : uint32_t(cache.level_max));
   if (compact) {

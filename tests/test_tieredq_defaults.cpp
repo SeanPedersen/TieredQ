@@ -1,7 +1,3 @@
-// Low-RAM defaults (#52): fast list training and the router switch on at their list thresholds and stay overridable,
-// the automatic list count follows rows / 135, loaded indexes keep the router they were saved with, a prefix's
-// training-only scan cap does not change its refinement, and TieredQNestedIVFIndex::build trains the default nested
-// configuration identically from float rows and from an SQ8 store, whose write_tier() matches encode_tier().
 #include "tieredq/tieredq_nested.h"
 #include <cmath>
 #include <cstdio>
@@ -118,17 +114,6 @@ void router_threshold_test() {
   require(!few.has_router(),"a few-list index builds a router by default");
 }
 
-// The prefix's max_scan_bits is training-only, so a refinement trained on the prefix equals one trained on its copy.
-void refinement_scan_cap_test() {
-  const auto data=gaussian_rows(4096,13);
-  const auto capped=codec(data,4);
-  const auto loaded=TieredQ::deserialize(capped.serialize());
-  const auto direct=TieredQRefinement::train(capped,8*dimensions,data.data(),4096,seed,true);
-  const auto copied=TieredQRefinement::train(loaded,8*dimensions,data.data(),4096,seed,true);
-  require(direct.serialize()==copied.serialize(),"the prefix's scan cap changes its refinement");
-  require(direct.suffix_bits()+capped.config().code_bits>=7*dimensions,"the capped prefix's 8-bit refinement is narrowed");
-}
-
 struct Store { std::vector<int8_t> codes; std::vector<float> scales,offsets,decoded; };
 Store sq8_store(size_t count) {
   std::mt19937 random(17); std::uniform_int_distribution<int> code(-128,127); std::uniform_real_distribution<float> unit(0.5f,1.5f);
@@ -160,10 +145,10 @@ void nested_build_test(const std::filesystem::path& dir) {
   auto index=TieredQNestedIVFIndex::build(config,float_loader(store.decoded),count);
   require(index.tier_rows()==TieredQTierRows::suffix,"the default tier is not suffix-only");
   require(index.index().lists()==256 && !index.index().has_router(),"6,000 rows do not keep the codec's lists");
-  const size_t prefix=index.index().codec().config().code_bits,total=prefix+index.refinement().suffix_bits();
+  const size_t prefix=index.prefix_bits(),total=index.total_bits();
   require(prefix>=dimensions && prefix<2*dimensions,"the default prefix is not 1 bit per dimension");
   require(total>=7*dimensions && total<=9*dimensions,"the default total is not 8 bits per dimension");
-  require(index.index().codec().tiers().front().bits<=4,"the 2-bit prefix scans more than 4 bits");
+  require(index.max_refinement_bits()>=8 && index.max_refinement_bits()<=config.max_tier_bits,"unexpected model tier width");
   const auto streamed=TieredQNestedIVFIndex::build(config,loader,count);
   require(streamed.serialize()==index.serialize(),"an SQ8 build differs from the float build");
 
@@ -173,19 +158,24 @@ void nested_build_test(const std::filesystem::path& dir) {
   streamed.write_tier(path,loader);
   const TieredQFileRows file(path);
   std::vector<uint8_t> written(tier.size()); file.read(ids.data(),count,written.data());
-  require(written==tier,"write_tier() from SQ8 differs from encode_tier()");
-  index.attach_tier(std::make_shared<TieredQMemoryRows>(std::move(tier),index.tier_bytes_per_vector()));
+  require(written==index.reorder_tier_to_stored(tier.data(),count),"write_tier() from SQ8 differs from encode_tier()");
+  index.attach_tier(std::make_shared<TieredQMemoryRows>(std::move(tier),index.tier_bytes_per_vector()),TieredQTierOrder::input);
+  auto round_trip=TieredQNestedIVFIndex::deserialize(index.serialize());
+  require(round_trip.serialize()==index.serialize() && round_trip.tier_rows()==TieredQTierRows::suffix,"a default nested index does not round-trip");
+  round_trip.attach_tier(std::make_shared<TieredQFileRows>(path));
   const auto probes=gaussian_rows(queries,19);
   for (size_t q=0;q<queries;++q) {
     const float* query=probes.data()+q*dimensions;
     const auto defaulted=index.search(query,k,8),given=index.search(query,k,8,TieredQNestedIVFIndex::default_candidates);
+    const auto restored=round_trip.search(query,k,8);
+    require(restored.size()==given.size(),"restored tier hit count differs");
+    for (size_t i=0;i<given.size();++i)
+      require(restored[i].id==given[i].id && restored[i].score==given[i].score,"restored file tier differs");
     require(defaulted.size()==given.size(),"default candidates are not 40");
     for (size_t i=0;i<given.size();++i) require(defaulted[i].id==given[i].id && defaulted[i].score==given[i].score,"default candidates are not 40");
   }
   require(TieredQNestedIVFIndex::candidates_for(20)==40,"k up to 20 does not rescore 40 candidates");
   require(TieredQNestedIVFIndex::candidates_for(100)==200,"k above 20 does not rescore 2k candidates");
-  const auto round_trip=TieredQNestedIVFIndex::deserialize(index.serialize());
-  require(round_trip.serialize()==index.serialize() && round_trip.tier_rows()==TieredQTierRows::suffix,"a default nested index does not round-trip");
 }
 
 // Many lists: the nested build routes and trains fast by default; explicit settings win.
@@ -212,7 +202,6 @@ void tieredq_defaults_tests() {
     scan_cap_test();
     coarse_training_threshold_test();
     router_threshold_test();
-    refinement_scan_cap_test();
     nested_build_test(dir);
     nested_many_lists_test();
   } catch (...) { std::filesystem::remove_all(dir); throw; }

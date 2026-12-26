@@ -14,7 +14,23 @@ template<class Reader> void TieredQIndex::read_fast_payload(Reader& reader,size_
   bool compact_meta=version==fast_compact_meta_version;
   bool implicit_centroid=false;
   bool payload_has_fine=false;
-  if (narrow_payload) {
+  const bool custom=version==fast_external_split_version;
+  if (custom) {
+    const uint32_t flags=reader.u32();
+    if (!(flags&fast_flag_fine_tiers) || (flags&~(fast_flag_fine_tiers|fast_flag_external_fine|fast_flag_compact_meta)))
+      bad("invalid custom split flags");
+    const auto n=reader.u32();
+    if (!n || n>codec_.coded_dimensions()) bad("invalid split piece count");
+    std::vector<std::pair<uint32_t,uint8_t>> pieces(n);
+    for (auto& [dims,width]:pieces) {
+      dims=reader.u32();
+      reader.bytes(&width,1);
+    }
+    configure_split_pieces(pieces);
+    target_prefix_bits_=prefix_code_bits();
+    external_fine_=flags&fast_flag_external_fine;
+    compact_meta=flags&fast_flag_compact_meta;
+  } else if (narrow_payload) {
     const uint32_t flags=reader.u32();
     if (flags&~(fast_flag_implicit_centroid|fast_flag_fine_tiers|fast_flag_compact_meta)) bad("invalid fast payload flags");
     payload_has_fine=(flags&fast_flag_fine_tiers)!=0;
@@ -33,7 +49,7 @@ template<class Reader> void TieredQIndex::read_fast_payload(Reader& reader,size_
     if (!implicit_centroid && !payload_has_fine && version!=fast_payload_version)
       bad("unsupported fast payload version");
   }
-  if (!narrow_payload) {
+  if (!custom && !narrow_payload) {
     if (!payload_has_fine) {
       if (fine_tiers_ && fine_tiers_->narrow_split) fine_tiers_.reset();
       if (fine_tiers_) bad("fast payload fine-tier mismatch");
@@ -66,7 +82,7 @@ template<class Reader> void TieredQIndex::read_fast_payload(Reader& reader,size_
       (!lookup && !code_lookup && level_max!=x86_fast_level_max && level_max!=arm_fast_level_max)) bad("invalid fast level configuration");
   auto storage=make_fast_storage(nullptr,0,lookup,int(level_max),compact_meta);
   read_fast_storage(reader,*storage,rows,codec.config().num_centroids,byte_codes,implicit_centroid,compact_meta);
-  if (fine_tiers_) {
+  if (fine_tiers_ && !external_fine_) {
     // Room for the read slack up front, so appending it does not reallocate (a transient copy of every fine row).
     fine_.reserve(product(rows,fine_tiers_->fine_bytes)+fine_read_slack);
     read_fast_bytes(reader,fine_,product(rows,fine_tiers_->fine_bytes));

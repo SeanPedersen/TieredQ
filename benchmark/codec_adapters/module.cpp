@@ -5,7 +5,7 @@
 #include <numeric>
 #include <random>
 #include <tieredq/tieredq.h>
-#include <tieredq/tieredq_nested_flat.h>
+#include <tieredq/tieredq_nested.h>
 #include "rabitq/rabitq_flat.h"
 #include <filesystem>
 #include <chrono>
@@ -124,10 +124,9 @@ class Index {
     return std::max<size_t>(std::filesystem::file_size(path), served.storage_bytes()+served.codec().memory_bytes());
   }
 };
-// Flat nested TieredQ (#13): a prefix_bits prefix scanned for every row, the top `candidates` rescored with a
-// TieredQRefinement tier to code_bits, both trained on the same seeded sample as Index's TieredQ path.
+// Probe every codec centroid for a flat scan, then rescore from the same model's RAM suffix.
 class NestedIndex {
-  std::unique_ptr<tq::TieredQNestedIndex> nested_;
+  std::unique_ptr<tq::TieredQNestedIVFIndex> nested_;
   size_t width_, candidates_;
   double encode_s_ = 0;
  public:
@@ -143,12 +142,21 @@ class NestedIndex {
     std::shuffle(order.begin(), order.end(), rng);
     std::vector<float> sample(train_count*width_);
     for (size_t i=0; i<train_count; ++i) std::copy_n(base.data()+size_t(order[i])*width_, width_, sample.data()+i*width_);
-    auto config = tq::TieredQConfig::target_code_bits(width_, prefix_bits);
-    config.num_centroids = std::min<size_t>(256, count / 2);
-    auto prefix = tq::TieredQ::train(config, sample.data(), train_count, seed);
-    auto refinement = tq::TieredQRefinement::train(prefix, code_bits, sample.data(), train_count, seed);
+    tq::TieredQNestedConfig config;
+    config.dimensions = width_;
+    config.prefix_bits = prefix_bits;
+    config.total_bits = code_bits;
+    config.lists = 0;
+    config.seed = seed;
+    const tq::TieredQIVFIndex::RowLoader rows = [&](const uint32_t* ids, size_t n, float* out) {
+      for (size_t i = 0; i < n; ++i)
+        std::copy_n(base.data() + size_t(ids[i]) * width_, width_, out + i * width_);
+    };
+    // The builder trains and encodes in one call, so encode_seconds includes training.
     const auto start = std::chrono::steady_clock::now();
-    nested_ = std::make_unique<tq::TieredQNestedIndex>(std::move(prefix), std::move(refinement), base.data(), count);
+    nested_ = std::make_unique<tq::TieredQNestedIVFIndex>(
+        tq::TieredQNestedIVFIndex::build(config, rows, count, sample.data(), train_count));
+    nested_->attach_tier(nested_->build_tier(rows));
     encode_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
   }
   double encode_seconds() const { return encode_s_; }
@@ -158,17 +166,17 @@ class NestedIndex {
       throw std::invalid_argument("invalid search shapes/threads");
     omp_set_num_threads(threads);
     if (rows==1) {
-      const auto hits = nested_->search(queries.data(), top_k, candidates_);
+      const auto hits = nested_->search(queries.data(), top_k, nested_->index().lists(), candidates_);
       for (size_t i=0; i<top_k; ++i) ids.data()[i] = i<hits.size() ? hits[i].id : UINT32_MAX;
       return;
     }
     std::vector<float> scores(rows*top_k);
-    nested_->search_batch(queries.data(), rows, top_k, candidates_, scores.data(), ids.data());
+    nested_->search_batch(queries.data(), rows, top_k, nested_->index().lists(), candidates_, scores.data(), ids.data());
   }
   // Serving footprint: the larger of the serialized index plus tier rows and the in-RAM accounting.
   size_t storage(const std::string&) const {
-    const size_t tier = nested_->size()*nested_->nested().tier_bytes_per_vector();
-    return std::max(nested_->nested().serialize().size()+tier, nested_->storage_bytes());
+    const size_t tier = nested_->size()*nested_->tier_bytes_per_vector();
+    return std::max(nested_->serialize().size(), nested_->storage_bytes()) + tier;
   }
 };
 NB_MODULE(codec_native, m) {

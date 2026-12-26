@@ -74,8 +74,12 @@ inline PrefixBookStats prefix_book_from_levels(const std::vector<float>& full_le
 }
 
 struct FastFine {
-  // One model tier: its prefix field in prefix rows (prefix_bits may be 0 for tail tiers) and fine field in fine rows.
-  struct Tier { uint32_t start, dimensions, bits, prefix_bits, prefix_offset, fine_bits, fine_offset; };
+  // One model tier or sub-tier: its prefix field in prefix rows (prefix_bits may be 0 for tail tiers) and fine field in fine rows.
+  struct SplitPiece { uint32_t model_tier, dimensions, prefix_bits; };
+  struct Tier {
+    uint32_t start, dimensions, bits, prefix_bits, prefix_offset, fine_bits, fine_offset;
+    uint32_t source_offset = 0;
+  };
   TieredQ prefix;              // the scan's model view
   std::vector<Tier> tiers;
   size_t fine_bytes = 0;       // per document
@@ -94,7 +98,7 @@ struct FastFine {
     std::vector<Tier> tiers; uint32_t prefix_offset=0,fine_offset=0;
     for (const auto& t:model_tiers) {
       const uint32_t prefix_bits=std::min(t.bits,prefix_width),fine_bits=t.bits-prefix_bits;
-      tiers.push_back({t.start,t.dimensions,t.bits,prefix_bits,prefix_offset,fine_bits,fine_offset});
+      tiers.push_back({t.start,t.dimensions,t.bits,prefix_bits,prefix_offset,fine_bits,fine_offset,t.bit_offset});
       prefix_offset+=t.dimensions*prefix_bits; fine_offset+=t.dimensions*fine_bits;
     }
     fine_bytes=(fine_offset+CHAR_BIT-1)/CHAR_BIT;
@@ -107,11 +111,45 @@ struct FastFine {
     for (size_t i=0;i<model_tiers.size();++i) {
       const auto& t=model_tiers[i];
       const uint32_t pbits=prefix_bits_per_tier[i],fbits=t.bits-pbits;
-      tiers.push_back({t.start,t.dimensions,t.bits,pbits,prefix_offset,fbits,fine_offset});
+      tiers.push_back({t.start,t.dimensions,t.bits,pbits,prefix_offset,fbits,fine_offset,t.bit_offset});
       prefix_offset+=t.dimensions*pbits; fine_offset+=t.dimensions*fbits;
     }
     fine_bytes=(fine_offset+CHAR_BIT-1)/CHAR_BIT;
     return tiers;
+  }
+
+  static std::vector<Tier> layout_pieces(const std::vector<TieredQTier>& model_tiers,
+                                         const std::vector<SplitPiece>& pieces,size_t& fine_bytes) {
+    std::vector<uint32_t> consumed(model_tiers.size(),0);
+    std::vector<Tier> tiers;
+    uint32_t prefix_offset=0,fine_offset=0;
+    for (const auto& sp:pieces) {
+      if (sp.model_tier>=model_tiers.size() || !sp.dimensions) bad("invalid split piece");
+      const auto& parent=model_tiers[sp.model_tier];
+      const uint32_t off=consumed[sp.model_tier];
+      if (sp.dimensions>parent.dimensions-off || sp.prefix_bits>parent.bits) bad("invalid split extent");
+      consumed[sp.model_tier]+=sp.dimensions;
+      const uint32_t fine_bits=parent.bits-sp.prefix_bits;
+      tiers.push_back({parent.start+off,sp.dimensions,parent.bits,sp.prefix_bits,prefix_offset,
+                       fine_bits,fine_offset,parent.bit_offset+off*parent.bits});
+      prefix_offset+=sp.dimensions*sp.prefix_bits;
+      fine_offset+=sp.dimensions*fine_bits;
+    }
+    fine_bytes=(fine_offset+CHAR_BIT-1)/CHAR_BIT;
+    return tiers;
+  }
+
+  static std::vector<SplitPiece> plan_split_pieces(const std::vector<TieredQTier>& model_tiers,
+      const std::vector<std::vector<float>>& levels,const std::vector<float>& sigma,
+      const TieredQConfig& config,bool has_query_decoder,uint32_t target_prefix_bits=0,uint32_t max_prefix_width=0) {
+    std::vector<SplitPiece> pieces;
+    const auto widths=plan_split_prefix(model_tiers,levels,sigma,config,has_query_decoder,
+                                        target_prefix_bits,max_prefix_width,&pieces);
+    if (pieces.empty()) {
+      for (size_t i=0;i<widths.size();++i)
+        pieces.push_back({uint32_t(i),model_tiers[i].dimensions,widths[i]});
+    }
+    return pieces;
   }
 
   // Spectrum-adaptive RD planner for zero-extra-RAM two-stage nibble splitting (#86).
@@ -121,16 +159,26 @@ struct FastFine {
                                                  const std::vector<std::vector<float>>& levels,
                                                  const std::vector<float>& sigma,
                                                  const TieredQConfig& config,
-                                                 bool has_query_decoder) {
+                                                 bool has_query_decoder,uint32_t target_prefix_bits=0,
+                                                 uint32_t max_prefix_width=0,
+                                                 std::vector<SplitPiece>* pieces=nullptr) {
+    if (model_tiers.empty()) return {};
+    uint64_t realized=0;
+    for (const auto& t:model_tiers) realized+=uint64_t(t.dimensions)*t.bits;
+    if (target_prefix_bits>=realized) return {};
+    if (!target_prefix_bits) {
     if (!config.fine_tiers || config.target_mode==TieredQIndexMode::full || has_query_decoder) return {};
     if (model_tiers.empty() || sigma.size()<16 || config.code_bits<64) return {};
+    }
     const bool needs_lookup=!fast_lookup_supported(model_tiers);
     const uint32_t model_dims=uint32_t(config.dimensions+(config.metric==TieredQMetric::l2 ? 1 : 0));
     // Already-nibble-scannable models only benefit from two-stage splitting once their code payload is wide enough
     // (>= 512 bits and > 2 bits/dim) to outweigh Pass-2 rescoring and metadata epilogue overhead.
-    if (!needs_lookup && (config.code_bits<512u || config.code_bits<=2*model_dims)) return {};
+    if (!target_prefix_bits && !needs_lookup && (config.code_bits<512u || config.code_bits<=2*model_dims)) return {};
 
     const size_t ntiers=model_tiers.size();
+    const double power=config.metric!=TieredQMetric::l2 && target_prefix_bits>=model_dims && target_prefix_bits ? 1.5 : 1.0;
+    std::vector<double> tier_weight(ntiers);
     std::vector<double> tier_var(ntiers,0.0);
     std::vector<std::array<double,5>> dist(ntiers);
     std::vector<double> full_dist(ntiers,0.0);
@@ -143,6 +191,7 @@ struct FastFine {
         sum_sq+=s*s;
       }
       tier_var[i]=sum_sq/double(t.dimensions);
+      tier_weight[i]=target_prefix_bits ? std::pow(std::max(0.0,tier_var[i]),power) : tier_var[i];
       const auto& book=levels[t.bits];
       full_dist[i]=distortion(book);
       dist[i][0]=1.0;
@@ -172,28 +221,78 @@ struct FastFine {
       if (cur==2) return cap>=4 ? 4u : 0u;
       return 0u;
     };
+    const uint32_t width_cap=target_prefix_bits && max_prefix_width ?
+        std::min<uint32_t>(max_prefix_width,lookup_code_bits) : lookup_code_bits;
+    auto gain_per_bit=[&](size_t i,uint32_t nxt) {
+      return tier_weight[i]*(dist[i][p[i]]-dist[i][nxt])/double(nxt-p[i]);
+    };
     while (true) {
       const double rel=v_total>0 ? (v_cur-v_full)/v_total : 0.0;
-      if (rel<=target_residual && used>=min_prefix_bits) break;
+      if (!target_prefix_bits && rel<=target_residual && used>=min_prefix_bits) break;
       size_t best_i=ntiers;
       double best_gain=-1.0;
       uint32_t best_next=0;
       for (size_t i=0;i<ntiers;++i) {
         if (!p[i] && i>0 && !p[i-1]) continue;
-        const uint32_t cap=std::min<uint32_t>(lookup_code_bits,model_tiers[i].bits);
+        const uint32_t cap=std::min<uint32_t>(width_cap,model_tiers[i].bits);
         const uint32_t nxt=next_width(p[i],cap);
         if (!nxt) continue;
         const uint32_t step_bits=model_tiers[i].dimensions*(nxt-p[i]);
-        if (used>=model_dims && used+step_bits>hard_cap_bits) continue;
-        if (used+step_bits>total_bits) continue;
-        const double gain=tier_var[i]*(dist[i][p[i]]-dist[i][nxt])/double(nxt-p[i]);
+        if (target_prefix_bits) {
+          if (step_bits>target_prefix_bits-used || uint64_t(used)+step_bits>=realized) continue;
+        } else if (used>=model_dims && used+step_bits>hard_cap_bits) continue;
+        if (!target_prefix_bits && used+step_bits>total_bits) continue;
+        const double gain=gain_per_bit(i,nxt);
         if (gain>best_gain) { best_gain=gain; best_i=i; best_next=nxt; }
       }
-      if (best_i==ntiers || best_gain<=0.0) break;
+      if (best_i==ntiers || (!target_prefix_bits && best_gain<=0.0)) break;
       const uint32_t d=model_tiers[best_i].dimensions;
       v_cur-=double(d)*tier_var[best_i]*(dist[best_i][p[best_i]]-dist[best_i][best_next]);
       used+=d*(best_next-p[best_i]);
       p[best_i]=best_next;
+    }
+    if (target_prefix_bits) {
+      const uint64_t rem=std::min<uint64_t>(target_prefix_bits-used,realized-1-used);
+      size_t split_i=ntiers;
+      uint32_t split_next=0,k_up=0;
+      if (pieces && rem) {
+        double best_gain=-1.0;
+        for (size_t i=0;i<ntiers;++i) {
+          if (i && !p[i-1]) continue;
+          const uint32_t nxt=next_width(p[i],std::min(width_cap,model_tiers[i].bits));
+          if (!nxt) continue;
+          const double gain=gain_per_bit(i,nxt);
+          if (gain>best_gain) {
+            best_gain=gain;
+            split_i=i;
+            split_next=nxt;
+          }
+        }
+        if (split_i<ntiers) {
+          const uint32_t delta=split_next-p[split_i];
+          k_up=uint32_t(std::min<uint64_t>(rem/delta,model_tiers[split_i].dimensions-1));
+          const uint32_t align=split_next==1 ? 4u : split_next==2 ? 2u : 1u;
+          if (used && k_up>=align) k_up-=k_up%align;
+          const size_t active_after=1+std::count_if(p.begin(),p.end(),[](uint32_t w) { return w>0; });
+          if (active_after<=widest_fine_code_bits || !p.back()) used+=k_up*delta;
+          else k_up=0;
+        }
+      }
+      if (!used && pieces && model_tiers.front().bits && width_cap && realized>1) {
+        split_i=0;
+        split_next=k_up=used=1;
+      }
+      if (k_up) {
+        for (size_t i=0;i<ntiers;++i) {
+          const uint32_t leading=i==split_i ? k_up : 0;
+          if (leading) pieces->push_back({uint32_t(i),leading,split_next});
+          if (leading<model_tiers[i].dimensions)
+            pieces->push_back({uint32_t(i),model_tiers[i].dimensions-leading,p[i]});
+        }
+        return {};
+      }
+      if (used && used<realized) return p;
+      return {};
     }
     if (!used || used>=total_bits) return {};
     // Enforce contiguous leading active ranks (p_t > 0 must precede p_t == 0).
@@ -202,7 +301,7 @@ struct FastFine {
       if (!p[i]) seen_zero=true;
       else if (seen_zero) return {};
     }
-    if (!needs_lookup && used*10>total_bits*6) return {};
+    if (!target_prefix_bits && !needs_lookup && used*10>total_bits*6) return {};
     return p;
   }
 
@@ -259,21 +358,22 @@ struct FastFine {
   }
 
   // Full-width payload rows -> prefix payload rows (same metadata) and fine rows.
-  void split(const TieredQ& model,const uint8_t* rows,size_t count,uint8_t* prefix_rows,uint8_t* fine_rows) const {
+  void split(const TieredQ& model,const uint8_t* rows,size_t count,uint8_t* prefix_rows,uint8_t* fine_rows,size_t fine_stride=0) const {
+    if (!fine_stride) fine_stride=fine_bytes;
+    if (fine_stride<fine_bytes) bad("short fine stride");
     const size_t model_stride=model.bytes_per_vector(),model_code=model.code_bytes();
     const size_t prefix_stride=prefix.bytes_per_vector(),prefix_code=prefix.code_bytes();
     const size_t metadata_bytes=model_stride-model_code;
-    const auto& source=model.tiers();
     size_t first_nonfine=tiers.size();
     for (size_t ti=0;ti<tiers.size();++ti) {
       if (!tiers[ti].fine_bits) { first_nonfine=ti; break; }
     }
     bool contiguous_nonfine=first_nonfine<tiers.size();
     size_t nonfine_bits=0;
-    const size_t nonfine_src_bit=contiguous_nonfine ? source[first_nonfine].bit_offset : 0;
+    const size_t nonfine_src_bit=contiguous_nonfine ? tiers[first_nonfine].source_offset : 0;
     const size_t nonfine_dst_bit=contiguous_nonfine ? tiers[first_nonfine].prefix_offset : 0;
     for (size_t ti=first_nonfine;ti<tiers.size() && contiguous_nonfine;++ti) {
-      if (tiers[ti].fine_bits || !tiers[ti].prefix_bits || source[ti].bit_offset!=nonfine_src_bit+nonfine_bits ||
+      if (tiers[ti].fine_bits || !tiers[ti].prefix_bits || tiers[ti].source_offset!=nonfine_src_bit+nonfine_bits ||
           tiers[ti].prefix_offset!=nonfine_dst_bit+nonfine_bits) {
         contiguous_nonfine=false;
       } else {
@@ -284,27 +384,31 @@ struct FastFine {
 #pragma omp parallel for schedule(static) if(count>=256 && !omp_in_parallel())
     for (size_t i=0;i<count;++i) {
       const uint8_t* row=rows+i*model_stride;
-      uint8_t* out=prefix_rows+i*prefix_stride;
-      uint8_t* fine=fine_rows+i*fine_bytes;
-      std::memset(out,0,prefix_code);
-      if (fine_bytes) std::memset(fine,0,fine_bytes);
+      uint8_t* out=prefix_rows ? prefix_rows+i*prefix_stride : nullptr;
+      uint8_t* fine=fine_rows ? fine_rows+i*fine_stride : nullptr;
+      if (out) std::memset(out,0,prefix_code);
+      if (fine) std::memset(fine,0,fine_stride);
       for (size_t ti=0;ti<per_code_tiers;++ti) {
         const auto& t=tiers[ti];
         const uint32_t pbits=t.prefix_bits,fmask=(1u<<t.fine_bits)-1;
-        const uint32_t s_off=source[ti].bit_offset;
+        const uint32_t s_off=t.source_offset;
         if (!pbits) {
-          copy_bit_range(row,s_off,fine,t.fine_offset,size_t(t.dimensions)*t.bits);
+          if (fine) copy_bit_range(row,s_off,fine,t.fine_offset,size_t(t.dimensions)*t.bits);
           continue;
         }
         for (uint32_t j=0;j<t.dimensions;++j) {
           const uint32_t code=read_wide_code(row,s_off+j*t.bits,t.bits);
-          write_code(out,t.prefix_offset+j*pbits,pbits,code>>t.fine_bits);
-          if (t.fine_bits) write_code(fine,t.fine_offset+j*t.fine_bits,t.fine_bits,code&fmask);
+          if (out) write_code(out,t.prefix_offset+j*pbits,pbits,code>>t.fine_bits);
+          if (fine && t.fine_bits) write_code(fine,t.fine_offset+j*t.fine_bits,t.fine_bits,code&fmask);
         }
       }
-      if (contiguous_nonfine && nonfine_bits) copy_bit_range(row,nonfine_src_bit,out,nonfine_dst_bit,nonfine_bits);
-      std::memcpy(out+prefix_code,row+model_code,metadata_bytes);
+      if (out && contiguous_nonfine && nonfine_bits) copy_bit_range(row,nonfine_src_bit,out,nonfine_dst_bit,nonfine_bits);
+      if (out) std::memcpy(out+prefix_code,row+model_code,metadata_bytes);
     }
+  }
+
+  void extract_fine(const TieredQ& model,const uint8_t* rows,size_t count,uint8_t* fine_rows,size_t fine_stride=0) const {
+    split(model,rows,count,nullptr,fine_rows,fine_stride);
   }
 
   // Reassembles full-width model payload rows from prefix rows and fine rows (exact inverse of split).
@@ -312,7 +416,6 @@ struct FastFine {
             uint8_t* model_rows) const {
     const size_t model_stride=model.bytes_per_vector(),model_code=model.code_bytes();
     const size_t prefix_stride=prefix.bytes_per_vector(),prefix_code=prefix.code_bytes();
-    const auto& source=model.tiers();
     for (size_t i=0;i<count;++i) {
       const uint8_t* row=prefix_rows+i*prefix_stride;
       const uint8_t* fine=fine_rows+i*fine_bytes;
@@ -321,13 +424,13 @@ struct FastFine {
       for (size_t ti=0;ti<tiers.size();++ti) {
         const auto& t=tiers[ti];
         if (!t.prefix_bits) {
-          copy_bit_range(fine,t.fine_offset,out,source[ti].bit_offset,size_t(t.dimensions)*t.bits);
+          copy_bit_range(fine,t.fine_offset,out,t.source_offset,size_t(t.dimensions)*t.bits);
           continue;
         }
         for (uint32_t j=0;j<t.dimensions;++j) {
           const uint32_t hi=read_wide_code(row,t.prefix_offset+j*t.prefix_bits,t.prefix_bits);
           const uint32_t lo=t.fine_bits ? read_wide_code(fine,t.fine_offset+j*t.fine_bits,t.fine_bits) : 0;
-          write_code(out,source[ti].bit_offset+j*t.bits,t.bits,(hi<<t.fine_bits)|lo);
+          write_code(out,t.source_offset+j*t.bits,t.bits,(hi<<t.fine_bits)|lo);
         }
       }
       std::memcpy(out+model_code,row+prefix_code,model_stride-model_code);

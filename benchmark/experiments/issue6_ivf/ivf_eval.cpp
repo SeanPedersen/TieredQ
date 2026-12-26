@@ -20,10 +20,8 @@
 // default, exact) | fp16 | int8 (per-dimension min/max) | tieredq:B (flat TieredQ trained at B*d code bits) | rabitq:B
 // (RaBitQ B-bit codes on its IVF's rotation and list centroids, high-accuracy estimator: its 1-bit IVF code plus
 // B-1 ex-bits). tieredq-residual:B refines a flat TieredQ prefix with a residual TieredQ at B*d total bits;
-// tieredq-refinement:B nests a TieredQRefinement suffix on the flat prefix (B*d total code bits). PREFIX_BITS sets
-// the prefix budget of both (default 1416). Rerank rows end with rescore and rescore_bytes (the tier per vector; fp32_bits stays the FP32 size).
-// RESCORE_BATCH=B (rescore-profile) also times tiers that prepare query terms in batches (tieredq-refinement: batched
-// TieredQRefinement::query, #24), B queries per batch on one thread, as rows named <tier>/bB.
+// PREFIX_BITS sets the residual prefix budget (default 1416). Rerank rows end with rescore and rescore_bytes.
+// #88 retired the standalone refinement rescorer in favor of single-model FastFine in TieredQNestedIVFIndex.
 // Mode tieredq-nested CODE_BITS runs the engine flow (#23), TieredQNestedIVFIndex: the CODE_BITS prefix IVF and a
 // NESTED_BITS (default 4) refinement tier, rescoring each RERANK depth k' (required) of candidates. NESTED_ROWS=suffix
 // stores only the suffix (prefix rows decoded from the lists); prefix_and_suffix (default) stores both. NESTED_TIER=file
@@ -34,7 +32,6 @@
 // Mode tieredq-nesting B1,B2,... (storage only) prints whether each budget's model refines the previous one.
 // Usage: issue6_ivf_eval MODE BUDGET DATA_DIR D NLIST TIMED(0|1) NPROBE...   (RaBitQ needs BENCH_SEED set)
 #include "tieredq/tieredq.h"
-#include "tieredq/tieredq_refinement.h"
 #include "tieredq/tieredq_nested.h"
 #include <rabitqlib/index/estimator.hpp>
 #include <rabitqlib/index/ivf/ivf.hpp>
@@ -249,42 +246,6 @@ Rescorer tieredq_residual_rescorer(const Data& data,uint32_t bits,size_t nlist) 
     for (size_t i=0;i<count;++i) scores[i]+=inner_product(query,decoded->data()+size_t(ids[i])*data.d,data.d);
   }};
 }
-// TieredQRefinement of the flat PREFIX_BITS model to bits*d total code bits (same sample and seed); bytes are the
-// suffix rows. Candidates' prefix and suffix rows are gathered and scored together.
-Rescorer tieredq_refinement_rescorer(const Data& data,uint32_t bits,size_t nlist) {
-  auto prefix=std::make_shared<tq::TieredQ>(train(data,prefix_bits(),nlist));
-  const auto sample=training_sample(data);
-  auto refinement=std::make_shared<tq::TieredQRefinement>(
-      tq::TieredQRefinement::train(*prefix,bits*uint32_t(data.d),sample.data(),sample.size()/data.d,seed));
-  const size_t prefix_bytes=prefix->bytes_per_vector(),suffix_bytes=refinement->bytes_per_vector();
-  auto prefix_codes=std::make_shared<std::vector<uint8_t>>(prefix->encode(data.base.data(),data.n));
-  auto suffix_codes=std::make_shared<std::vector<uint8_t>>(data.n*suffix_bytes);
-  refinement->encode(data.base.data(),data.n,prefix_codes->data(),suffix_codes->data());
-  std::fprintf(stderr,"refinement tier %u: prefix %u code bits (%zu ranks), suffix %zu bits, %zu bytes, %zu positions\n",bits,
-               prefix->config().code_bits,prefix->coded_dimensions(),refinement->suffix_bits(),suffix_bytes,refinement->positions());
-  auto score_rows=[refinement,prefix_codes,suffix_codes,prefix_bytes,suffix_bytes](const uint32_t* ids,size_t count,
-                                                                                   const tq::TieredQRefinementQuery& query,float* scores) {
-    thread_local std::vector<uint8_t> prefix_rows,suffix_rows;
-    prefix_rows.resize(count*prefix_bytes); suffix_rows.resize(count*suffix_bytes);
-    for (size_t i=0;i<count;++i) {
-      std::copy_n(prefix_codes->data()+size_t(ids[i])*prefix_bytes,prefix_bytes,prefix_rows.data()+i*prefix_bytes);
-      std::copy_n(suffix_codes->data()+size_t(ids[i])*suffix_bytes,suffix_bytes,suffix_rows.data()+i*suffix_bytes);
-    }
-    refinement->score(prefix_rows.data(),suffix_rows.data(),count,query,scores);
-  };
-  Rescorer tier{"tieredq-refinement:"+std::to_string(bits),double(suffix_bytes),
-                [refinement,score_rows](const float* query,const tq::TieredQQuery* prefix_query,const uint32_t* ids,size_t count,float* scores) {
-    score_rows(ids,count,prefix_query ? refinement->query(query,*prefix_query) : refinement->query(query),scores);
-  },prefix->model_id()};
-  tier.rerank_batch=[refinement,score_rows](const float* queries,const tq::TieredQQuery* prefix_queries,size_t rows,
-                                           const uint32_t* candidates,size_t depth,uint32_t* out) {
-    const auto refined=refinement->query(queries,rows,std::vector<tq::TieredQQuery>(prefix_queries,prefix_queries+rows));
-    for (size_t q=0;q<rows;++q)
-      rerank_by([&](const uint32_t* ids,size_t n,float* scores) { score_rows(ids,n,refined[q],scores); },
-                candidates+q*depth,depth,out+q*top_k);
-  };
-  return tier;
-}
 // Mean row of every list (over the training rows with PARTITION_FROM=subset): RaBitQ's centroids on a shared
 // partition.
 std::vector<float> list_means(const Data& data,const std::vector<uint32_t>& partition,size_t nlist) {
@@ -365,7 +326,6 @@ std::vector<Rescorer> rescorers(const Data& data,const std::vector<uint32_t>& pa
     else if (kind=="int8") tiers.push_back(int8_rescorer(data));
     else if (kind=="tieredq") tiers.push_back(tieredq_rescorer(data,bits,codec_lists));
     else if (kind=="tieredq-residual") tiers.push_back(tieredq_residual_rescorer(data,bits,codec_lists));
-    else if (kind=="tieredq-refinement") tiers.push_back(tieredq_refinement_rescorer(data,bits,codec_lists));
     else if (kind=="rabitq") tiers.push_back(rabitq_rescorer(data,bits,partition,lists));
     else { std::fprintf(stderr,"unknown rerank tier %s\n",name.c_str()); std::exit(2); }
     at=end+1;
@@ -507,28 +467,6 @@ void run_tieredq(const Data& data,uint32_t code_bits,size_t nlist,bool timed,con
         list_hash(sizes),timed,nprobes,tiers);
 }
 
-std::shared_ptr<const tq::TieredQRowSource> nested_tier(const Data& data,const tq::TieredQNestedIVFIndex& index,
-                                                          const std::string& tier,const std::string& path) {
-  constexpr size_t chunk_rows=65536;
-  const size_t row_bytes=index.tier_bytes_per_vector();
-  if (tier=="ram") {
-    std::vector<uint8_t> rows(data.n*row_bytes);
-    index.encode_tier(data.base.data(),0,data.n,rows.data());
-    return std::make_shared<tq::TieredQMemoryRows>(std::move(rows),row_bytes);
-  }
-  if (tier!="file" && tier!="direct") { std::fprintf(stderr,"NESTED_TIER must be ram, file or direct\n"); std::exit(2); }
-  tq::TieredQRowFileWriter writer(path,row_bytes);
-  std::vector<uint8_t> rows(chunk_rows*row_bytes);
-  for (size_t first=0;first<data.n;first+=chunk_rows) {
-    const size_t count=std::min(chunk_rows,data.n-first);
-    index.encode_tier(data.base.data()+first*data.d,first,count,rows.data());
-    writer.append(rows.data(),count);
-  }
-  writer.finish();
-  const size_t depth=std::getenv("NESTED_QUEUE_DEPTH") ? std::stoul(std::getenv("NESTED_QUEUE_DEPTH")) : 1;
-  return std::make_shared<tq::TieredQFileRows>(path,tier=="direct" ? tq::TieredQFileReads::direct : tq::TieredQFileReads::cached,depth);
-}
-
 void run_nested(const Data& data,uint32_t code_bits,size_t nlist,bool timed,const std::vector<size_t>& nprobes) {
   const auto depths=rerank_depths();
   if (depths.empty()) { std::fprintf(stderr,"tieredq-nested needs RERANK depths\n"); std::exit(2); }
@@ -540,16 +478,29 @@ void run_nested(const Data& data,uint32_t code_bits,size_t nlist,bool timed,cons
       (std::filesystem::temp_directory_path()/("issue6-nested-"+std::to_string(::getpid())+".rows")).string();
   const auto start=std::chrono::steady_clock::now();
   omp_set_num_threads(threads);
-  auto index=ivf_index(data,train(data,code_bits,nlist));
-  index.build(data.base.data(),data.n);
-  std::vector<size_t> sizes(index.lists());
-  for (size_t list=0;list<sizes.size();++list) sizes[list]=index.list_size(list);
-  const double disk_bits=tieredq_disk_bits(index);
-  const auto sample=training_sample(data);
-  auto refinement=tq::TieredQRefinement::train(index.codec(),bits*uint32_t(data.d),sample.data(),sample.size()/data.d,seed);
-  tq::TieredQNestedIVFIndex nested(std::move(index),std::move(refinement),
-      layout=="suffix" ? tq::TieredQTierRows::suffix : tq::TieredQTierRows::prefix_and_suffix);
-  nested.attach_tier(nested_tier(data,nested,tier,path));
+  if (tier!="ram" && tier!="file" && tier!="direct") throw std::invalid_argument("invalid NESTED_TIER");
+  tq::TieredQNestedConfig config;
+  config.dimensions=data.d;
+  config.prefix_bits=code_bits;
+  config.total_bits=bits*uint32_t(data.d);
+  config.lists=coarse_lists() ? coarse_lists() : nlist;
+  config.seed=seed;
+  config.tier_rows=layout=="suffix" ? tq::TieredQTierRows::suffix : tq::TieredQTierRows::prefix_and_suffix;
+  if (tier!="ram") config.tier_path=path;
+  const tq::TieredQIVFIndex::RowLoader rows=[&data](const uint32_t* ids,size_t count,float* out) {
+    for (size_t i=0;i<count;++i) std::copy_n(data.base.data()+size_t(ids[i])*data.d,data.d,out+i*data.d);
+  };
+  const auto sample=partition_from_subset() ? training_sample(data) : std::vector<float>{};
+  auto nested=tq::TieredQNestedIVFIndex::build(config,rows,data.n,sample.empty() ? nullptr : sample.data(),sample.size()/data.d);
+  if (tier=="ram") nested.attach_tier(nested.build_tier(rows));
+  else {
+    const size_t depth=std::getenv("NESTED_QUEUE_DEPTH") ? std::stoul(std::getenv("NESTED_QUEUE_DEPTH")) : 1;
+    const auto reads=tier=="direct" ? tq::TieredQFileReads::direct : tq::TieredQFileReads::cached;
+    nested.attach_tier(std::make_shared<tq::TieredQFileRows>(path,reads,depth));
+  }
+  std::vector<size_t> sizes(nested.index().lists());
+  for (size_t list=0;list<sizes.size();++list) sizes[list]=nested.index().list_size(list);
+  const double disk_bits=tieredq_disk_bits(nested.index());
   const double build_s=seconds_since(start);
   std::vector<float> scores(data.nq*top_k);
   std::vector<uint32_t> ids(data.nq*top_k);
@@ -570,7 +521,7 @@ void run_nested(const Data& data,uint32_t code_bits,size_t nlist,bool timed,cons
       });
     }
     std::printf("tieredq-nested\t%u\t%zu\t%zu\t%.1f\t%u\t%zu\t%.4f\t%zu\t%s\t%.0f\t%.0f\t%.2f\t%016llx\n",code_bits,
-                nested.index().lists(),nprobe,disk_bits,nested.index().codec().config().code_bits,depth,r,
+                nested.index().lists(),nprobe,disk_bits,nested.prefix_bits(),depth,r,
                 nested.tier_bytes_per_vector(),(tier+":"+layout).c_str(),qps1,qps8,build_s,static_cast<unsigned long long>(list_hash(sizes)));
     std::fflush(stdout);
   }

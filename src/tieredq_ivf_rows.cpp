@@ -1,5 +1,5 @@
 // Exact payload rows of an IVF index's stored documents (#23), recovered from its fast list storage
-// (tieredq_fast_rows.h), so rescoring tiers such as TieredQRefinement need no row-major copy of the codes.
+// (tieredq_fast_rows.h), so rescoring stages need no row-major copy of the codes.
 #include "tieredq/tieredq.h"
 #include "tieredq_fast_fine.h"
 #include "tieredq_fast_rows.h"

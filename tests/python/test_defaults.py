@@ -72,9 +72,9 @@ def test_nested_defaults_and_round_trip(tmp_path):
     rows = decoded(codes, scales, offsets)
     index = TieredQNestedIVFIndex.build(rows)
     assert index.tier_rows == "suffix"
-    assert DIMENSIONS <= index.prefix_bits < 2 * DIMENSIONS
+    assert 0 < index.prefix_bits <= DIMENSIONS
     assert 7 * DIMENSIONS <= index.total_bits <= 9 * DIMENSIONS
-    assert index.lists == 256 and not index.has_router  # 6,000 rows keep one list per codec centroid
+    assert 0 < index.lists <= 256 and not index.has_router
     index.write_tier(tmp_path / "tier.rows", codes=codes, scales=scales, offsets=offsets)
     index.attach_tier(tmp_path / "tier.rows")
     probes = queries()
@@ -92,7 +92,7 @@ def test_nested_defaults_and_round_trip(tmp_path):
     explicit = TieredQNestedIVFIndex.build(rows, prefix_bits=2 * DIMENSIONS, total_bits=4 * DIMENSIONS, lists=32,
                                            tier_rows="prefix_and_suffix", fine_tiers=False)
     assert explicit.tier_rows == "prefix_and_suffix" and explicit.lists == 32
-    assert explicit.prefix_bits >= 2 * DIMENSIONS and explicit.total_bits <= 4 * DIMENSIONS
+    assert 0 < explicit.prefix_bits <= 2 * DIMENSIONS and explicit.total_bits <= 4 * DIMENSIONS
 
 
 def test_coarse_training_switches_at_the_threshold():

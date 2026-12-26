@@ -21,6 +21,12 @@ the v1.16.0 tag before writing code.
 | Build from non-float storage | `TieredQIVFIndex::build(RowLoader, count)`, `sq8_row_loader` |
 | Rescore candidates from SSD | `TieredQNestedIVFIndex` with `TieredQFileRows` (direct I/O, io_uring) or `rescore_batch` over rows the engine fetched itself |
 
+For external storage, `TieredQNestedIVFIndex::build` trains one FastFine model at the total budget and splits
+its codes into a resident prefix and an external suffix. Set `manifolds` to 0 for automatic selection, 1 for a
+global basis or 2–16 for local bases. Set `tier_path` during build or call `write_tier` afterward to produce
+the same rows in IVF storage order. Use `build_tier` for RAM. Engines fetching by input ID can use
+`encode_tier` and pass the fetched rows to `rescore_batch`. #88 retired `TieredQRefinement` and `TieredQNestedIndex`.
+
 The fast kernels are the reason to integrate. The plane path (`score_planes`) used by the October zvec prototype is
 2–20× slower and is superseded (#6, comment of 2026-11-04).
 

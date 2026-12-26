@@ -87,7 +87,7 @@ class TieredQFastBlocks {
   };
   // query: config().dimensions floats in input space (lifted to model space as TieredQ::query does).
   Scanner scanner(const float* query) const;
-  // From the query's codec().query_weights() prepared by the caller, who reuses them (e.g. TieredQRefinement::query).
+  // From the query's codec().query_weights() prepared by the caller, who reuses them.
   Scanner scanner(const TieredQQuery& weights) const;
   // Prepares a scanner of these blocks for another query in place, keeping its scan view: a new scanner copies the
   // format's geometry (about 25 us at 1024 dimensions), so engines that scan many queries reuse scanners.

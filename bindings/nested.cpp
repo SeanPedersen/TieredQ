@@ -1,9 +1,4 @@
-// Nested IVF serving (#23, #25, #52): build() trains the prefix codec, the lists and the refinement from one seeded
-// sample (of the vectors, or of an explicit sample=), so they cannot be mismatched; its defaults are the library's
-// low-RAM configuration (TieredQNestedConfig). Vectors come as float rows, an SQ8 store or a row callable, for build()
-// and write_tier() alike. The tier rows are attached separately from RAM or a row file; candidates() and rescore()
-// split a search for tiers kept in an external store. Searches may run concurrently with attach_tier(); the GIL is
-// released for every native call.
+// Nested FastFine serving with a shared codec for IVF scans and external tier rescoring.
 #include "arrays.h"
 #include "lists.h"
 #include "rows.h"
@@ -34,6 +29,12 @@ constexpr size_t sq8_write_chunk_rows = 16384;
 // Reads in flight for direct-I/O tiers unless given: the NVMe tier's measured setting (#49).
 constexpr size_t direct_queue_depth = 32;
 
+tq::TieredQTierOrder parse_order(const std::string& order) {
+  if (order == "stored") return tq::TieredQTierOrder::stored;
+  if (order == "input") return tq::TieredQTierOrder::input;
+  throw std::invalid_argument("order must be 'stored' or 'input'");
+}
+
 tq::TieredQTierRows parse_tier_rows(const std::string& layout) {
   if (layout=="prefix_and_suffix") return tq::TieredQTierRows::prefix_and_suffix;
   if (layout=="suffix") return tq::TieredQTierRows::suffix;
@@ -53,12 +54,13 @@ class PythonNestedIndex {
  public:
   explicit PythonNestedIndex(tq::TieredQNestedIVFIndex index) : index_(std::move(index)) {}
   size_t size() const { return index_.size(); }
-  const tq::TieredQ& prefix() const { return index_.index().codec(); }
-  uint32_t dimensions() const { return prefix().config().dimensions; }
-  const char* metric() const { return metric_name(prefix().config().metric); }
-  uint32_t prefix_bits() const { return prefix().config().code_bits; }
-  size_t total_bits() const { return prefix_bits() + index_.refinement().suffix_bits(); }
-  uint32_t max_refinement_bits() const { return index_.refinement().max_code_bits(); }
+  const tq::TieredQ& codec() const { return index_.index().codec(); }
+  uint32_t dimensions() const { return codec().config().dimensions; }
+  const char* metric() const { return metric_name(codec().config().metric); }
+  uint32_t prefix_bits() const { return index_.prefix_bits(); }
+  size_t total_bits() const { return index_.total_bits(); }
+  uint32_t max_refinement_bits() const { return index_.max_refinement_bits(); }
+  size_t manifolds() const { return index_.manifolds(); }
   size_t lists() const { return index_.index().lists(); }
   size_t storage_bytes() const { return index_.storage_bytes(); }
   const char* tier_rows() const { return tier_rows_name(index_.tier_rows()); }
@@ -79,9 +81,17 @@ class PythonNestedIndex {
   }
   bool has_router() const { return index_.index().has_router(); }
   tq::TieredQBuildStats build_stats() const { return index_.index().build_stats(); }
-  void attach_tier(std::shared_ptr<const tq::TieredQRowSource> tier) {
+  void attach_tier(ByteMatrix rows, const std::string& order) {
+    if (rows.shape(1) != tier_bytes_per_vector() || rows.shape(0) != size())
+      throw std::runtime_error("expected (size, tier_bytes_per_vector) tier rows");
+    auto data = parse_order(order) == tq::TieredQTierOrder::input
+        ? index_.reorder_tier_to_stored(rows.data(), rows.shape(0))
+        : std::vector<uint8_t>(rows.data(), rows.data() + array_elements(rows.shape(0), rows.shape(1)));
+    attach_tier(std::make_shared<tq::TieredQMemoryRows>(std::move(data), rows.shape(1)), tq::TieredQTierOrder::stored);
+  }
+  void attach_tier(std::shared_ptr<const tq::TieredQRowSource> tier, tq::TieredQTierOrder order) {
     std::unique_lock lock(mutex_);
-    index_.attach_tier(std::move(tier));
+    index_.attach_tier(std::move(tier), order);
   }
   void attach_exact(std::shared_ptr<const tq::TieredQRowSource> codes, FloatVector scales, FloatVector offsets,
                     size_t finals) {
@@ -105,11 +115,12 @@ class PythonNestedIndex {
   }
   void set_query_decoder(Matrix basis, Matrix centroids, Matrix corr_dirs, FloatArray scale, FloatArray offset) {
     std::unique_lock lock(mutex_);
-    index_.index().codec().set_query_decoder(make_query_decoder(basis, centroids, corr_dirs, scale, offset));
+    if (manifolds() != 1) throw std::invalid_argument("query decoder requires manifolds=1");
+    codec().set_query_decoder(make_query_decoder(basis, centroids, corr_dirs, scale, offset));
   }
   void clear_query_decoder() {
     std::unique_lock lock(mutex_);
-    index_.index().codec().clear_query_decoder();
+    codec().clear_query_decoder();
   }
   SearchResult search(FloatArray queries, size_t k, size_t nprobe, std::optional<size_t> candidates,
                       Pruning pruning) const {
@@ -124,7 +135,8 @@ class PythonNestedIndex {
   SearchResult candidates(FloatArray queries, size_t k, size_t nprobe, Pruning pruning) const {
     const auto shape = query_rows(queries, dimensions());
     auto result = empty_result(shape, std::min(k, size()));
-    index_.index().search_batch(queries.data(), shape.rows, k, nprobe, result.scores.data(), result.ids.data(),
+    std::shared_lock lock(mutex_);
+    index_.candidates_batch(queries.data(), shape.rows, k, nprobe, result.scores.data(), result.ids.data(),
                                 pruning.value_or(tq::TieredQPruning{}));
     return result;
   }
@@ -132,6 +144,7 @@ class PythonNestedIndex {
     const auto shape = query_rows(queries, dimensions());
     const size_t depth = check_candidates(shape, ids, tier_rows);
     auto result = empty_result(shape, std::min(k, size()));
+    std::shared_lock lock(mutex_);
     index_.rescore_batch(queries.data(), shape.rows, ids.data(), depth, tier_rows.data(), k, result.scores.data(),
                          result.ids.data());
     return result;
@@ -183,14 +196,15 @@ nb::tuple released(Search search) {
 
 void bind_nested(nb::module_& module) {
   nb::class_<PythonNestedIndex>(module, "TieredQNestedIVFIndex",
-      "In-RAM IVF over prefix codes whose candidates are rescored with refinement tier rows from RAM or SSD.")
+      "In-RAM IVF over prefix codes whose candidates are rescored with fine rows from RAM or SSD.")
       .def_static("build", [](OptionalMatrix vectors, OptionalCodes codes, OptionalVector scales, OptionalVector offsets,
                               OptionalLoader loader, OptionalCount count, OptionalCount dimensions,
                               OptionalBits prefix_bits, OptionalBits total_bits, OptionalBits lists,
                               const std::string& metric, const std::string& tier_rows, OptionalMatrix sample,
                               bool fine_tiers, uint32_t max_tier_bits, uint32_t max_scan_bits,
                               std::optional<tq::TieredQCoarseTraining> coarse_training, nb::handle router,
-                              uint64_t seed, uint32_t scale_search_stride) {
+                              uint64_t seed, uint32_t scale_search_stride, uint32_t manifolds,
+                              std::optional<std::filesystem::path> tier_path) {
         const size_t width = vectors ? vectors->shape(1) : codes ? codes->shape(1) : dimensions.value_or(0);
         if (!width) throw std::invalid_argument("loader= needs dimensions=");
         const auto input = row_input(vectors, codes, scales, offsets, loader, count, width);
@@ -211,6 +225,8 @@ void bind_nested(nb::module_& module) {
         config.router = choice.use;
         config.router_config = choice.config;
         config.seed = seed;
+        config.manifolds = manifolds;
+        if (tier_path) config.tier_path = tier_path->string();
         nb::gil_scoped_release release;
         return std::make_unique<PythonNestedIndex>(tq::TieredQNestedIVFIndex::build(
             config, input.loader, input.count, sample ? sample->data() : nullptr, sample ? sample->shape(0) : 0));
@@ -220,9 +236,9 @@ void bind_nested(nb::module_& module) {
          "total_bits"_a = nb::none(), "lists"_a = nb::none(), "metric"_a = "ip", "tier_rows"_a = "suffix",
          "sample"_a.noconvert() = nb::none(), "fine_tiers"_a = true, "max_tier_bits"_a = 12, "max_scan_bits"_a = 0,
          "coarse_training"_a = nb::none(), "router"_a = nb::none(), "seed"_a = training_seed,
-         "scale_search_stride"_a = 1,
-         "Trains the prefix codec (prefix_bits per vector; default 1 per dimension), the refinement (total_bits,\n"
-         "prefix included; default 8 per dimension) and the lists on a seeded sample of at most 32,768 rows of\n"
+         "scale_search_stride"_a = 1, "manifolds"_a = 0, "tier_path"_a = nb::none(),
+         "Trains one codec (prefix_bits defaults to 1 per dimension and total_bits to 8 per dimension,\n"
+         "prefix included) and the lists on a seeded sample of at most 32,768 rows of\n"
          "sample, else of the vectors, then indexes the vectors. Vectors are float32 rows, an SQ8 store (codes=\n"
          "int8 rows x dimensions, e.g. a numpy memmap, with float32 scales= and offsets=: vector = codes * scales\n"
          "+ offsets, decoded a chunk at a time) or loader=(ids -> float32 rows) with count= and dimensions=.\n"
@@ -231,14 +247,15 @@ void bind_nested(nb::module_& module) {
          "False or a TieredQRouterConfig override them), and the 8-bit fine-tier suffix ('suffix' tier_rows) is\n"
          "meant for an SSD. max_scan_bits 0 caps prefix scans at 4 bits up to 2 bits per dimension. A given sample\n"
          "also trains the lists on all its rows, so a partition learned on earlier data stays fixed. tier_rows\n"
-         "'prefix_and_suffix' reads each candidate in one row. seed seeds the training samples and the lists. No tier\n"
-         "is attached yet. scale_search_stride > 1 speeds up prefix encoding at some recall (see TieredQIndex).")
+         "'prefix_and_suffix' reads each candidate in one row. seed seeds the training samples and the lists. manifolds=0 selects automatically, 1 forces one manifold. A tier_path\n"
+         "streams stored rows during build. Attach the file separately. scale_search_stride > 1 speeds up prefix encoding at some recall (see TieredQIndex).")
       .def("__len__", &PythonNestedIndex::size)
       .def_prop_ro("dimensions", &PythonNestedIndex::dimensions)
       .def_prop_ro("metric", &PythonNestedIndex::metric)
       .def_prop_ro("prefix_bits", &PythonNestedIndex::prefix_bits, "Code bits the IVF scans.")
       .def_prop_ro("total_bits", &PythonNestedIndex::total_bits, "Prefix plus suffix code bits candidates rescore with.")
       .def_prop_ro("max_refinement_bits", &PythonNestedIndex::max_refinement_bits, "Widest combined prefix/suffix code.")
+      .def_prop_ro("manifolds", &PythonNestedIndex::manifolds)
       .def_prop_ro("lists", &PythonNestedIndex::lists)
       .def_prop_ro("has_router", &PythonNestedIndex::has_router)
       .def_prop_ro("build_stats", [](const PythonNestedIndex& self) {
@@ -249,7 +266,7 @@ void bind_nested(nb::module_& module) {
         return out;
       }, "Wall seconds of the IVF lists' last build (zeros once loaded): train_s (list training), assign_s, encode_s,\n"
          "router_s.")
-      .def_prop_ro("storage_bytes", &PythonNestedIndex::storage_bytes, "RAM the index holds: IVF, codec, refinement and id map; the tier\n"
+      .def_prop_ro("storage_bytes", &PythonNestedIndex::storage_bytes, "RAM the index holds: IVF, codec and any lazy id map; the tier\n"
                    "is excluded.")
       .def_prop_ro("tier_rows", &PythonNestedIndex::tier_rows)
       .def_prop_ro("tier_bytes_per_vector", &PythonNestedIndex::tier_bytes_per_vector)
@@ -271,19 +288,20 @@ void bind_nested(nb::module_& module) {
          "scales"_a.noconvert() = nb::none(), "offsets"_a.noconvert() = nb::none(), "loader"_a = nb::none(),
          "Encodes every vector given to build() (the same rows, SQ8 store or loader) into a row file for\n"
          "attach_tier(path), a chunk at a time.")
-      .def("attach_tier", [](PythonNestedIndex& self, ByteMatrix rows) {
+      .def("attach_tier", [](PythonNestedIndex& self, ByteMatrix rows, const std::string& order) {
         nb::gil_scoped_release release;
-        std::vector<uint8_t> data(rows.data(), rows.data() + array_elements(rows.shape(0), rows.shape(1)));
-        self.attach_tier(std::make_shared<tq::TieredQMemoryRows>(std::move(data), rows.shape(1)));
-      }, "rows"_a.noconvert(), "Serves the tier from RAM: a copy of encode_tier() rows for every vector, in id order.")
+        self.attach_tier(rows, order);
+      }, "rows"_a.noconvert(), "order"_a = "input",
+         "Copies tier rows into RAM. Use 'input' for encode_tier() output or 'stored' for IVF document order.")
       .def("attach_tier", [](PythonNestedIndex& self, const std::filesystem::path& path, const std::string& reads,
-                             OptionalCount queue_depth) {
+                             OptionalCount queue_depth, const std::string& order) {
+        const auto layout = parse_order(order);
         const auto mode = parse_reads(reads);
         const size_t depth = queue_depth.value_or(mode == tq::TieredQFileReads::direct ? direct_queue_depth : 1);
         nb::gil_scoped_release release;
-        self.attach_tier(std::make_shared<tq::TieredQFileRows>(path.string(), mode, depth));
-      }, "path"_a, nb::kw_only(), "reads"_a = "cached", "queue_depth"_a = nb::none(),
-         "Serves the tier from a write_tier() file. reads 'direct' bypasses the page cache; queue_depth > 1 keeps\n"
+        self.attach_tier(std::make_shared<tq::TieredQFileRows>(path.string(), mode, depth), layout);
+      }, "path"_a, nb::kw_only(), "reads"_a = "cached", "queue_depth"_a = nb::none(), "order"_a = "stored",
+         "Use 'stored' for write_tier() files or 'input' for files in input ID order. reads 'direct' bypasses the page cache; queue_depth > 1 keeps\n"
          "that many reads in flight per query (io_uring builds), which SSDs need for throughput (default: 32 for\n"
          "direct reads, 1 for cached ones).")
       .def("attach_exact", [](PythonNestedIndex& self, CodeMatrix codes, FloatVector scales, FloatVector offsets,
@@ -346,7 +364,7 @@ void bind_nested(nb::module_& module) {
         std::vector<uint8_t> bytes;
         { nb::gil_scoped_release release; bytes = self.serialize(); }
         return nb::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-      }, "IVF, refinement and tier layout; the tier is attached separately after deserializing.")
+      }, "IVF and tier layout; the tier is attached separately after deserializing.")
       .def_static("deserialize", [](nb::bytes data) {
         const auto* begin = reinterpret_cast<const uint8_t*>(data.c_str());
         const std::vector<uint8_t> bytes(begin, begin + data.size());

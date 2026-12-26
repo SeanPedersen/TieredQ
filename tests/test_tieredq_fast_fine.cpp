@@ -3,7 +3,7 @@
 // flat and IVF indexes' and fast blocks' agreement, and persistence.
 #include "tieredq/tieredq.h"
 #include "tieredq/tieredq_blocks.h"
-#include "tieredq/tieredq_refinement.h"
+#include "tieredq_fast_fine.h"
 #include "tieredq_train_codebook.h"
 #include "tieredq_train_codebook_data.h"
 #include "tieredq_lookup_layout.h"
@@ -63,6 +63,30 @@ uint32_t widest(const tq::TieredQ& codec) {
   uint32_t out=0;
   for (const auto& t:codec.tiers()) out=std::max(out,t.bits);
   return out;
+}
+
+void explicit_prefix_test() {
+  const std::vector<tq::TieredQTier> tiers={{0,32,8,0,0},{32,16,6,0,256},{48,16,4,0,352}};
+  const auto& books=tq::tieredq_detail::gaussian_codebooks();
+  const std::vector<std::vector<float>> levels(books.begin(),books.end());
+  const std::vector<float> sigma(dimensions,1.f);
+  const auto config=tq::TieredQConfig::target_code_bits(dimensions,416);
+  using tq::tieredq_detail::FastFine;
+  for (uint32_t target:{dimensions,dimensions*3/2}) {
+    const auto widths=FastFine::plan_split_prefix(tiers,levels,sigma,config,false,target);
+    require(widths.size()==tiers.size(),"missing explicit prefix plan");
+    uint32_t used=0;
+    for (size_t i=0;i<tiers.size();++i) {
+      const auto width=widths[i];
+      require(width==0 || width==1 || width==2 || width==4,"unsupported prefix width");
+      require(!width || !i || widths[i-1],"gap in active prefix tiers");
+      used+=tiers[i].dimensions*width;
+    }
+    require(used>0 && used<=target,"explicit prefix outside budget");
+    size_t fine_bytes=0;
+    FastFine::layout_per_tier(tiers,widths,fine_bytes);
+    require(fine_bytes>0,"explicit prefix left no fine bytes");
+  }
 }
 
 void policy_test() {
@@ -221,11 +245,6 @@ void rescoring_test(uint32_t bits_per_dim,tq::TieredQIndexMode target,tq::Tiered
   require(fast.bytes_per_vector()<=codec.code_bytes()+codec.metadata_bytes_per_vector()+dimensions/2,
           "fine-tier fast storage exceeds its code budget");
 
-  // Refinement tiers extend models without fine tiers only.
-  const auto rejects=[](auto&& build) { try { build(); } catch (const std::runtime_error&) { return true; } return false; };
-  require(rejects([&] { tq::TieredQRefinement::train(codec,codec.config().code_bits+dimensions,data.data(),rows); }),
-          "refinement accepted a fine-tier prefix");
-
   const auto path=std::filesystem::temp_directory_path()/("tieredq-fast-fine-"+std::to_string(getpid()));
   fast.save(path.string());
   const auto loaded=tq::TieredQIndex::load(path.string());
@@ -329,6 +348,7 @@ void narrow_split_l2_test() {
 } // namespace
 
 void tieredq_fast_fine_tests() {
+  explicit_prefix_test();
   refined_book_test();
   policy_test();
   for (uint32_t bits_per_dim=tq::tieredq_detail::min_fine_prefix_bits;bits_per_dim<=tq::tieredq_detail::widest_code_bits;++bits_per_dim)

@@ -340,7 +340,11 @@ This compares explicit in-process adapters, not complete database requests. Qdra
 limits how far its speed ratios generalize. The report retains all raw p50/p95 and QPS schedules, rather than
 treating batch throughput as single-query latency.
 
-`TieredQNestedIndex` is a separate existing single-query path. Historical #13 measurements from
+#88 retired `TieredQNestedIndex` and `TieredQRefinement`. The flat benchmark now probes every list of
+`TieredQNestedIVFIndex` and uses a RAM tier. One FastFine model supplies both stages and supports multiple
+manifolds. For external storage, single-pass `tier_path` and two-pass `write_tier` produce the same stored-order file.
+
+Historical #13 measurements from
 [2026-11-03](../benchmark/results/issue13-nested-20261103/README.md) reported 1t·b1 QPS of 1,251 / 574
 against RaBitQ at 100K OpenAI vectors, and 142 / 49 at 1M, with TieredQ / RaBitQ recall of
 0.9686 / 0.9674 and 0.9725 / 0.9700 respectively. These historical numbers are not refreshed or mixed
