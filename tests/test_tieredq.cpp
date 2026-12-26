@@ -28,9 +28,7 @@ struct Model {
   uint64_t u64() { uint64_t lo=u32(); return lo|(uint64_t(u32())<<32); }
   float f32() { return std::bit_cast<float>(u32()); }
   std::vector<float> floats() { auto n=u64(); std::vector<float> v(n); for(auto& x:v) x=f32(); return v; }
-  // Format 3 persists the basis as binary16; format 2 as FP32.
-  std::vector<float> basis(uint32_t format) {
-    if (format!=TieredQ::model_format) return floats();
+  std::vector<float> basis() {
     auto n=u64(); std::vector<float> v(n);
     for(auto& x:v) { const uint16_t bits=uint16_t(data.at(pos)|data.at(pos+1)<<8); pos+=2; x=tieredq_detail::half_decode(bits); }
     return v;
@@ -39,10 +37,10 @@ struct Model {
 // Independent coordinate dot product from the persisted model and the encoded bytes.
 std::vector<float> reference(const TieredQ& codec,const std::string& path,const std::vector<uint8_t>& codes,const float* query,size_t n) {
   Model r{read(path)}; unsigned d=r.u32(); r.u32(); unsigned k=r.u32();
-  r.u32(); const uint32_t format=r.u32(); r.u32(); r.u32(); unsigned nt=r.u32();
+  r.u32(); r.u32(); r.u32(); r.u32(); unsigned nt=r.u32();
   std::vector<TieredQTier> tiers;
   for(unsigned i=0;i<nt;++i) tiers.push_back({r.u32(),r.u32(),r.u32(),r.u32(),r.u32()});
-  auto centers=r.floats(); auto basis=r.basis(format); auto mean=r.floats(),sigma=r.floats();
+  auto centers=r.floats(); auto basis=r.basis(); auto mean=r.floats(),sigma=r.floats();
   std::vector<std::vector<float>> levels; unsigned nl=r.u32(); for(unsigned i=0;i<nl;++i) levels.push_back(r.floats());
   std::vector<double> transformed(sigma.size(),0); for(unsigned i=0;i<d;++i) for(size_t j=0;j<sigma.size();++j) transformed[j]+=query[i]*double(basis[i*sigma.size()+j]);
   std::vector<float> out(n);
@@ -222,15 +220,22 @@ void wide_register_parity(unsigned bits) {
       check(batch_ids[row*found+hit]==expected[hit].id && batch_scores[row*found+hit]==expected[hit].score,"batch search differs");
   }
 }
-// Unsupported recipes must fail explicitly rather than reinterpret old metadata.
-void reject_unsupported_format(const std::string& prefix) {
-  auto fixture=std::filesystem::path(__FILE__).parent_path()/"fixtures/tieredq_codec.codec";
-  auto data=read(fixture.string());
-  u32_at(data,80+4*4,1); fix_model_checksum(data);
-  write(prefix+".old",data);
-  rejects([&]{TieredQ::load(prefix+".old");});
-  auto codec=TieredQ::load(fixture.string()); codec.save(prefix+".golden");
-  check(read(prefix+".golden")==read(fixture.string()),"golden bytes changed");
+void reject_unsupported_format() {
+  constexpr unsigned d=8;
+  std::vector<float> sample(2*d*d,0);
+  for (unsigned i=0;i<d;++i) { sample[i*d+i]=1; sample[(d+i)*d+i]=-1; }
+  const auto codec=TieredQ::train(TieredQConfig{d,2*d,1,false},sample.data(),2*d);
+  auto bytes=codec.serialize();
+  check(TieredQ::deserialize(bytes).serialize()==bytes,"codec round trip changed bytes");
+  for (uint32_t format:{2u,99u}) {
+    u32_at(bytes,16,format);
+    bool rejected=false;
+    try { (void)TieredQ::deserialize(bytes); }
+    catch (const std::exception& e) {
+      rejected=std::string(e.what()).find("unsupported codec format")!=std::string::npos;
+    }
+    check(rejected,"unsupported codec format was not diagnosed");
+  }
 }
 void fast_scan_test(unsigned code_bits=384,unsigned max_scan_bits=8) {
   constexpr unsigned d=64; constexpr size_t n=257,k=10;
@@ -362,7 +367,7 @@ int main() {
     rejects([]{TieredQConfig{512,512,257}.validate();});
     check(TieredQConfig::target_bytes_per_vector(512,64).code_bits==512,"byte factory mismatch");
     auto prefix=(dir/"model").string();
-    reject_unsupported_format(prefix);
+    reject_unsupported_format();
     tieredq_model_tests(prefix);
     tieredq_decode_tests();
     tieredq_neon_tests();

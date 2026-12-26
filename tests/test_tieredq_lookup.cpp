@@ -28,61 +28,6 @@ void require(bool condition,const char* message) { if (!condition) throw std::ru
 // A byte-table range kernel: scores [first, first + count) of one query.
 using LookupRangeKernel=void(*)(const FastScanCache&,const FastScanLookupQuery&,size_t,size_t,float*);
 // Its pruned counterpart: rejected documents score -inf.
-#ifdef TQ_TEST_X86_LOOKUP
-void wide_kernel_range_test(bool avx512) {
-  constexpr size_t dimensions=5,count=4097,code_bytes=4,stride=9;
-  constexpr int level_max=63;
-  const std::vector<TieredQTier> tiers{{0,dimensions,6,0,0}};
-  std::vector<std::vector<float>> levels(9);
-  levels[6].resize(64);
-  for (size_t code=0;code<levels[6].size();++code) levels[6][code]=(float(code)-31.5f)/31.5f;
-  std::vector<uint8_t> rows(count*stride,0);
-  const Layout layout{code_bytes};
-  for (size_t doc=0;doc<count;++doc) {
-    for (size_t rank=0;rank<dimensions;++rank)
-      write_code(rows.data()+doc*stride,rank*6,6,(doc+rank)%levels[6].size());
-    layout.store_half(rows.data()+doc*stride,layout.factor_offset(),1);
-  }
-  auto cache=build_fast_scan_cache(levels,tiers,dimensions,count,stride,code_bytes,1,level_max,rows.data());
-  TieredQQuery q;
-  q.weights={1,-1,0,.5f,-.25f}; q.centroid_scores={0};q.correction_weights={0};
-  std::vector<FastScanQueryX86> prepared;
-  std::vector<TieredQQuery> queries;
-  constexpr size_t query_rows=8,guard=7;
-  constexpr float sentinel=-123456;
-  for (size_t row=0;row<query_rows;++row) {
-    auto next=q;
-    if (row%2) std::fill(next.weights.begin(),next.weights.end(),row%4==1 ? 1.f : -1.f);
-    prepared.push_back(fast_scan_query_x86(*cache,next));
-    queries.push_back(std::move(next));
-  }
-  for (size_t first=0;first<count;first+=lookup_block_docs) {
-    const size_t remaining=std::min(lookup_block_docs,count-first);
-    for (size_t n:{std::min(remaining,guard),remaining}) for (size_t rows:{1u,3u,8u}) {
-      const size_t output_stride=n+guard;
-      std::vector<float> scores(rows*output_stride,sentinel);
-      if (avx512) scan_fast_avx512_tile(*cache,prepared.data(),rows,first,n,scores.data(),output_stride);
-      else scan_fast_avx2_tile(*cache,prepared.data(),rows,first,n,scores.data(),output_stride);
-      for (size_t row=0;row<rows;++row) {
-        for (size_t doc=0;doc<n;++doc) {
-          int dot=0;
-          for (size_t rank=0;rank<dimensions;++rank) {
-            const size_t code=(first+doc+rank)%levels[6].size();
-            const int level=std::lround(levels[6][code]/cache->level_scale[0]);
-            const int weight=std::lround(queries[row].weights[rank]*cache->level_scale[0]/prepared[row].scale);
-            dot+=level*weight;
-          }
-          require(scores[row*output_stride+doc]==float(dot)*prepared[row].scale,
-              "wide range differs from scalar numerical-level dot");
-        }
-        require(std::all_of(scores.begin()+row*output_stride+n,scores.begin()+(row+1)*output_stride,
-            [](float x){return x==sentinel;}),"wide range overwrites tail");
-      }
-    }
-  }
-}
-// Tier layouts of 40 coded weights; the second scores additive 3-bit codes as split 2- and 1-bit groups.
-#endif
 struct LookupLayout { std::vector<TieredQTier> tiers; size_t code_bytes; };
 const LookupLayout narrow_layout{{{0,35,4,0,0},{35,5,1,0,140}},19};
 const LookupLayout split_layout{{{0,7,4,0,0},{7,13,3,0,28},{20,11,2,0,67},{31,9,1,0,89}},13};
@@ -100,8 +45,13 @@ void lookup_kernel_test(size_t count,LookupRangeKernel kernel,const LookupLayout
   for (size_t i=0;i<basis.size();++i) basis[i]=std::sin(float(i));
   for (size_t i=0;i<weights;++i) { sigma[i]=float(i+1)/weights; mean[i]=std::cos(float(i)); }
   for (size_t i=0;i<centers.size();++i) centers[i]=float(i)/centers.size();
-  const std::vector<uint16_t> fp32_basis_only;
-  const FastQueryBasis source{basis,fp32_basis_only,sigma,centers,norms,dimensions};
+  std::vector<uint16_t> half(basis.size());
+  for (size_t i=0;i<basis.size();++i) {
+    half[i]=half_encode(basis[i]);
+    basis[i]=half_decode(half[i]);
+  }
+  const auto panels=basis_panels_from_rows(half,dimensions,weights);
+  const FastQueryBasis source{panels,sigma,centers,norms,dimensions};
   const auto map=build_fast_query_projection(dimensions,source,mean);
   std::vector<uint8_t> rows(count*stride);
   const Layout layout{code_bytes};
@@ -221,8 +171,12 @@ void lookup_range_checkpoint_test(LookupRangeKernel full,LookupPrunedKernel prun
   for (size_t i=0;i<basis.size();++i) basis[i]=std::sin(float(i));
   for (size_t i=0;i<dimensions;++i) { sigma[i]=1/float(i+1); mean[i]=std::cos(float(i)); }
   for (size_t i=0;i<centers.size();++i) centers[i]=float(i)/centers.size();
-  const std::vector<uint16_t> fp32_basis_only;
-  const FastQueryBasis source{basis,fp32_basis_only,sigma,centers,norms,dimensions};
+  std::vector<uint16_t> half(basis.size());
+  for (size_t i=0;i<basis.size();++i) {
+    half[i]=half_encode(basis[i]);
+  }
+  const auto panels=basis_panels_from_rows(half,dimensions,dimensions);
+  const FastQueryBasis source{panels,sigma,centers,norms,dimensions};
   const auto map=build_fast_query_projection(dimensions,source,mean);
   std::vector<uint8_t> rows(count*stride);
   const Layout layout{code_bytes};
@@ -286,7 +240,6 @@ void tieredq_lookup_tests() {
     const bool available=avx512 ? (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw"))
         : bool(__builtin_cpu_supports("avx2"));
     if (!available) continue;
-    wide_kernel_range_test(avx512);
     lookup_range_checkpoint_test(avx512 ? scan_fast_lookup_avx512_range : scan_fast_lookup_avx2_range,
                                  avx512 ? scan_range_lookup_avx512 : scan_range_lookup_avx2);
     lookup_kernel_tests(avx512 ? scan_fast_lookup_avx512_range : scan_fast_lookup_avx2_range);

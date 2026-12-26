@@ -255,7 +255,7 @@ IVFGraphIndex IVFGraphIndex::deserialize(const std::vector<uint8_t>& bytes) {
   if (stored != tqd::checksum(bytes.data(), body)) tqd::bad("IVFGraphIndex: checksum mismatch");
   tqd::Reader in{bytes, sizeof(magic)};
   const uint32_t version = in.u32();
-  if (version < 1 || version > format_version) tqd::bad("IVFGraphIndex: unsupported format version");
+  if (version != format_version) tqd::bad("IVFGraphIndex: unsupported format version");
   auto s = std::make_unique<State>();
   IVFGraphConfig& c = s->config;
   c.dimensions = in.u32();
@@ -271,14 +271,8 @@ IVFGraphIndex IVFGraphIndex::deserialize(const std::vector<uint8_t>& bytes) {
   c.coarse_epochs = std::bit_cast<double>(in.u64());
   c.fine_epochs = std::bit_cast<double>(in.u64());
   c.seed = in.u64();
-  if (version >= 3) {
-    c.final_code_bits = in.u32();
-    c.final_metric = TieredQMetric(in.u32());
-  } else {
-    c.final_code_bits = 0;
-    c.final_metric = TieredQMetric::l2;
-    if (c.final_stage == IVFGraphFinal::tieredq) tqd::bad("IVFGraphIndex: tieredq requires format version 3");
-  }
+  c.final_code_bits = in.u32();
+  c.final_metric = TieredQMetric(in.u32());
   c.validate();
   s->rows = in.u64();
   s->graph_k = in.u32();
@@ -305,112 +299,72 @@ IVFGraphIndex IVFGraphIndex::deserialize(const std::vector<uint8_t>& bytes) {
   s->sketch_step = read_floats(in, pca);
   s->fine_bias = read_floats(in, fines);
   s->fine_hi_bias = read_floats(in, fines);
-  const bool has_full_sketch = version == 1 || s->graph_k == 0;
-  const bool has_nav = version >= 2 && s->graph_k > 0 && dims > pca;
-  if (version >= 4) {
-    s->sq8_lo = read_floats(in, sq8_dims);
-    s->sq8_step = read_floats(in, sq8_dims);
-    s->sq8_norm2 = read_floats(in, sq8 ? n : 0);
-    s->nav_lo = read_floats(in, has_nav ? pca : 0);
-    s->nav_step = read_floats(in, has_nav ? pca : 0);
-    auto read_affine = [&]() {
-      ivf_graph::TermAffine a;
-      a.lo[0] = in.f32();
-      a.lo[1] = in.f32();
-      a.step[0] = in.f32();
-      a.step[1] = in.f32();
-      if (!std::isfinite(a.lo[0]) || !std::isfinite(a.lo[1]) || !std::isfinite(a.step[0]) || !std::isfinite(a.step[1]) ||
-          a.step[0] < 0.0f || a.step[1] < 0.0f)
-        tqd::bad("IVFGraphIndex: invalid term affine");
-      return a;
-    };
-    s->sketch_hi_affine = read_affine();
-    s->sketch_full_affine = read_affine();
-    s->nav_affine = read_affine();
-    s->sketch_hi_terms = read_array<std::vector<uint16_t>>(in, 2 * n);
-    s->sketch_full_terms = read_array<std::vector<uint16_t>>(in, has_full_sketch ? 2 * n : 0);
-    s->nav_terms = read_array<std::vector<uint16_t>>(in, has_nav ? 2 * n : 0);
-  } else {
-    ivf_graph::pack_affine_u16_terms(read_floats(in, 2 * n), s->sketch_hi_terms, s->sketch_hi_affine);
-    ivf_graph::pack_affine_u16_terms(read_floats(in, has_full_sketch ? 2 * n : 0), s->sketch_full_terms,
-                                     s->sketch_full_affine);
-    s->sq8_lo = read_floats(in, sq8_dims);
-    s->sq8_step = read_floats(in, sq8_dims);
-    if (version >= 2) {
-      s->sq8_norm2 = read_floats(in, sq8 ? n : 0);
-      s->nav_lo = read_floats(in, has_nav ? pca : 0);
-      s->nav_step = read_floats(in, has_nav ? pca : 0);
-      ivf_graph::pack_affine_u16_terms(read_floats(in, has_nav ? 2 * n : 0), s->nav_terms, s->nav_affine);
-    }
-  }
+  const bool has_full_sketch = s->graph_k == 0;
+  const bool has_nav = s->graph_k > 0 && dims > pca;
+  s->sq8_lo = read_floats(in, sq8_dims);
+  s->sq8_step = read_floats(in, sq8_dims);
+  s->sq8_norm2 = read_floats(in, sq8 ? n : 0);
+  s->nav_lo = read_floats(in, has_nav ? pca : 0);
+  s->nav_step = read_floats(in, has_nav ? pca : 0);
+  auto read_affine = [&]() {
+    ivf_graph::TermAffine a;
+    a.lo[0] = in.f32();
+    a.lo[1] = in.f32();
+    a.step[0] = in.f32();
+    a.step[1] = in.f32();
+    if (!std::isfinite(a.lo[0]) || !std::isfinite(a.lo[1]) || !std::isfinite(a.step[0]) || !std::isfinite(a.step[1]) ||
+        a.step[0] < 0.0f || a.step[1] < 0.0f)
+      tqd::bad("IVFGraphIndex: invalid term affine");
+    return a;
+  };
+  s->sketch_hi_affine = read_affine();
+  s->sketch_full_affine = read_affine();
+  s->nav_affine = read_affine();
+  s->sketch_hi_terms = read_array<std::vector<uint16_t>>(in, 2 * n);
+  s->sketch_full_terms = read_array<std::vector<uint16_t>>(in, has_full_sketch ? 2 * n : 0);
+  s->nav_terms = read_array<std::vector<uint16_t>>(in, has_nav ? 2 * n : 0);
   s->fine_hi = read_array<ivf_graph::LineVector<uint8_t>>(in, fines * ivf_graph::plane_bytes);
   s->fine_suffix = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(fines, suffix));
   s->sketch_hi = read_array<ivf_graph::LineVector<uint8_t>>(in, n * ivf_graph::plane_bytes);
   s->sketch_suffix = read_array<ivf_graph::LineVector<uint8_t>>(in, has_full_sketch ? tqd::product(n, suffix) : 0);
   s->sq8 = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(n, sq8_dims));
-  if (version >= 2) s->nav_q4 = read_array<ivf_graph::LineVector<uint8_t>>(in, has_nav ? tqd::product(n, s->nav_bytes()) : 0);
+  s->nav_q4 = read_array<ivf_graph::LineVector<uint8_t>>(in, has_nav ? tqd::product(n, s->nav_bytes()) : 0);
   s->record_offsets = read_array<std::vector<uint32_t>>(in, fines + 1);
   s->record_cell = read_array<std::vector<uint32_t>>(in, has_full_sketch ? n : 0);
   s->ids = read_array<std::vector<uint32_t>>(in, n);
-  if (version >= 2) {
-    s->graph_offsets = read_array<std::vector<uint32_t>>(in, s->graph_k > 0 ? n + 1 : 0);
-    const size_t total_edges = s->graph_k > 0 ? s->graph_offsets.back() : 0;
-    s->graph = read_array<std::vector<uint32_t>>(in, total_edges);
-  } else {
-    s->graph = read_array<std::vector<uint32_t>>(in, tqd::product(n, s->graph_k));
-    if (s->graph_k > 0) {
-      s->graph_offsets.resize(n + 1);
-      for (size_t r = 0; r <= n; ++r) s->graph_offsets[r] = uint32_t(r * s->graph_k);
-    }
-  }
+  s->graph_offsets = read_array<std::vector<uint32_t>>(in, s->graph_k > 0 ? n + 1 : 0);
+  const size_t total_edges = s->graph_k > 0 ? s->graph_offsets.back() : 0;
+  s->graph = read_array<std::vector<uint32_t>>(in, total_edges);
   s->fp16 = read_array<ivf_graph::LineVector<uint16_t>>(in, fp16 ? tqd::product(n, dims) : 0);
-  if (version >= 3) {
-    if (is_tq) {
-      const uint64_t codec_len = in.u64();
-      if (codec_len == 0 || codec_len > in.remaining()) tqd::bad("IVFGraphIndex: invalid TieredQ codec length");
-      std::vector<uint8_t> codec_bytes(static_cast<size_t>(codec_len));
-      in.bytes(codec_bytes.data(), codec_bytes.size());
-      s->tq_codec = TieredQ::deserialize(codec_bytes);
-      if (s->tq_codec->config().dimensions != dims || s->tq_codec->config().metric != c.final_metric ||
-          s->tq_codec->fast_prefix_bits() != 0)
-        tqd::bad("IVFGraphIndex: TieredQ codec mismatch");
-      const size_t centroids = s->tq_codec->config().num_centroids;
-      if (version >= 5) {
-        const uint32_t compact_flag = in.u32();
-        if (compact_flag > 1) tqd::bad("IVFGraphIndex: invalid TieredQ compact flag");
-        s->tq_plan.compact_meta = (compact_flag != 0);
-        if (s->tq_plan.compact_meta) {
-          s->tq_plan.f_lo = read_floats(in, centroids);
-          s->tq_plan.f_step = read_floats(in, centroids);
-          s->tq_plan.c_lo = read_floats(in, centroids);
-          s->tq_plan.c_step = read_floats(in, centroids);
-          for (size_t i = 0; i < centroids; ++i) {
-            if (!std::isfinite(s->tq_plan.f_lo[i]) || !std::isfinite(s->tq_plan.f_step[i]) ||
-                !std::isfinite(s->tq_plan.c_lo[i]) || !std::isfinite(s->tq_plan.c_step[i]) ||
-                s->tq_plan.f_step[i] < 0.0f || s->tq_plan.c_step[i] < 0.0f)
-              tqd::bad("IVFGraphIndex: invalid TieredQ compact calibration");
-          }
-        }
-      } else {
-        s->tq_plan.compact_meta = false;
+  if (is_tq) {
+    const uint64_t codec_len = in.u64();
+    if (codec_len == 0 || codec_len > in.remaining()) tqd::bad("IVFGraphIndex: invalid TieredQ codec length");
+    std::vector<uint8_t> codec_bytes(static_cast<size_t>(codec_len));
+    in.bytes(codec_bytes.data(), codec_bytes.size());
+    s->tq_codec = TieredQ::deserialize(codec_bytes);
+    if (s->tq_codec->config().dimensions != dims || s->tq_codec->config().metric != c.final_metric ||
+        s->tq_codec->fast_prefix_bits() != 0)
+      tqd::bad("IVFGraphIndex: TieredQ codec mismatch");
+    const size_t centroids = s->tq_codec->config().num_centroids;
+    const uint32_t compact_flag = in.u32();
+    if (compact_flag > 1) tqd::bad("IVFGraphIndex: invalid TieredQ compact flag");
+    s->tq_plan.compact_meta = (compact_flag != 0);
+    if (s->tq_plan.compact_meta) {
+      s->tq_plan.f_lo = read_floats(in, centroids);
+      s->tq_plan.f_step = read_floats(in, centroids);
+      s->tq_plan.c_lo = read_floats(in, centroids);
+      s->tq_plan.c_step = read_floats(in, centroids);
+      for (size_t i = 0; i < centroids; ++i) {
+        if (!std::isfinite(s->tq_plan.f_lo[i]) || !std::isfinite(s->tq_plan.f_step[i]) ||
+            !std::isfinite(s->tq_plan.c_lo[i]) || !std::isfinite(s->tq_plan.c_step[i]) ||
+            s->tq_plan.f_step[i] < 0.0f || s->tq_plan.c_step[i] < 0.0f)
+          tqd::bad("IVFGraphIndex: invalid TieredQ compact calibration");
       }
-      ivf_graph::prepare_tq_serving(*s);
-      s->tq_codes = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(n, s->tq_plan.row_bytes));
-    } else {
-      if (in.u64() != 0 || in.u64() != 0) tqd::bad("IVFGraphIndex: unexpected TieredQ payload");
     }
-  }
-  if (version == 1 && sq8) {
-    s->sq8_norm2.resize(n);
-#pragma omp parallel for schedule(static)
-    for (size_t rec = 0; rec < n; ++rec) {
-      float norm2 = 0;
-      for (size_t d = 0; d < dims; ++d) {
-        const float v = s->sq8_step[d] * (float(s->sq8[rec * dims + d]) - 128.0f);
-        norm2 += v * v;
-      }
-      s->sq8_norm2[rec] = norm2;
-    }
+    ivf_graph::prepare_tq_serving(*s);
+    s->tq_codes = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(n, s->tq_plan.row_bytes));
+  } else {
+    if (in.u64() != 0 || in.u64() != 0) tqd::bad("IVFGraphIndex: unexpected TieredQ payload");
   }
   if (in.remaining() != checksum_bytes) tqd::bad("IVFGraphIndex: trailing bytes");
   check_index(*s);

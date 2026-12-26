@@ -47,7 +47,8 @@ std::vector<float> persisted_levels(const TieredQ& codec,unsigned bits=split_cod
   const uint32_t format=u32(); u32(); u32();
   const uint32_t tiers=u32(); pos+=size_t(tiers)*5*sizeof(uint32_t);
   floats();
-  if (format==TieredQ::model_format) pos+=u64()*sizeof(uint16_t); else floats();
+  require(format==TieredQ::model_format || format==TieredQ::metric_model_format,"unexpected basis format");
+  pos+=u64()*sizeof(uint16_t);
   floats(); floats();
   require(u32()==9,"unexpected codebook count");
   std::vector<float> book;

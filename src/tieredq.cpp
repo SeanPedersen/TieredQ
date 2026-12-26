@@ -1003,16 +1003,7 @@ void TieredQ::project_query_tile(const float* vectors,size_t rows,TieredQQuery* 
   if (const auto decoder=query_decoder_) { project_query_tile_learned(*decoder,vectors,rows,out); return; }
   const size_t m=coded_dimensions(),d=model_dimensions(),centroids=config_.num_centroids;
   std::vector<float> transformed(rows*m,0);
-  if (!basis_half_.empty())
-    tieredq_detail::project_basis_panels({basis_half_.data(),d,m,nullptr,vectors,d,transformed.data(),m},rows);
-  else for (size_t i=0;i<d;++i) {
-    const float* basis=basis_.data()+i*m;
-    for (size_t row=0;row<rows;++row) {
-      const float value=vectors[row*d+i];
-      float* projected=transformed.data()+row*m;
-      for (size_t j=0;j<m;++j) projected[j]+=value*basis[j];
-    }
-  }
+  tieredq_detail::project_basis_panels({basis_half_.data(),d,m,nullptr,vectors,d,transformed.data(),m},rows);
   std::array<float,query_weight_tile> correction{};
   for (size_t row=0;row<rows;++row) {
     const float* projected=transformed.data()+row*m;
@@ -1103,8 +1094,7 @@ const std::vector<float>& TieredQ::gemm_basis() const {
   std::vector<float> right(d*width);  // [basis | centroids^T] in model space
   for (size_t i=0;i<d;++i) {
     for (size_t r=0;r<m;++r)
-      right[i*width+r]=basis_half_.empty() ? basis_[i*m+r]
-                                           : tieredq_detail::half_decode(basis_half_[tieredq_detail::basis_panel_position(d,i,r)]);
+      right[i*width+r]=basis_value(i*m+r);
     for (size_t id=0;id<c;++id) right[i*width+m+id]=centroids_[id*d+i];
   }
   std::shared_ptr<const std::vector<float>> frozen=std::make_shared<const std::vector<float>>(fuse_query_columns(std::move(right),width));
@@ -1227,8 +1217,7 @@ void TieredQ::validate_model() const {
   if (fast_prefix_bits_ && (fast_prefix_bits_<tieredq_detail::min_fine_prefix_bits || fast_prefix_bits_>tieredq_detail::widest_code_bits ||
       tiers_.front().bits<=fast_prefix_bits_))
     bad("invalid fine-tier prefix");
-  if (!basis_.empty() && !basis_half_.empty()) bad("model holds two basis encodings");
-  const bool basis_shape=basis_half_.empty() ? basis_.size()==product(d,m) :
+  const bool basis_shape=
       basis_half_.size()==tieredq_detail::basis_panel_size(d,m) && tieredq_detail::basis_panel_padding_zero(basis_half_,d,m);
   if (centroids_.size()!=product(config_.num_centroids,d) || !basis_shape || mean_.size()!=m) bad("invalid model array shape");
   uint32_t rank=0; uint64_t offset=0;
@@ -1241,7 +1230,7 @@ void TieredQ::validate_model() const {
   if (!levels_[0].empty()) bad("invalid zero-bit table");
   for (unsigned b=1;b<levels_.size();++b) if (levels_[b].size()!=(size_t(1)<<b) || !std::is_sorted(levels_[b].begin(),levels_[b].end())) bad("invalid Lloyd-Max table");
   for (float s:sigma_) if (!(s>0) || !std::isfinite(s)) bad("invalid sigma");
-  for (const std::vector<float>* a:{&centroids_.get(),&basis_.get(),&mean_}) finite_rows(a->data(),a->size());
+  for (const std::vector<float>* a:{&centroids_.get(),&mean_}) finite_rows(a->data(),a->size());
   for (uint16_t v:basis_half_) if (!std::isfinite(tieredq_detail::half_decode(v))) bad("nonfinite model");
   for (const auto& a:levels_) finite_rows(a.data(),a.size());
 }
@@ -1249,15 +1238,13 @@ std::vector<uint8_t> TieredQ::serialize() const {
   if (!manifolds_.empty()) return serialize_multi_manifold();
   validate_model(); Writer w;
   w.u32(config_.dimensions); w.u32(config_.code_bits); w.u32(config_.num_centroids);
-  const bool half_basis=!basis_half_.empty();
   const bool metric=config_.metric!=TieredQMetric::inner_product;
-  if (metric && !half_basis) bad("metric models need a binary16 basis");
-  w.u32(config_.rotate_tiers); w.u32(metric ? metric_model_format : half_basis ? model_format : fp32_basis_model_format);
+  w.u32(config_.rotate_tiers); w.u32(metric ? metric_model_format : model_format);
   w.u32(uint32_t(code_bytes())); w.u32(uint32_t(bytes_per_vector()));
   w.u32(uint32_t(tiers_.size()));
   for (const auto& t:tiers_) { w.u32(t.start); w.u32(t.dimensions); w.u32(t.bits); w.u32(t.scale_group); w.u32(t.bit_offset); }
   w.floats(centroids_);
-  if (half_basis) w.halves(tieredq_detail::basis_rows_from_panels(basis_half_,model_dimensions(),coded_dimensions())); else w.floats(basis_);
+  w.halves(tieredq_detail::basis_rows_from_panels(basis_half_,model_dimensions(),coded_dimensions()));
   w.floats(mean_); w.floats(sigma_);
   w.u32(uint32_t(levels_.size())); for (const auto& l:levels_) w.floats(l);
   // Fine-tier models (#26) alone hold the wider tables, followed by their prefix width.
@@ -1293,12 +1280,6 @@ TieredQ TieredQ::prefix_view(std::vector<TieredQTier> tiers) const {
     // basis_half_ is rank-panel-major so the leading scan_dims ranks share the parent's SharedVector with zero copy.
     view.mean_.resize(scan_dims);
     view.sigma_.resize(scan_dims);
-    if (!basis_.empty()) {
-      const size_t d=model_dimensions();
-      std::vector<float> trimmed(product(d,scan_dims));
-      for (size_t j=0;j<d;++j) std::copy_n(basis_.data()+j*full_dims,scan_dims,trimmed.data()+j*scan_dims);
-      view.basis_=std::move(trimmed);
-    }
     view.prepare_serving();
     return view;
   }
@@ -1311,12 +1292,12 @@ TieredQ TieredQ::deserialize(const std::vector<uint8_t>& data) {
   const auto rotate=r.u32(); if (rotate>1) bad("invalid rotation flag"); c.config_.rotate_tiers=rotate;
   const auto format=r.u32();
   if (format==multi_manifold_model_format) return deserialize_multi_manifold(r,c.config_);
-  if (format!=metric_model_format && format!=model_format && format!=fp32_basis_model_format) bad("unsupported codec format");
+  if (format!=metric_model_format && format!=model_format) bad("unsupported codec format");
   c.config_.validate();
   auto cb=r.u32(),pb=r.u32(),nt=r.u32(); if (cb!=c.code_bytes() || nt==0 || nt>tieredq_detail::widest_fine_code_bits) bad("invalid layout header");
   for (uint32_t i=0;i<nt;++i) c.tiers_.push_back({r.u32(),r.u32(),r.u32(),r.u32(),r.u32()});
   c.centroids_=r.floats();
-  if (format==fp32_basis_model_format) c.basis_=r.floats(); else c.basis_half_=r.halves();
+  c.basis_half_=r.halves();
   c.mean_=r.floats(); c.sigma_=r.floats();
   const uint32_t table_count=r.u32();
   if (table_count!=tieredq_detail::widest_code_bits+1 && table_count!=tieredq_detail::widest_fine_code_bits+1)
@@ -1340,10 +1321,8 @@ TieredQ TieredQ::deserialize(const std::vector<uint8_t>& data) {
   }
   if (r.pos!=data.size() || pb!=c.bytes_per_vector()) bad("metadata length mismatch");
   // The metric fixes the model dimensions, so the file's row-major basis becomes panels last.
-  if (!c.basis_half_.empty()) {
-    if (c.basis_half_.size()!=product(c.model_dimensions(),c.coded_dimensions())) bad("invalid model array shape");
-    c.basis_half_=tieredq_detail::basis_panels_from_rows(c.basis_half_,c.model_dimensions(),c.coded_dimensions());
-  }
+  if (c.basis_half_.size()!=product(c.model_dimensions(),c.coded_dimensions())) bad("invalid model array shape");
+  c.basis_half_=tieredq_detail::basis_panels_from_rows(c.basis_half_,c.model_dimensions(),c.coded_dimensions());
   c.validate_model(); c.prepare_serving(); return c;
 }
 void TieredQ::save(const std::string& path) const { save_file(path,serialize(),{},0,tieredq_detail::codec_file_kind); }
@@ -1447,7 +1426,6 @@ void TieredQ::unpack(const uint8_t* planes,size_t count,uint8_t* rows) const {
     rows[i*stride+b]=planes[(i/16)*16*stride+b*16+i%16];
 }
 float TieredQ::basis_value(size_t index) const {
-  if (basis_half_.empty()) return basis_[index];
   const size_t m=coded_dimensions();
   return tieredq_detail::half_decode(basis_half_[tieredq_detail::basis_panel_position(model_dimensions(),index/m,index%m)]);
 }
@@ -1458,7 +1436,7 @@ size_t TieredQ::memory_bytes() const {
     return n;
   }
   size_t n=sizeof(*this)+tiers_.capacity()*sizeof(TieredQTier);
-  n+=centroids_.bytes()+basis_.bytes()+basis_half_.bytes();
+  n+=centroids_.bytes()+basis_half_.bytes();
   for (const auto* v:{&mean_,&sigma_}) n+=v->capacity()*sizeof(float);
   n+=levels_.capacity()*sizeof(std::vector<float>);
   for (const auto& v:levels_) n+=v.capacity()*sizeof(float);
@@ -1470,7 +1448,6 @@ size_t TieredQ::memory_bytes() const {
 size_t TieredQ::memory_bytes_beyond(const TieredQ& owner) const {
   size_t shared=0;
   if (centroids_.shares(owner.centroids_)) shared+=centroids_.bytes();
-  if (basis_.shares(owner.basis_)) shared+=basis_.bytes();
   if (basis_half_.shares(owner.basis_half_)) shared+=basis_half_.bytes();
   if (lift_base_map_.shares(owner.lift_base_map_)) shared+=lift_base_map_.bytes();
   if (lift_query_map_.shares(owner.lift_query_map_)) shared+=lift_query_map_.bytes();

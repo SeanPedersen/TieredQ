@@ -44,7 +44,8 @@ class ReferenceDecoder {
     const auto bytes=codec.serialize();
     tieredq_detail::Reader r{bytes};
     for (int i=0;i<4;++i) r.u32();
-    require(r.u32()!=TieredQ::fp32_basis_model_format,"unexpected FP32 basis");
+    const auto format=r.u32();
+    require(format==TieredQ::model_format || format==TieredQ::metric_model_format,"unexpected basis format");
     r.u32(); r.u32();
     const uint32_t tiers=r.u32();
     for (uint32_t i=0;i<tiers*5;++i) r.u32();

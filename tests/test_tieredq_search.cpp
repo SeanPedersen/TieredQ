@@ -19,10 +19,6 @@ void require(bool condition,const char* message) {
 void fast_cache_accounting_test() {
   using namespace tq::tieredq_detail;
   FastScanCache cache;
-  const size_t empty=fast_storage_bytes(cache);
-  cache.tier_of.reserve(29);cache.level_scale.reserve(7);
-  require(fast_storage_bytes(cache)-empty==cache.tier_of.capacity()+cache.level_scale.capacity()*sizeof(float),
-          "fast cache geometry is unaccounted");
   cache.lookup=std::make_shared<FastScanLookupCache>();
   const size_t empty_lookup=fast_storage_bytes(cache);
   auto& lookup=*cache.lookup;
@@ -32,85 +28,30 @@ void fast_cache_accounting_test() {
       lookup.groups.capacity()*sizeof(FastLookupGroup)+lookup.levels.capacity()*sizeof(std::vector<float>)+
       lookup.levels[1].capacity()*sizeof(float),"fast lookup shared state is unaccounted");
 }
-std::vector<uint8_t> file_bytes(const std::filesystem::path& path) {
-  std::ifstream in(path,std::ios::binary);
-  return {std::istreambuf_iterator<char>(in),{}};
-}
-void reject_legacy_code_payloads_test() {
+void reject_legacy_fast_payloads_test() {
   using namespace tq::tieredq_detail;
   constexpr uint32_t dimensions=8,documents=32;
   std::mt19937 random(7);
   std::normal_distribution<float> normal;
   std::vector<float> rows(documents*dimensions);
   for (auto& value:rows) value=normal(random);
-  tq::TieredQConfig config{dimensions,48,4};
+  tq::TieredQConfig config{dimensions,16,4};
   config.fine_tiers=false;
   const auto codec=tq::TieredQ::train(config,rows.data(),documents);
   const auto path=std::filesystem::temp_directory_path()/("tieredq-legacy-codes-"+std::to_string(random()));
-  for (auto kind:{fast_byte_code_kind,fast_packed_code_kind}) {
+  for (uint32_t version:{2u,3u,4u,5u,6u,7u,99u}) {
     Writer writer;
-    writer.u32(fast_payload_version);
-    writer.u32(kind);
+    writer.u32(version);
     writer.u32(0);
     save_file(path.string(),codec.serialize(),writer.data,documents,fast_index_file_kind);
     bool rejected=false;
     try { tq::TieredQIndex::load(path.string()); }
     catch (const std::exception& e) {
-      rejected=std::string(e.what()).find("unsupported legacy packed/byte fast payload")!=std::string::npos;
+      rejected=std::string(e.what()).find("unsupported fast payload version")!=std::string::npos;
     }
     std::filesystem::remove(path);
-    require(rejected,"legacy fast code kind did not trigger the unsupported payload error");
+    require(rejected,"legacy fast payload version did not trigger the unsupported payload error");
   }
-}
-// Legacy signed int8 levels still load, append and resave unchanged.
-void legacy_level_payload_test() {
-  using namespace tq::tieredq_detail;
-  constexpr size_t dimensions=13,documents=37,training_rows=128,centroids=4;
-  constexpr uint32_t bits=5;
-#if defined(__aarch64__)
-  constexpr int level_max=arm_fast_level_max;
-#else
-  constexpr int level_max=x86_fast_level_max;
-#endif
-  std::mt19937 random(11);std::normal_distribution<float> normal;
-  std::vector<float> training(training_rows*dimensions),rows(documents*dimensions);
-  for (auto* values:{&training,&rows}) for (auto& value:*values) value=normal(random);
-  // Legacy payloads belong to Lloyd-Max models, which keep the exact code lookup.
-  tq::TieredQConfig config{dimensions,uint32_t(dimensions*bits),centroids,true};
-  config.target_mode=tq::TieredQIndexMode::full; config.fine_tiers=false;
-  auto codec=tq::TieredQ::train(config,training.data(),training_rows);
-  const auto widest=std::max_element(codec.tiers().begin(),codec.tiers().end(),
-      [](const auto& a,const auto& b){return a.bits<b.bits;})->bits;
-  require(widest>lookup_code_bits && widest<widest_code_bits-1,"legacy level model is not mid-width");
-  const auto books=gaussian_codebooks();
-  const std::vector<std::vector<float>> levels(books.begin(),books.end());
-  const auto encoded=codec.encode(rows.data(),documents);
-  const auto cache=build_fast_scan_cache(levels,codec.tiers(),codec.coded_dimensions(),documents,
-      codec.bytes_per_vector(),codec.code_bytes(),centroids,level_max,encoded.data());
-  const auto directory=std::filesystem::temp_directory_path();
-  const auto legacy_path=directory/"tieredq_legacy_levels.tq",resaved_path=directory/"tieredq_legacy_levels_resaved.tq";
-  save_file(legacy_path.string(),codec.serialize(),serialize_fast_storage(*cache),documents,fast_index_file_kind);
-  auto loaded=tq::TieredQIndex::load(legacy_path.string());
-  require(loaded.has_fast_scan() && loaded.search_fast(rows.data(),5).size()==5,"legacy level payload does not search");
-  auto check_scores=[&](const auto& reference) {
-    const auto prepared=fast_scan_query_scalar(reference,codec,rows.data());
-    std::vector<float> expected(reference.count);
-    scan_fast_scalar_tile(reference,&prepared,1,0,reference.count,expected.data(),reference.count);
-    const auto hits=loaded.search_fast(rows.data(),reference.count);
-    for (const auto& hit:hits)
-      require(hit.score==expected[hit.id],"legacy level payload changed scores");
-  };
-  check_scores(*cache);
-  loaded.save(resaved_path.string());
-  require(file_bytes(resaved_path)==file_bytes(legacy_path),"legacy level payload does not resave unchanged");
-  loaded.add(rows.data(),1);
-  append_fast_rows(*cache,levels,codec.tiers(),codec.bytes_per_vector(),codec.code_bytes(),centroids,encoded.data(),1);
-  check_scores(*cache);
-  loaded.save(resaved_path.string());
-  const auto file=load_file(resaved_path.string(),fast_index_file_kind);
-  Reader reader{file.payload};reader.u32();
-  require(reader.u32()==fast_levels_kind && file.rows==documents+1,"appended legacy level payload changed kind");
-  for (const auto& path:{legacy_path,resaved_path}) std::filesystem::remove(path);
 }
 void streaming_search_test(uint32_t code_bits,uint32_t max_scan_bits,bool fast_mode=false) {
   constexpr uint32_t dimensions=8,centroids=4;
@@ -146,8 +87,7 @@ void streaming_search_test(uint32_t code_bits,uint32_t max_scan_bits,bool fast_m
 } // namespace
 void tieredq_search_tests() {
   fast_cache_accounting_test();
-  reject_legacy_code_payloads_test();
-  legacy_level_payload_test();
+  reject_legacy_fast_payloads_test();
   streaming_search_test(48,8,true);
   streaming_search_test(16,4);
   streaming_search_test(64,8);

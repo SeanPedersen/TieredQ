@@ -4,57 +4,46 @@
 #include "tieredq_scan_lookup_x86.h"
 
 namespace tq::tieredq_detail {
-// Version 3 payloads (#26) hold fine-tier indexes: version 2's prefix storage, then every document's fine bits.
-// Version 4 payloads omit per-document centroid bytes when documents are grouped by codec centroid (TieredQIVFIndex lists=0).
-// Version 5 payloads store compact per-centroid 8+8 metadata (2 B/doc) with flags for implicit centroid and fine tiers.
-// Version 6 payloads store narrow per-tier bit-split storage (#86) with flags for compact metadata and implicit centroid.
-constexpr uint32_t fast_external_split_version=7,fast_flag_external_fine=1u<<3;
-constexpr uint32_t fine_payload_version=3,fast_implicit_centroid_version=4,fast_compact_meta_version=5,fast_narrow_split_version=6;
-constexpr uint32_t fast_flag_implicit_centroid=1u<<0,fast_flag_fine_tiers=1u<<1,fast_flag_compact_meta=1u<<2;
-constexpr uint32_t fast_payload_version=2,fast_lookup_kind=1,fast_levels_kind=2,fast_byte_code_kind=3,fast_packed_code_kind=4;
+constexpr uint32_t fast_payload_version = 8;
+constexpr uint32_t fast_flag_implicit_centroid = 1;
+constexpr uint32_t fast_flag_fine_tiers = 2;
+constexpr uint32_t fast_flag_compact_meta = 4;
+constexpr uint32_t fast_flag_external_fine = 8;
+constexpr uint32_t fast_flag_custom_split = 16;
 constexpr size_t fast_metadata_bytes=sizeof(uint16_t)*2+sizeof(uint8_t);
 constexpr size_t fast_compact_metadata_bytes=sizeof(uint8_t)*2+sizeof(uint8_t);
 inline size_t fast_storage_bytes(const FastScanCache& cache) {
-  size_t bytes=sizeof(cache)+cache.levels.capacity()+cache.factor.capacity()*sizeof(uint16_t)+cache.correction.capacity()*sizeof(uint16_t)+
+  size_t bytes=sizeof(cache)+cache.factor.capacity()*sizeof(uint16_t)+cache.correction.capacity()*sizeof(uint16_t)+
       cache.factor_q.capacity()+cache.correction_q.capacity()+
       (cache.f_lo.capacity()+cache.f_step.capacity()+cache.c_lo.capacity()+cache.c_step.capacity())*sizeof(float)+
-      cache.cal_seen.capacity()+cache.centroid.capacity()+(cache.lookup ? cache.lookup->allocated_bytes() : 0);
-  bytes+=cache.level_scale.capacity()*sizeof(float)+cache.tier_of.capacity();
+      cache.cal_seen.capacity()+cache.centroid.capacity()+cache.lookup->allocated_bytes();
   return bytes;
 }
 inline size_t fast_vector_bytes(const FastScanCache& cache) {
   const size_t base_meta=cache.compact_meta ? fast_compact_metadata_bytes : fast_metadata_bytes;
   const size_t meta_bytes=base_meta-(cache.centroid.empty() && cache.count ? sizeof(uint8_t) : 0);
-  return (cache.lookup ? cache.lookup->pairs() : cache.level_block_bytes()/fast_scan_block_docs)+meta_bytes;
+  return cache.lookup->pairs()+meta_bytes;
 }
 inline std::shared_ptr<FastScanCache> copy_fast_storage(const FastScanCache& cache) {
   auto copy=std::make_shared<FastScanCache>(cache);
-  if (cache.lookup) copy->lookup=std::make_shared<FastScanLookupCache>(*cache.lookup);
+  copy->lookup=std::make_shared<FastScanLookupCache>(*cache.lookup);
   return copy;
 }
 // Exact capacity for total rows, so appends up to total never reallocate.
 inline void reserve_fast_rows(FastScanCache& cache,size_t total) {
-  const size_t block_docs=cache.lookup ? lookup_block_docs : fast_scan_block_docs;
+  const size_t block_docs=lookup_block_docs;
   const size_t blocks=(total+block_docs-1)/block_docs,padded=blocks*block_docs;
   if (cache.compact_meta) { cache.factor_q.reserve(padded); cache.correction_q.reserve(padded); }
   else { cache.factor.reserve(padded); cache.correction.reserve(padded); }
   cache.centroid.reserve(padded);
-  if (cache.lookup) cache.lookup->codes.reserve(product(product(blocks,cache.lookup->pairs()),block_docs));
-  else cache.levels.reserve(product(blocks,cache.level_block_bytes()));
+  cache.lookup->codes.reserve(product(product(blocks,cache.lookup->pairs()),block_docs));
 }
-inline void append_fast_rows(FastScanCache& cache,const std::vector<std::vector<float>>& books,
-    const std::vector<TieredQTier>& tiers,size_t stride,size_t code_bytes,size_t centroids,
+inline void append_fast_rows(FastScanCache& cache,size_t stride,size_t code_bytes,size_t centroids,
     const uint8_t* rows,size_t count) {
   if (!count) return;
-  const size_t total=cache.count+count,block_docs=cache.lookup ? lookup_block_docs : fast_scan_block_docs;
+  const size_t total=cache.count+count,block_docs=lookup_block_docs;
   const size_t blocks=(total+block_docs-1)/block_docs,padded=blocks*block_docs;
   const Layout layout{code_bytes};
-  std::vector<std::vector<int8_t>> levels(tiers.size());
-  if (!cache.lookup) for (size_t ti=0;ti<tiers.size();++ti) {
-    const auto& book=books[tiers[ti].bits]; levels[ti].resize(book.size());
-    for (size_t code=0;code<book.size();++code)
-      levels[ti][code]=int8_t(std::clamp<long>(std::lround(book[code]/cache.level_scale[ti]),-cache.level_max,cache.level_max));
-  }
   int bad_centroid = 0, bad_payload = 0;
 #pragma omp parallel for schedule(static) reduction(|:bad_centroid,bad_payload) if(count >= 256 && !omp_in_parallel())
   for (size_t i = 0; i < count; ++i) {
@@ -76,15 +65,13 @@ inline void append_fast_rows(FastScanCache& cache,const std::vector<std::vector<
   } else {
     reserve(cache.factor,padded);reserve(cache.correction,padded);reserve(cache.centroid,padded);
   }
-  if (cache.lookup) reserve(cache.lookup->codes,product(product(blocks,cache.lookup->pairs()),block_docs));
-  else reserve(cache.levels,product(blocks,cache.level_block_bytes()));
+  reserve(cache.lookup->codes,product(product(blocks,cache.lookup->pairs()),block_docs));
   if (cache.compact_meta) {
     cache.factor_q.resize(padded,0);cache.correction_q.resize(padded,0);cache.centroid.resize(padded,0);
   } else {
     cache.factor.resize(padded,0);cache.correction.resize(padded,0);cache.centroid.resize(padded,0);
   }
-  if (cache.lookup) cache.lookup->codes.resize(product(product(blocks,cache.lookup->pairs()),block_docs),0);
-  else cache.levels.resize(product(blocks,cache.level_block_bytes()),0);
+  cache.lookup->codes.resize(product(product(blocks,cache.lookup->pairs()),block_docs),0);
   const size_t base_doc = cache.count;
   if (cache.compact_meta) {
     calibrate_compact_metadata(cache, base_doc, count, stride, code_bytes, centroids, rows);
@@ -98,30 +85,7 @@ inline void append_fast_rows(FastScanCache& cache,const std::vector<std::vector<
       cache.centroid[doc] = row[code_bytes];
     }
   }
-  if (cache.lookup) {
-    pack_lookup_rows(*cache.lookup, rows, stride, base_doc, count);
-  } else {
-    const size_t lead = (base_doc % fast_scan_block_docs) ? std::min(count, fast_scan_block_docs - (base_doc % fast_scan_block_docs)) : 0;
-    auto write_levels = [&](size_t i) {
-      const uint8_t* row = rows + i * stride;
-      const size_t doc = base_doc + i;
-      for (size_t rank = 0; rank < cache.dimensions; ++rank) {
-        const size_t ti = cache.tier_of[rank];
-        const auto& tier = tiers[ti];
-        const auto code = read_code(row, tier.bit_offset + (rank - tier.start) * tier.bits, tier.bits);
-        cache.levels[fast_level_position(cache.groups, doc, rank)] = levels[ti][code];
-      }
-    };
-    for (size_t i = 0; i < lead; ++i) write_levels(i);
-    const size_t rest = count - lead;
-    const size_t nblk = (rest + fast_scan_block_docs - 1) / fast_scan_block_docs;
-#pragma omp parallel for schedule(static) if(nblk > 1 && !omp_in_parallel())
-    for (size_t b = 0; b < nblk; ++b) {
-      const size_t i0 = lead + b * fast_scan_block_docs;
-      const size_t n = std::min(fast_scan_block_docs, rest - b * fast_scan_block_docs);
-      for (size_t j = 0; j < n; ++j) write_levels(i0 + j);
-    }
-  }
+  pack_lookup_rows(*cache.lookup, rows, stride, base_doc, count);
   cache.count=total;cache.blocks=blocks;
 }
 template<class C> void write_fast_bytes(Writer& writer,const C& bytes) {
@@ -136,23 +100,19 @@ template<class R,class C> void read_fast_bytes(R& reader,C& bytes,size_t expecte
   bytes.resize(expected);
   reader.bytes(bytes.data(),expected);
 }
-inline std::vector<uint8_t> serialize_fast_storage(const FastScanCache& cache,uint32_t version=fast_payload_version,
-                                                   uint32_t flags=0,
+inline std::vector<uint8_t> serialize_fast_storage(const FastScanCache& cache,uint32_t flags,
                                                    const std::vector<std::pair<uint32_t,uint8_t>>& pieces={}) {
-  Writer writer;writer.u32(version);
-  const bool has_flags=version==fast_compact_meta_version || version>=fast_narrow_split_version;
-  const bool compact=version==fast_compact_meta_version || (version>=fast_narrow_split_version && (flags&fast_flag_compact_meta));
-  if (has_flags) writer.u32(flags);
-  if (version==fast_external_split_version) {
+  Writer writer;
+  writer.u32(fast_payload_version);
+  writer.u32(flags);
+  if (flags&fast_flag_custom_split) {
     writer.u32(uint32_t(pieces.size()));
     for (const auto& [dims,width]:pieces) {
       writer.u32(dims);
       writer.data.push_back(width);
     }
   }
-  writer.u32(cache.lookup ? fast_lookup_kind : fast_levels_kind);
-  writer.u32(cache.lookup ? 0 : uint32_t(cache.level_max));
-  if (compact) {
+  if (flags&fast_flag_compact_meta) {
     const uint32_t k=uint32_t(cache.f_lo.size());
     writer.u32(k);
     for (float v:cache.f_lo) writer.f32(v);
@@ -161,19 +121,17 @@ inline std::vector<uint8_t> serialize_fast_storage(const FastScanCache& cache,ui
     for (float v:cache.c_step) writer.f32(v);
     write_fast_bytes(writer,cache.factor_q);
     write_fast_bytes(writer,cache.correction_q);
-    if (!(flags&fast_flag_implicit_centroid)) write_fast_bytes(writer,cache.centroid);
   } else {
     writer.halves(cache.factor.owned());writer.halves(cache.correction.owned());
-    if (version!=fast_implicit_centroid_version && !(has_flags && (flags&fast_flag_implicit_centroid)))
-      write_fast_bytes(writer,cache.centroid);
   }
-  if (cache.lookup) write_fast_bytes(writer,cache.lookup->codes); else write_fast_bytes(writer,cache.levels);
+  if (!(flags&fast_flag_implicit_centroid)) write_fast_bytes(writer,cache.centroid);
+  write_fast_bytes(writer,cache.lookup->codes);
   return std::move(writer.data);
 }
 // Parses directly into the cache; R is an in-memory Reader or a file StreamReader.
 template<class R> void read_fast_storage(R& reader,FastScanCache& cache,size_t count,size_t centroids,
                                          bool implicit_centroid=false,bool compact_meta=false) {
-  const size_t block_docs=cache.lookup ? lookup_block_docs : fast_scan_block_docs;
+  const size_t block_docs=lookup_block_docs;
   cache.count=count;cache.blocks=(count+block_docs-1)/block_docs;
   cache.compact_meta=compact_meta;
   const size_t padded=product(cache.blocks,block_docs);
@@ -207,10 +165,6 @@ template<class R> void read_fast_storage(R& reader,FastScanCache& cache,size_t c
   } else {
     cache.centroid={};
   }
-  if (cache.lookup) read_fast_bytes(reader,cache.lookup->codes,product(product(cache.blocks,cache.lookup->pairs()),block_docs));
-  else {
-    read_fast_bytes(reader,cache.levels,product(cache.blocks,cache.level_block_bytes()));
-    if (std::any_of(cache.levels.begin(),cache.levels.end(),[&](int value){return value<-cache.level_max || value>cache.level_max;})) bad("invalid fast level");
-  }
+  read_fast_bytes(reader,cache.lookup->codes,product(product(cache.blocks,cache.lookup->pairs()),block_docs));
 }
 } // namespace tq::tieredq_detail

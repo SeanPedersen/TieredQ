@@ -18,16 +18,12 @@ namespace tq {
 using tieredq_detail::bad;
 using tieredq_detail::FastScanCache;
 namespace {
-constexpr uint32_t lookup_format_flag = 2, levels_format_flag = 1, format_level_shift = 8, format_flags = 0xff;
+constexpr uint32_t lookup_format_flag = 2;
 // Vector loads of the last pair row may run up to one 64-document chunk past a short tail.
 constexpr size_t read_slack = tieredq_detail::lookup_chunk_docs;
 
 size_t round_up(size_t value, size_t multiple) { return (value + multiple - 1) / multiple * multiple; }
 
-// Nibble lookups use the flag alone. Levels use range << 8 | flag.
-uint32_t format_of(const FastScanCache& cache) {
-  return cache.lookup ? lookup_format_flag : uint32_t(cache.level_max) << format_level_shift | levels_format_flag;
-}
 
 struct Shape {
   size_t blocks = 0, padded = 0, tail_block = SIZE_MAX, tail_docs = 0, code_offset = 0, code_bytes = 0, total = 0;
@@ -36,18 +32,12 @@ struct Shape {
 Shape shape_of(const FastScanCache& geometry, size_t count) {
   using namespace tieredq_detail;
   Shape s;
-  if (geometry.lookup) {
-    const size_t full = count / lookup_block_docs, rest = count % lookup_block_docs;
-    s.blocks = full + (rest ? 1 : 0);
-    s.tail_docs = round_up(rest, lookup_vector_docs);
-    if (rest) s.tail_block = full;
-    s.padded = full * lookup_block_docs + s.tail_docs;
-    s.code_bytes = s.padded * geometry.lookup->pairs();
-  } else {
-    s.blocks = (count + fast_scan_block_docs - 1) / fast_scan_block_docs;
-    s.padded = s.blocks * fast_scan_block_docs;
-    s.code_bytes = s.blocks * geometry.level_block_bytes();
-  }
+  const size_t full = count / lookup_block_docs, rest = count % lookup_block_docs;
+  s.blocks = full + (rest ? 1 : 0);
+  s.tail_docs = round_up(rest, lookup_vector_docs);
+  if (rest) s.tail_block = full;
+  s.padded = full * lookup_block_docs + s.tail_docs;
+  s.code_bytes = s.padded * geometry.lookup->pairs();
   s.code_offset = round_up(s.padded * (2 * sizeof(uint16_t) + sizeof(uint8_t)), TieredQFastBlocks::alignment);
   s.total = s.code_offset + s.code_bytes + read_slack;
   return s;
@@ -61,16 +51,12 @@ void borrow(FastScanCache& view, const uint8_t* block, size_t count) {
   view.factor.borrow(halves, s.padded);
   view.correction.borrow(halves + s.padded, s.padded);
   view.centroid.borrow(block + s.padded * 2 * sizeof(uint16_t), s.padded);
-  if (view.lookup) {
-    view.lookup->codes.borrow(block + s.code_offset, s.code_bytes);
-    view.lookup->tail_block = s.tail_block; view.lookup->tail_docs = s.tail_docs;
-  } else {
-    view.levels.borrow(reinterpret_cast<const int8_t*>(block + s.code_offset), s.code_bytes);
-  }
+  view.lookup->codes.borrow(block + s.code_offset, s.code_bytes);
+  view.lookup->tail_block = s.tail_block; view.lookup->tail_docs = s.tail_docs;
 }
 }  // namespace
 
-namespace { size_t chunk_alignment(const FastScanCache& geometry); }
+namespace { size_t chunk_alignment(); }
 
 struct TieredQFastBlocks::Scanner::Impl {
   virtual ~Impl() = default;
@@ -87,7 +73,7 @@ template<class Prepared, class Scan>
 struct TypedScanner final : TieredQFastBlocks::Scanner::Impl {
   TypedScanner(std::unique_ptr<FastScanCache> view, Prepared prepared, Scan scan)
       : view_(std::move(view)), prepared_(std::move(prepared)), scan_(std::move(scan)) {}
-  // Preparation reads only the view's geometry (projection, groups, level ranges), never the borrowed block, and the
+  // Preparation reads only the view's geometry (projection and groups), never the borrowed block, and the
   // backend is fixed per geometry, so it yields this scanner's Prepared type again.
   void prepare(const TieredQ& codec, const float* model_query, const TieredQQuery* weights) override {
     tieredq_detail::with_fast_scan(*view_, codec, model_query, 1, [&](auto&& prepared, size_t, auto) {
@@ -105,9 +91,9 @@ struct TypedScanner final : TieredQFastBlocks::Scanner::Impl {
     if (!count) return;
     if (!block || !scores) bad("null block buffer");
     borrow(*view_, block, capacity);
-    // Kernels read whole vectors of documents from an aligned start (levels: a 16-document block, lookups: a 64-document
+    // Kernels read whole vectors of documents from an aligned start (a 64-document
     // chunk), so the scan starts there and the lead-in scores are dropped; padding lanes land in scratch.
-    const size_t align = chunk_alignment(*view_);
+    const size_t align = chunk_alignment();
     const size_t begin = first / align * align, lead = first - begin;
     scratch_.resize(lead + count + 2 * align);
     scan_(prepared_.data(), 1, begin, lead + count, scratch_.data(), scratch_.size());
@@ -119,7 +105,7 @@ struct TypedScanner final : TieredQFastBlocks::Scanner::Impl {
     if (!block || !scores) bad("null block buffer");
     borrow(*view_, block, count);
     // Kernels score whole vectors of documents; padding lanes land in scratch.
-    scratch_.resize(view_->blocks * (view_->lookup ? tieredq_detail::lookup_block_docs : tieredq_detail::fast_scan_block_docs));
+    scratch_.resize(view_->blocks * tieredq_detail::lookup_block_docs);
     scan_(prepared_.data(), 1, 0, scored, scratch_.data(), scratch_.size());
     std::copy_n(scratch_.data(), scored, scores);
   }
@@ -143,28 +129,25 @@ void TieredQFastBlocks::Scanner::score_range(const uint8_t* block, size_t capaci
 }
 
 std::shared_ptr<const tieredq_detail::FastRowReader> TieredQFastBlocks::make_reader(const TieredQ& codec, const FastScanCache& geometry) {
-  return std::make_shared<const tieredq_detail::FastRowReader>(geometry, codec.levels_, codec.tiers_, codec.coded_dimensions(),
+  return std::make_shared<const tieredq_detail::FastRowReader>(geometry, codec.coded_dimensions(),
                                                                codec.code_bytes(), codec.bytes_per_vector());
 }
 
 std::shared_ptr<const tieredq_detail::FastTileWriter> TieredQFastBlocks::make_writer(
     const TieredQ& codec, const std::shared_ptr<const FastScanCache>& geometry) {
-  return std::make_shared<const tieredq_detail::FastTileWriter>(geometry, codec.levels_, codec.tiers_, codec.code_bytes(),
+  return std::make_shared<const tieredq_detail::FastTileWriter>(geometry, codec.code_bytes(),
       codec.config().num_centroids);
 }
 
 std::shared_ptr<const FastScanCache> TieredQFastBlocks::make_block_storage(
     const TieredQ& codec, const std::shared_ptr<const tieredq_detail::FastFine>& fine,
-    const uint8_t* rows, size_t count, bool lookup, int level_max) {
+    const uint8_t* rows, size_t count) {
   using namespace tieredq_detail;
-  if (lookup) {
-    auto projection = build_fast_query_projection(codec.model_dimensions(), FastQueryBasis::from(codec), codec.mean_);
-    return build_fast_lookup_cache(codec.levels_, codec.tiers_, std::move(projection), count, codec.bytes_per_vector(),
-        codec.code_bytes(), codec.config().num_centroids, rows, false,
-        fine ? fine->prefix_books : std::vector<std::vector<float>>{});
-  }
-  return build_fast_scan_cache(codec.levels_, codec.tiers_, codec.coded_dimensions(), count, codec.bytes_per_vector(),
-      codec.code_bytes(), codec.config().num_centroids, level_max, rows, false);
+  if (!fast_lookup_supported(codec.tiers_)) bad("unsupported fast lookup tiers");
+  auto projection = build_fast_query_projection(codec.model_dimensions(), FastQueryBasis::from(codec), codec.mean_);
+  return build_fast_lookup_cache(codec.levels_, codec.tiers_, std::move(projection), count, codec.bytes_per_vector(),
+      codec.code_bytes(), codec.config().num_centroids, rows, false,
+      fine ? fine->prefix_books : std::vector<std::vector<float>>{});
 }
 
 std::shared_ptr<const tieredq_detail::FastFine> TieredQFastBlocks::make_fine(const TieredQ& model) {
@@ -175,21 +158,15 @@ std::shared_ptr<const tieredq_detail::FastFine> TieredQFastBlocks::make_fine(con
   size_t fine_bytes = 0;
   auto tiers = FastFine::layout_per_tier(model.tiers_, widths, fine_bytes);
   auto books = FastFine::build_prefix_books(tiers, model.levels_);
-  auto prefix = model.prefix_view(FastFine::prefix_tiers(tiers, true));
+  auto prefix = model.prefix_view(FastFine::prefix_tiers(tiers));
   return std::make_shared<const FastFine>(
-      FastFine{std::move(prefix), std::move(tiers), fine_bytes, nullptr, std::move(books), true});
+      FastFine{std::move(prefix), std::move(tiers), fine_bytes, nullptr, std::move(books)});
 }
 
 TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec)
-    : model_(codec), fine_(make_fine(model_)), codec_(fine_ ? fine_->prefix : model_) {
+    : model_(codec), fine_(make_fine(model_)), codec_(fine_ ? fine_->prefix : model_), format_(lookup_format_flag) {
   if (codec_.manifolds() > 1) bad("TieredQFastBlocks expects a single-manifold codec; pass codec.manifold(m) per manifold");
-#ifdef TQ_NEON
-  constexpr int level_max = tieredq_detail::arm_fast_level_max;
-#else
-  constexpr int level_max = tieredq_detail::x86_fast_level_max;
-#endif
-  empty_ = make_block_storage(codec_, fine_, nullptr, 0, tieredq_detail::fast_lookup_supported(codec_.tiers_), level_max);
-  format_ = format_of(*empty_);
+  empty_ = make_block_storage(codec_, fine_, nullptr, 0);
   reader_ = make_reader(codec_, *empty_);
   writer_ = make_writer(codec_, empty_);
 }
@@ -197,17 +174,8 @@ TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec)
 TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec, uint32_t format)
     : model_(codec), fine_(make_fine(model_)), codec_(fine_ ? fine_->prefix : model_), format_(format) {
   if (codec_.manifolds() > 1) bad("TieredQFastBlocks expects a single-manifold codec; pass codec.manifold(m) per manifold");
-  using namespace tieredq_detail;
-  const bool lookup = (format & format_flags) == lookup_format_flag;
-  const int level_max = int(format >> format_level_shift);
-  if (!lookup && (format & format_flags) != levels_format_flag) bad("unknown fast block format");
-  if (lookup ? !(fast_lookup_supported(codec_.tiers_) && level_max == 0) :
-      level_max != x86_fast_level_max && level_max != arm_fast_level_max)
-    bad("fast block format does not fit this model");
-  empty_ = make_block_storage(codec_, fine_, nullptr, 0, lookup, level_max);
-  if (!empty_->lookup)
-    for (const auto& codes : fast_rows::level_inverse(*empty_, codec_.levels_, codec_.tiers_))
-      for (int16_t code : codes) if (code == fast_rows::ambiguous_code) bad("fast block levels cannot identify this model's codes");
+  if (format != lookup_format_flag) bad("unknown fast block format");
+  empty_ = make_block_storage(codec_, fine_, nullptr, 0);
   reader_ = make_reader(codec_, *empty_);
   writer_ = make_writer(codec_, empty_);
 }
@@ -215,9 +183,8 @@ TieredQFastBlocks::TieredQFastBlocks(const TieredQ& codec, uint32_t format)
 size_t TieredQFastBlocks::block_bytes(size_t count) const { return shape_of(*empty_, count).total; }
 
 namespace {
-// Lookup chunks: 64 documents for AVX-512 kernels, 32 for AVX2 (tieredq_scan_int8_avx2.h); levels: 16-document blocks.
-size_t chunk_alignment(const FastScanCache& geometry) {
-  if (!geometry.lookup) return tieredq_detail::fast_scan_block_docs;
+// Lookup chunks: 64 documents for AVX-512 kernels, 32 for AVX2 (tieredq_scan_int8_avx2.h).
+size_t chunk_alignment() {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
   static const bool wide = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
   return wide ? tieredq_detail::lookup_chunk_docs : tieredq_detail::lookup_chunk_docs / 2;
@@ -227,7 +194,7 @@ size_t chunk_alignment(const FastScanCache& geometry) {
 }
 }  // namespace
 
-size_t TieredQFastBlocks::range_alignment() const { return chunk_alignment(*empty_); }
+size_t TieredQFastBlocks::range_alignment() const { return chunk_alignment(); }
 
 size_t TieredQFastBlocks::fine_bytes() const { return fine_ ? fine_->fine_bytes : 0; }
 
@@ -302,12 +269,11 @@ void TieredQFastBlocks::pack(const uint8_t* rows, size_t count, uint8_t* block) 
   std::memset(block, 0, s.total);
   if (!count) return;
   if (!rows) bad("null row buffer");
-  const auto cache = make_block_storage(codec_, fine_, rows, count, empty_->lookup != nullptr, empty_->level_max);
+  const auto cache = make_block_storage(codec_, fine_, rows, count);
   std::memcpy(block, cache->factor.data(), s.padded * sizeof(uint16_t));
   std::memcpy(block + s.padded * sizeof(uint16_t), cache->correction.data(), s.padded * sizeof(uint16_t));
   std::memcpy(block + s.padded * 2 * sizeof(uint16_t), cache->centroid.data(), s.padded);
   uint8_t* codes = block + s.code_offset;
-  if (!cache->lookup) { std::memcpy(codes, cache->levels.data(), s.code_bytes); return; }
   // Whole 256-document blocks copy as they are; the tail keeps tail_docs of each pair row.
   const size_t pairs = cache->lookup->pairs(), whole = s.tail_block == SIZE_MAX ? s.blocks : s.tail_block;
   const uint8_t* source = cache->lookup->codes.data();

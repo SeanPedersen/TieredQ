@@ -249,7 +249,6 @@ inline std::shared_ptr<FastScanCache> build_fast_lookup_cache(
   lookup->groups=fast_lookup_groups(tiers,lookup->splits,has_tier_levels);
   uniform_lookup_sections(*lookup,lookup_scale_groups);
   lookup_code_probabilities(*lookup);
-  cache->groups=lookup->groups.size();
   lookup->codes.assign(cache->blocks*lookup->pairs()*lookup_block_docs,0);
   build_fast_scan_metadata(*cache,cache->blocks*lookup_block_docs,stride,code_bytes,num_centroids,rows,compact_meta);
   pack_lookup_rows(*lookup,rows,stride,0,count);

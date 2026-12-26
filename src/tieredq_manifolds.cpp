@@ -544,8 +544,7 @@ PreparedManifoldQuery prepare_manifold_query(uint32_t manifold_idx, const Tiered
 #ifdef TQ_X86
   if (state.backend == FastScanBackend::avx512 || state.backend == FastScanBackend::avx2) {
     if (weights_ptr) {
-      if (cache.lookup) state.x86.lookup = prepare_lookup_from_weights(*weights_ptr);
-      else state.x86 = fast_scan_query_x86(cache, *weights_ptr);
+      state.x86.lookup = prepare_lookup_from_weights(*weights_ptr);
     } else {
       state.x86 = fast_scan_query_x86(cache, scan_model, q_model);
     }
@@ -560,14 +559,11 @@ PreparedManifoldQuery prepare_manifold_query(uint32_t manifold_idx, const Tiered
 #ifdef TQ_NEON
   if (state.backend == FastScanBackend::neon) {
     if (weights_ptr) {
-      if (cache.lookup) state.neon.lookup = prepare_lookup_from_weights(*weights_ptr);
-      else state.neon = fast_scan_query(cache, *weights_ptr);
-    } else if (cache.lookup) {
+      state.neon.lookup = prepare_lookup_from_weights(*weights_ptr);
+    } else {
       state.neon.lookup = scan_model.has_query_decoder()
           ? fast_lookup_query(*cache.lookup, scan_model.learned_query_output(q_model))
           : prepare_fast_lookup_query(*cache.lookup, q_model, FastQueryBasis::from(scan_model));
-    } else {
-      state.neon = fast_scan_query(cache, scan_model.model_query_weights(q_model));
     }
     state.lookup_range = lookup_range_scan_supported(cache, scan_model.tiers(), pruning.prefix_tiers, pruning.confidence);
     if (state.lookup_range) {
@@ -578,8 +574,7 @@ PreparedManifoldQuery prepare_manifold_query(uint32_t manifold_idx, const Tiered
   }
 #endif
   if (weights_ptr) {
-    if (cache.lookup) state.scalar.lookup = prepare_lookup_from_weights(*weights_ptr);
-    else state.scalar = fast_scan_query_scalar(cache, *weights_ptr);
+    state.scalar.lookup = prepare_lookup_from_weights(*weights_ptr);
   } else {
     state.scalar = fast_scan_query_scalar(cache, scan_model, q_model);
   }

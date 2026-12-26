@@ -1,7 +1,6 @@
 // Fine tiers in fast indexes (#26, #86): splits one unified TieredQ code into a fast-scanned prefix stored in the
 // nibble-lookup cache and the remaining fine bits packed into a compact side row, with zero duplicate code or
-// metadata bytes. Supports both uniform wide prefixes (codec.fast_prefix_bits() > 0) and automatic per-tier
-// prefix splits (p_t in {0, 1, 2, 4}) with exact Gaussian conditional-expectation prefix codebooks.
+// metadata bytes. Each active prefix tier has its own conditional-expectation codebook.
 #pragma once
 #include "tieredq/tieredq.h"
 #include "tieredq_fast_rows.h"
@@ -20,22 +19,12 @@
 
 namespace tq::tieredq_detail {
 
-// Candidates rescored per query: at least this many, and this multiple of k (#26, 100k Gemini, OpenAI and GloVe:
-// k = 10 recall stops changing from 24 candidates; k = 100 still gains up to 1.5 k on OpenAI and GloVe; #31: Gemini
-// and OpenAI at 4 and 8 bits/dim keep k = 10 recall from 16).
-constexpr size_t fine_min_candidates=24;
-constexpr size_t fine_candidates_per_k_numerator=3,fine_candidates_per_k_denominator=2;
 // Narrow per-tier split prefixes (1-2 bits/dim) rescore a deeper shortlist so Pass 2 recovers full-code recall (#86).
 constexpr size_t split_min_candidates=192;
 constexpr size_t split_candidates_per_k_multiplier=4;
 // Batch rescoring decodes the distinct candidates of this many queries at a time (bounding its row buffer), in pieces
 // of consecutive documents.
 constexpr size_t fine_rescore_query_chunk=1024,fine_decode_docs=256;
-inline size_t fine_candidate_depth(size_t k,size_t documents) {
-  return std::min(documents,std::max(fine_min_candidates,
-      (k*fine_candidates_per_k_numerator+fine_candidates_per_k_denominator-1)/fine_candidates_per_k_denominator));
-}
-
 // Readers of fine rows and rescored prefix rows may load 8 bytes from any field's first byte.
 constexpr size_t fine_read_slack=sizeof(uint64_t);
 inline uint32_t read_field(const uint8_t* data,uint32_t offset,uint32_t mask) {
@@ -85,24 +74,11 @@ struct FastFine {
   size_t fine_bytes = 0;       // per document
   // Prefix-row decoding tables of the prefix view's fast storage geometry, which the model alone determines.
   std::shared_ptr<const FastRowReader> reader;
-  // Per-prefix-tier conditional-expectation codebooks for narrow splits (empty for legacy uniform fine tiers).
+  // Per-prefix-tier conditional-expectation codebooks for narrow splits.
   std::vector<std::vector<float>> prefix_books;
-  bool narrow_split = false;
 
   size_t candidate_depth(size_t k,size_t documents) const {
-    if (!narrow_split) return fine_candidate_depth(k,documents);
     return std::min(documents,std::max(split_min_candidates,k*split_candidates_per_k_multiplier));
-  }
-
-  static std::vector<Tier> layout(const std::vector<TieredQTier>& model_tiers,uint32_t prefix_width,size_t& fine_bytes) {
-    std::vector<Tier> tiers; uint32_t prefix_offset=0,fine_offset=0;
-    for (const auto& t:model_tiers) {
-      const uint32_t prefix_bits=std::min(t.bits,prefix_width),fine_bits=t.bits-prefix_bits;
-      tiers.push_back({t.start,t.dimensions,t.bits,prefix_bits,prefix_offset,fine_bits,fine_offset,t.bit_offset});
-      prefix_offset+=t.dimensions*prefix_bits; fine_offset+=t.dimensions*fine_bits;
-    }
-    fine_bytes=(fine_offset+CHAR_BIT-1)/CHAR_BIT;
-    return tiers;
   }
 
   static std::vector<Tier> layout_per_tier(const std::vector<TieredQTier>& model_tiers,
@@ -314,14 +290,11 @@ struct FastFine {
     if (!used) return;
     for (size_t i=0;i<count;++i) if (rows[(i+1)*fine_bytes-1]>>used) bad("nonzero fine-row padding");
   }
-  // Prefix tiers for legacy uniform fine tiers merge equal widths; narrow splits keep each active tier separate so
-  // each tier carries its exact conditional-expectation prefix codebook.
-  static std::vector<TieredQTier> prefix_tiers(const std::vector<Tier>& tiers,bool keep_separate=false) {
+  static std::vector<TieredQTier> prefix_tiers(const std::vector<Tier>& tiers) {
     std::vector<TieredQTier> out;
     for (const auto& t:tiers) {
       if (!t.prefix_bits) continue;
-      if (!keep_separate && !out.empty() && out.back().bits==t.prefix_bits) out.back().dimensions+=t.dimensions;
-      else out.push_back({t.start,t.dimensions,t.prefix_bits,0,t.prefix_offset});
+      out.push_back({t.start,t.dimensions,t.prefix_bits,0,t.prefix_offset});
     }
     return out;
   }

@@ -19,32 +19,18 @@ using tieredq_detail::prepare_search_queries;
 using tieredq_detail::save_file;
 using tieredq_detail::load_file;
 std::shared_ptr<tieredq_detail::FastScanCache> TieredQIndex::make_fast_storage(
-    const uint8_t* rows,size_t count,bool lookup,int level_max,bool compact_meta) const {
-  const TieredQ& codec=scan_codec();
-  if (lookup) {
-    auto projection=tieredq_detail::build_fast_query_projection(codec.model_dimensions(),
-        tieredq_detail::FastQueryBasis::from(codec),codec.mean_);
-    return tieredq_detail::build_fast_lookup_cache(codec.levels_,codec.tiers_,std::move(projection),
-        count,codec.bytes_per_vector(),codec.code_bytes(),codec.config().num_centroids,rows,compact_meta,
-        fine_tiers_ ? fine_tiers_->prefix_books : std::vector<std::vector<float>>{});
-  }
-  return tieredq_detail::build_fast_scan_cache(codec.levels_,codec.tiers_,codec.coded_dimensions(),
-      count,codec.bytes_per_vector(),codec.code_bytes(),codec.config().num_centroids,level_max,rows,compact_meta);
-}
-std::shared_ptr<tieredq_detail::FastScanCache> TieredQIndex::make_fast_storage(
     const uint8_t* rows,size_t count,bool compact_meta) const {
   // Compact 8+8 metadata shines at <= 2.25 bits/dim (6-15% RAM savings, zero recall loss); at >= 3 bits/dim
   // code error is tiny so FP16 metadata avoids ~0.5 pp outlier-stretch loss for < 0.7% RAM.
   const bool use_compact=compact_meta &&
       uint64_t(codec_.config().code_bits)*4<=uint64_t(codec_.config().dimensions)*9;
   const TieredQ& codec=scan_codec();
-  const bool lookup=tieredq_detail::fast_lookup_supported(codec.tiers_);
-  if (lookup) return make_fast_storage(rows,count,true,tieredq_detail::x86_fast_level_max,use_compact);
-#ifdef TQ_NEON
-  return make_fast_storage(rows,count,false,tieredq_detail::arm_fast_level_max,use_compact);
-#else
-  return make_fast_storage(rows,count,false,tieredq_detail::x86_fast_level_max,use_compact);
-#endif
+  if (!tieredq_detail::fast_lookup_supported(codec.tiers_)) bad("unsupported fast lookup tiers");
+  auto projection=tieredq_detail::build_fast_query_projection(codec.model_dimensions(),
+      tieredq_detail::FastQueryBasis::from(codec),codec.mean_);
+  return tieredq_detail::build_fast_lookup_cache(codec.levels_,codec.tiers_,std::move(projection),
+      count,codec.bytes_per_vector(),codec.code_bytes(),codec.config().num_centroids,rows,use_compact,
+      fine_tiers_ ? fine_tiers_->prefix_books : std::vector<std::vector<float>>{});
 }
 bool TieredQIndex::native_fast_scan_available() {
   return tieredq_detail::native_fast_scan_available();
@@ -174,7 +160,7 @@ void TieredQIndex::add_encoded(const uint8_t* encoded,size_t count,const FineSin
     if (!fast_) fast_=make_fast_storage(encoded,count);
     else {
       auto storage=fast_.use_count()==1 ? fast_ : tieredq_detail::copy_fast_storage(*fast_);
-      tieredq_detail::append_fast_rows(*storage,codec.levels_,codec.tiers_,codec.bytes_per_vector(),
+      tieredq_detail::append_fast_rows(*storage,codec.bytes_per_vector(),
           codec.code_bytes(),codec.config().num_centroids,encoded,count);
       fast_=std::move(storage);
     }
@@ -279,13 +265,13 @@ void TieredQIndex::configure_split_pieces(const std::vector<std::pair<uint32_t,u
   auto tiers=FastFine::layout_pieces(codec_.tiers_,plan,fine_bytes);
   if (!fine_bytes) bad("empty fine suffix");
   auto prefix_books=tieredq_detail::FastFine::build_prefix_books(tiers,codec_.levels_);
-  auto prefix=codec_.prefix_view(tieredq_detail::FastFine::prefix_tiers(tiers,true));
+  auto prefix=codec_.prefix_view(tieredq_detail::FastFine::prefix_tiers(tiers));
   auto fine=std::make_shared<tieredq_detail::FastFine>(
-        tieredq_detail::FastFine{std::move(prefix),std::move(tiers),fine_bytes,nullptr,std::move(prefix_books),true});
+        tieredq_detail::FastFine{std::move(prefix),std::move(tiers),fine_bytes,nullptr,std::move(prefix_books)});
   fine_tiers_=fine;
   const auto geometry=make_fast_storage(nullptr,0);
   const TieredQ& view=fine->prefix;
-  fine->reader=std::make_shared<const tieredq_detail::FastRowReader>(*geometry,view.levels_,view.tiers_,
+  fine->reader=std::make_shared<const tieredq_detail::FastRowReader>(*geometry,
         view.coded_dimensions(),view.code_bytes(),view.bytes_per_vector());
 }
 
@@ -555,7 +541,7 @@ void TieredQIndex::score_fine(const TieredQQuery& weights,TieredQHit* hits,size_
   }
 }
 std::vector<TieredQQuery> TieredQIndex::fine_query_weights(const float* queries,size_t rows) const {
-  if (!fast_->lookup || codec_.has_query_decoder() || scan_codec().coded_dimensions()!=codec_.coded_dimensions())
+  if (codec_.has_query_decoder() || scan_codec().coded_dimensions()!=codec_.coded_dimensions())
     return codec_.model_query_weights(queries,rows);
   // Lookup scans project with their own map (faster than model_query_weights for one row); its outputs
   // are the rank weights, then centroid scores and correction weights, which rescoring needs as well. Tiles of

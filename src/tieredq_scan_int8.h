@@ -1,4 +1,4 @@
-// Shared fast-cache geometry, metadata and builders for nibble lookup and signed int8 levels.
+// Shared fast-cache geometry, metadata and builders for nibble lookup.
 #pragma once
 #include "tieredq_block_array.h"
 #include "tieredq_layout.h"
@@ -15,19 +15,10 @@
 #include <vector>
 
 namespace tq::tieredq_detail {
-constexpr size_t fast_scan_block_docs = 16;
-constexpr size_t fast_scan_coordinates_per_group = 4;
-constexpr size_t fast_scan_vector_docs = 4;
-constexpr size_t fast_scan_vector_bytes = fast_scan_vector_docs * fast_scan_coordinates_per_group;
-constexpr size_t fast_scan_group_bytes = fast_scan_block_docs * fast_scan_coordinates_per_group;
-constexpr size_t fast_scan_quant_max = 127;
-constexpr int x86_fast_level_max=63,arm_fast_level_max=127;
 struct FastScanLookupCache;
 struct FastScanCache {
-  size_t count = 0, dimensions = 0, groups = 0, blocks = 0;
-  std::shared_ptr<FastScanLookupCache> lookup; // x86 query-specific byte tables for narrow tiers
-  int level_max = 127;
-  BlockArray<int8_t> levels;           // signed numerical levels
+  size_t count = 0, dimensions = 0, blocks = 0;
+  std::shared_ptr<FastScanLookupCache> lookup; // query-specific byte tables for narrow tiers
   // Per-document scale and correction as binary16 bits (legacy / TieredQFastBlocks) or compact per-centroid
   // 8+8 metadata: y = f_lo[cid] + f_step[cid] * factor_q, factor = y * y; correction = c_lo[cid] + c_step[cid] * correction_q.
   bool compact_meta = false;
@@ -47,18 +38,7 @@ struct FastScanCache {
     return c_lo[cid] + c_step[cid] * float(correction_q[doc]);
   }
   BlockArray<uint8_t> centroid;
-  std::vector<float> level_scale;      // per tier
-  std::vector<uint8_t> tier_of;        // per coded rank; 0xFF for group padding
-  // Bytes of one 16-document block in `levels`.
-  size_t level_block_bytes() const { return groups * fast_scan_group_bytes; }
 };
-
-inline size_t fast_level_position(size_t groups,size_t doc,size_t rank) {
-  const size_t lane=doc%fast_scan_block_docs;
-  return doc/fast_scan_block_docs*groups*fast_scan_group_bytes+rank/fast_scan_coordinates_per_group*fast_scan_group_bytes+
-      lane/fast_scan_vector_docs*fast_scan_vector_bytes+lane%fast_scan_vector_docs*fast_scan_coordinates_per_group+
-      rank%fast_scan_coordinates_per_group;
-}
 
 inline uint32_t read_code(const uint8_t* doc, uint32_t offset, uint32_t bits) {
   uint32_t value = uint32_t(doc[offset/8]) >> (offset%8);
@@ -220,41 +200,4 @@ inline void build_fast_scan_metadata(FastScanCache& cache, size_t padded,
   }
 }
 
-inline std::shared_ptr<FastScanCache> build_fast_scan_cache(
-    const std::vector<std::vector<float>>& levels, const std::vector<TieredQTier>& tiers,
-    size_t dimensions, size_t count, size_t stride, size_t code_bytes, size_t num_centroids,
-    int level_max, const uint8_t* rows, bool compact_meta = false) {
-  auto cache = std::make_shared<FastScanCache>();
-  cache->count = count; cache->dimensions = dimensions; cache->level_max = level_max;
-  cache->groups = (dimensions + fast_scan_coordinates_per_group - 1) / fast_scan_coordinates_per_group;
-  cache->blocks = (count + fast_scan_block_docs - 1) / fast_scan_block_docs;
-  cache->tier_of.assign(dimensions, 0xFF);
-  cache->level_scale.resize(tiers.size());
-  for (size_t ti=0; ti<tiers.size(); ++ti)
-    for (uint32_t j=0; j<tiers[ti].dimensions; ++j) cache->tier_of[tiers[ti].start + j] = uint8_t(ti);
-  const size_t padded=cache->blocks*fast_scan_block_docs;
-  std::vector<std::vector<int8_t>> quantized(tiers.size());
-  for (size_t ti=0; ti<tiers.size(); ++ti) {
-    const auto& book = levels.at(tiers[ti].bits);
-    float peak = 0;
-    for (float value : book) peak = std::max(peak, std::fabs(value));
-    const float scale = peak > 0 && level_max ? peak / float(level_max) : 1.0f;
-    cache->level_scale[ti] = scale;
-    quantized[ti].resize(book.size());
-    for (size_t c=0; c<book.size(); ++c)
-      quantized[ti][c] = int8_t(std::clamp<long>(std::lround(book[c] / scale), -long(level_max), long(level_max)));
-  }
-  cache->levels.assign(cache->blocks * cache->level_block_bytes(), 0);
-  build_fast_scan_metadata(*cache,padded,stride,code_bytes,num_centroids,rows,compact_meta);
-  for (size_t doc=0; doc<count; ++doc) {
-    const uint8_t* row = rows + doc*stride;
-    for (size_t rank=0; rank<dimensions; ++rank) {
-      const size_t ti = cache->tier_of[rank];
-      const auto& tier = tiers[ti];
-      const uint8_t code = uint8_t(read_code(row, tier.bit_offset + (rank-tier.start)*tier.bits, tier.bits));
-      cache->levels[fast_level_position(cache->groups,doc,rank)] = quantized[ti][code];
-    }
-  }
-  return cache;
-}
 } // namespace tq::tieredq_detail

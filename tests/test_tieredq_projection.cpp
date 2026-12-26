@@ -4,8 +4,8 @@
 #include <cmath>
 #include <stdexcept>
 
-// A binary16 basis must serve exactly like an FP32 basis holding the same rounded values, on every path.
-void half_basis_matches_rounded_fp32(size_t dimensions,size_t weights,const std::vector<float>& basis,
+// Compare panel projection with rounded row-major coefficients.
+void check_basis_panels(size_t dimensions,size_t weights,const std::vector<float>& basis,
     const std::vector<float>& sigma,const std::vector<float>& mean,const std::vector<float>& centers,
     const std::vector<float>& norms,const std::vector<float>& query) {
   using namespace tq::tieredq_detail;
@@ -15,15 +15,8 @@ void half_basis_matches_rounded_fp32(size_t dimensions,size_t weights,const std:
   const auto panels=basis_panels_from_rows(half,dimensions,weights);
   if (basis_rows_from_panels(panels,dimensions,weights)!=half || !basis_panel_padding_zero(panels,dimensions,weights))
     throw std::runtime_error("basis panels do not round-trip");
-  const std::vector<uint16_t> fp32_basis_only;
-  const std::vector<float> half_basis_only;
-  const FastQueryBasis fp32{rounded,fp32_basis_only,sigma,centers,norms,dimensions},
-      binary16{half_basis_only,panels,sigma,centers,norms,dimensions};
-  const auto fp32_map=build_fast_query_projection(dimensions,fp32,mean),half_map=build_fast_query_projection(dimensions,binary16,mean);
-  if (fp32_map.correction!=half_map.correction) throw std::runtime_error("binary16 basis changes the mean shift");
-  const auto expected=project_fast_query(fp32_map,query.data(),fp32);
-  if (expected!=project_fast_query(half_map,query.data(),binary16))
-    throw std::runtime_error("binary16 basis changes the dispatched projection");
+  const FastQueryBasis binary16{panels,sigma,centers,norms,dimensions};
+  const auto half_map=build_fast_query_projection(dimensions,binary16,mean);
   // Every query tile height and every ISA keeps each query's weights; unfolded panels match the codec's rounding.
   constexpr size_t batch=11;
   std::vector<float> queries(batch*dimensions),unfolded(batch*weights);
@@ -33,7 +26,7 @@ void half_basis_matches_rounded_fp32(size_t dimensions,size_t weights,const std:
   std::vector<float> folded(weights);
   for (size_t row=0;row<batch;++row) {
     const float* x=queries.data()+row*dimensions;
-    if (tiles[row]!=project_fast_query(fp32_map,x,fp32)) throw std::runtime_error("query tile changes binary16 weights");
+    if (tiles[row]!=project_fast_query(half_map,x,binary16)) throw std::runtime_error("query tile changes binary16 weights");
     std::vector<float> plain(weights,0);
     for (size_t i=0;i<dimensions;++i) for (size_t r=0;r<weights;++r) plain[r]=plain[r]+x[i]*rounded[i*weights+r];
     if (!std::equal(plain.begin(),plain.end(),unfolded.begin()+row*weights)) throw std::runtime_error("unfolded panel projection differs");
@@ -55,8 +48,13 @@ void tieredq_projection_tests() {
     for (size_t i=0;i<centers.size();++i) centers[i]=std::cos(float(i));
     for (size_t i=0;i<centroids;++i) norms[i]=float(i);
     for (size_t i=0;i<dimensions;++i) query[i]=std::sin(float(i+3));
-    const std::vector<uint16_t> fp32_basis_only;
-    const FastQueryBasis source{basis,fp32_basis_only,sigma,centers,norms,dimensions};
+    std::vector<uint16_t> half(basis.size());
+    for (size_t i=0;i<basis.size();++i) {
+      half[i]=half_encode(basis[i]);
+      basis[i]=half_decode(half[i]);
+    }
+    const auto panels=basis_panels_from_rows(half,dimensions,weights);
+    const FastQueryBasis source{panels,sigma,centers,norms,dimensions};
     const auto map=build_fast_query_projection(dimensions,source,mean);
     if (map.allocated_bytes()!=dimensions*sizeof(float))
       throw std::runtime_error("compact projection retains per-centroid panels");
@@ -91,17 +89,7 @@ void tieredq_projection_tests() {
       if (__builtin_cpu_supports("avx512f") && !close(fast_query_dot_avx512(query.data(),centers.data(),length)))
         throw std::runtime_error("AVX512 centroid dot product differs");
     }
-    std::vector<float> actual(weights,0);
-    if (__builtin_cpu_supports("avx2")) {
-      project_fast_weights_avx2(map,query.data(),source,actual.data());
-      if (!std::equal(actual.begin(),actual.end(),expected.begin())) throw std::runtime_error("AVX2 regenerated weights differ");
-    }
-    if (__builtin_cpu_supports("avx512f")) {
-      std::fill(actual.begin(),actual.end(),0);
-      project_fast_weights_avx512(map,query.data(),source,actual.data());
-      if (!std::equal(actual.begin(),actual.end(),expected.begin())) throw std::runtime_error("AVX512 regenerated weights differ");
-    }
 #endif
-    half_basis_matches_rounded_fp32(dimensions,weights,basis,sigma,mean,centers,norms,query);
+    check_basis_panels(dimensions,weights,basis,sigma,mean,centers,norms,query);
   }
 }

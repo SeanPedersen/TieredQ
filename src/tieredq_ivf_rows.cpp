@@ -37,7 +37,7 @@ void TieredQIVFIndex::document_rows(const uint32_t* documents,size_t count,uint8
     fine.join(model,prefix_rows.data(),fine_rows.data(),count,rows);
     return;
   }
-  tieredq_detail::read_fast_rows(*documents_.fast_,model.levels_,model.tiers_,model.coded_dimensions(),model.code_bytes(),
+  tieredq_detail::read_fast_rows(*documents_.fast_,model.coded_dimensions(),model.code_bytes(),
                                  model.bytes_per_vector(),documents,count,rows,cids.empty() ? nullptr : cids.data());
 }
 } // namespace tq

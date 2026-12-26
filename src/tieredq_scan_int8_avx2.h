@@ -1,11 +1,10 @@
-// AVX2 fast scans over the persisted lookup and int8-level layouts, with bounded tail stores.
+// AVX2 fast scans over the persisted nibble lookup layout, with bounded tail stores.
 #pragma once
 #include "tieredq_scan_query_x86.h"
 #include <immintrin.h>
 
 namespace tq::tieredq_detail {
 constexpr size_t fast_scan_avx2_lanes=8,fast_lookup_avx2_docs=32;
-constexpr size_t fast_scan_avx2_group_bytes=fast_scan_block_docs*sizeof(int32_t);
 
 __attribute__((target("avx2,f16c"),always_inline))
 inline __m256 gather_u8_f32_avx2(const float* table,const uint8_t* idx) {
@@ -161,51 +160,11 @@ inline void scan_fast_lookup_avx2_range(const FastScanCache& cache,const FastSca
 }
 
 constexpr size_t fast_scan_query_tile_avx2=8;
-template<size_t query_tile>
-__attribute__((target("avx2,f16c")))
-inline void scan_fast_avx2_tile_impl(const FastScanCache& cache,const FastScanQueryX86* queries,
-    size_t rows,size_t first,size_t count,float* scores,size_t stride,int fixed_cid=-1) {
-  if (cache.lookup) {
-    scan_lookup_query_group(rows,first,count,scores,stride,[&](size_t row,size_t begin,size_t documents,float* out) {
-      scan_fast_lookup_avx2_range_cid(cache,queries[row].lookup,begin,documents,out,fixed_cid);
-    });
-    return;
-  }
-  const auto ones=_mm256_set1_epi16(1),bias=_mm256_set1_epi8(char(cache.level_max+1));
-  alignas(16) CompactCentroidMeta meta[query_tile][compact_meta_max_centroids];
-  if (cache.compact_meta) {
-    for (size_t row=0;row<rows;++row) {
-      const auto& q=queries[row];
-      if (fixed_cid>=0) meta[row][0]=single_compact_centroid_meta(cache,q.centroid_scores,q.correction_weights,size_t(fixed_cid));
-      else build_compact_centroid_meta(cache,q.centroid_scores,q.correction_weights,meta[row]);
-    }
-  }
-  for (size_t doc=first;doc<first+count;doc+=fast_scan_avx2_lanes) {
-    __m256i sums[query_tile];
-    for (size_t row=0;row<rows;++row) sums[row]=_mm256_setzero_si256();
-    const auto* base=cache.levels.data()+doc/fast_scan_block_docs*cache.groups*fast_scan_avx2_group_bytes+doc%fast_scan_block_docs*sizeof(int32_t);
-    for (size_t g=0;g<cache.groups;++g) {
-      const auto levels=_mm256_add_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(base+g*fast_scan_avx2_group_bytes)),bias);
-      for (size_t row=0;row<rows;++row)
-        sums[row]=_mm256_add_epi32(sums[row],_mm256_madd_epi16(
-            _mm256_maddubs_epi16(levels,_mm256_set1_epi32(queries[row].qwords[g])),ones));
-    }
-    for (size_t row=0;row<rows;++row) {
-      const auto& q=queries[row];
-      const auto dot=_mm256_mul_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(sums[row]),_mm256_set1_ps(q.offset)),_mm256_set1_ps(q.scale));
-      if (cache.compact_meta)
-        fast_epilogue_avx2_compact(cache,meta[row],doc,dot,scores+row*stride+doc-first,
-            std::min(fast_scan_avx2_lanes,first+count-doc),fixed_cid);
-      else
-        fast_epilogue_avx2(cache,q.centroid_scores,q.correction_weights,doc,dot,scores+row*stride+doc-first,
-            std::min(fast_scan_avx2_lanes,first+count-doc),fixed_cid);
-    }
-  }
-}
 inline void scan_fast_avx2_tile_cid(const FastScanCache& cache,const FastScanQueryX86* queries,
     size_t rows,size_t first,size_t count,float* scores,size_t stride,int fixed_cid) {
-  if (rows==1) scan_fast_avx2_tile_impl<1>(cache,queries,rows,first,count,scores,stride,fixed_cid);
-  else scan_fast_avx2_tile_impl<fast_scan_query_tile_avx2>(cache,queries,rows,first,count,scores,stride,fixed_cid);
+  scan_lookup_query_group(rows,first,count,scores,stride,[&](size_t row,size_t begin,size_t documents,float* out) {
+    scan_fast_lookup_avx2_range_cid(cache,queries[row].lookup,begin,documents,out,fixed_cid);
+  });
 }
 inline void scan_fast_avx2_tile(const FastScanCache& cache,const FastScanQueryX86* queries,
     size_t rows,size_t first,size_t count,float* scores,size_t stride) {

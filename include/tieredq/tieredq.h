@@ -279,13 +279,12 @@ class TieredQ {
     out.insert(out.end(), q.correction_weights.begin(), q.correction_weights.end());
     return out;
   }
-  // Format 3 stores the PCA basis as IEEE binary16; format-2 files (FP32 basis) still load and serve unchanged.
+  // Format 3 stores the PCA basis as IEEE binary16.
   // Format 4 adds the metric and its lift; inner-product models keep writing format 3.
   // Format 5 stores a multi-manifold codec (M coarse centroids + M sub-codecs).
   static constexpr uint32_t multi_manifold_model_format = 5;
   static constexpr uint32_t metric_model_format = 4;
   static constexpr uint32_t model_format = 3;
-  static constexpr uint32_t fp32_basis_model_format = 2;
   static constexpr size_t metadata_bytes = 5;
   static bool kernel_available(TieredQKernel kernel);
   void save(const std::string& path) const;
@@ -324,10 +323,9 @@ class TieredQ {
   std::vector<TieredQTier> tiers_;
   uint32_t fast_prefix_bits_ = 0;
   // The large arrays are shared by copies of the model (e.g. a fine-tier prefix view).
-  tieredq_detail::SharedArray<float> centroids_, basis_;
+  tieredq_detail::SharedArray<float> centroids_;
   std::vector<float> mean_, sigma_;
-  // Binary16 basis of format-3 models in 16-rank panels (tieredq_basis_panels.h; files keep d x m row order);
-  // exactly one of basis_ (row-major) and basis_half_ holds the d x m basis.
+  // Binary16 rank panels in memory, row-major on disk.
   tieredq_detail::SharedArray<uint16_t> basis_half_;
   // memory_bytes() less the arrays this model shares with `owner` (counted there).
   size_t memory_bytes_beyond(const TieredQ& owner) const;
@@ -453,8 +451,6 @@ class TieredQIndex {
   template<class Reader> void read_fast_payload(Reader& reader, size_t rows, bool allow_implicit_centroid = false);
   friend class TieredQIVFIndex;
   friend class TieredQFastBlocks;
-  std::shared_ptr<tieredq_detail::FastScanCache> make_fast_storage(
-      const uint8_t* rows, size_t count, bool lookup, int level_max, bool compact_meta = true) const;
   std::shared_ptr<tieredq_detail::FastScanCache> make_fast_storage(
       const uint8_t* rows, size_t count, bool compact_meta = true) const;
   TieredQ codec_;
@@ -734,7 +730,6 @@ class TieredQIVFIndex {
   void write_lists(tieredq_detail::Writer& writer) const;
   template<class Reader> static TieredQIVFIndex read_lists(TieredQ model, Reader& reader);
   // Version 2 payloads store every padded document's id raw; build() wrote them ascending per list.
-  template<class Reader> void read_raw_ids(Reader& reader, size_t padded);
   template<class Reader> void read_router(Reader& reader);
   struct Place { uint32_t list, position; };
   Place place_of(size_t document) const;

@@ -1,8 +1,8 @@
 // Fast-scan blocks in caller-owned memory: the fast representation of a TieredQIndex for one run of documents,
 // serialized into a contiguous byte block that an engine stores (e.g. a DiskoVec extent on disk) and scans in place
 // with the fast kernels, without copying or converting it per scan.
-// - format() names the representation (nibble lookup, int8 levels) chosen for the model and this
-//   CPU. Persist it and reopen stored blocks with TieredQFastBlocks(codec, format): a CPU without that format's native
+// - format() names the representation (nibble lookup).
+//   Persist it and reopen stored blocks with TieredQFastBlocks(codec, format): a CPU without that format's native
 //   kernel scans it with the portable scorer, as cross-platform fast index loads do.
 // - Blocks start at any address; starts on `alignment` bytes keep vector loads within cache lines.
 // - Scores are model-space inner-product estimates, as TieredQ::score returns them; TieredQ::map_scores maps them to
@@ -43,8 +43,7 @@ class TieredQFastBlocks {
   size_t block_bytes(size_t count) const;
   // rows: count codec().encode() rows (bytes_per_vector() each); writes block_bytes(count) bytes.
   void pack(const uint8_t* rows, size_t count, uint8_t* block) const;
-  // Exact inverse of pack: count encode() rows. Throws when int8 levels cannot identify a code (never for formats
-  // this model was packed with by pack, which checks it).
+  // Exact inverse of pack: count encode() rows.
   void unpack(const uint8_t* block, size_t count, uint8_t* rows) const;
   // unpack of selected documents only: rows of documents[0..n) (each < count) of a block packed with count documents,
   // e.g. a scan's candidates whose codes a refinement tier rescores.
@@ -116,7 +115,7 @@ class TieredQFastBlocks {
   Scanner make_scanner(const float* model_query, const TieredQQuery* weights) const;
   static std::shared_ptr<const tieredq_detail::FastScanCache> make_block_storage(
       const TieredQ& codec, const std::shared_ptr<const tieredq_detail::FastFine>& fine,
-      const uint8_t* rows, size_t count, bool lookup, int level_max);
+      const uint8_t* rows, size_t count);
   void check_weights(const TieredQQuery& weights, bool full = false) const;
   // query in model space: itself for inner product, otherwise lifted into `lifted`.
   const float* model_query(const float* query, std::vector<float>& lifted) const;

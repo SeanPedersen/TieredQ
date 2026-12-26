@@ -52,8 +52,7 @@ void TieredQ::decode_block(const DecodeRows& in,size_t first,size_t count,Tiered
   }
   tieredq_detail::multiply_map_panels(scratch.projected.data(),count,m,model_d,scratch,kernel,
     [&](size_t output,size_t live,float* panel) {
-      if (basis_half_.empty()) tieredq_detail::gather_map_panel(basis_.data(),m,output,live,panel);
-      else tieredq_detail::gather_half_basis_panel(basis_half_.data(),model_d,m,output,live,panel);
+      tieredq_detail::gather_half_basis_panel(basis_half_.data(),model_d,m,output,live,panel);
     },
     [&](size_t i,size_t output,size_t live,const float* residual) {
       const float* centroid=centroids_.data()+size_t(in.centroid(first+i))*model_d+output;

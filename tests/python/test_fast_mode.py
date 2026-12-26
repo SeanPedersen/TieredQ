@@ -10,8 +10,7 @@ DIMENSIONS = 32
 INITIAL_ROWS = 257
 CODE_WORD_BITS = 32
 CODE_WORD_BYTES = 4
-NARROW_SPLIT_VERSION = 6
-LOOKUP_KIND = 1
+FAST_PAYLOAD_VERSION = 8
 FAST_METADATA_BYTES = 2 * np.dtype(np.float16).itemsize + np.dtype(np.uint8).itemsize
 
 
@@ -122,9 +121,8 @@ def check_wide_split(code_bits, metric, tmp_path):
     index.save(str(path))
     data = path.read_bytes()
     payload = struct.unpack_from("<Q", data, 32)[0]
-    version, flags, kind, level_max = struct.unpack_from("<IIII", data, payload)
-    assert version == NARROW_SPLIT_VERSION and flags & 2
-    assert kind == LOOKUP_KIND and level_max == 0
+    version, flags = struct.unpack_from("<II", data, payload)
+    assert version == FAST_PAYLOAD_VERSION and flags & 2
     queries = rows[:16]
     hits = index.search(queries, k=10)
     assert_same(TieredQIndex.load(str(path)).search(queries, k=10), hits)
@@ -163,96 +161,53 @@ def rewrite_payload_checksum(data):
     struct.pack_into("<Q", data, 64, value)
 
 
-@pytest.mark.parametrize("corruption", ["version", "kind", "level_max", "length", "nonfinite", "centroid", 3, 4, "trailing"])
+@pytest.mark.parametrize("corruption", [
+    2, 3, 4, 5, 6, 7, 999, "unknown_flag", "external_fine", "custom_split",
+    "implicit_centroid", "length", "nonfinite", "centroid", "trailing",
+])
 def test_rejects_malformed_fast_only_files(tmp_path, corruption):
     import struct
 
     rows = np.random.default_rng(41).normal(size=(INITIAL_ROWS, DIMENSIONS)).astype(np.float32)
-    index = TieredQIndex(dimensions=DIMENSIONS, code_bits=3 * DIMENSIONS, mode="fast", max_scan_bits=4)
+    index = TieredQIndex(dimensions=DIMENSIONS, code_bits=3 * DIMENSIONS, mode="fast", max_scan_bits=4, fine_tiers=False)
     index.add(rows)
     path = tmp_path / "index.tq"
     index.save(str(path))
     data = bytearray(path.read_bytes())
     payload = struct.unpack_from("<Q", data, 32)[0]
-    assert struct.unpack_from("<III", data, payload) == (2, LOOKUP_KIND, 0)
-    padded = struct.unpack_from("<Q", data, payload + 12)[0]
-    if corruption in (3, 4):
-        struct.pack_into("<I", data, payload + 4, corruption)
-    elif corruption == "version":
-        struct.pack_into("<I", data, payload, 999)
-    elif corruption == "kind":
-        struct.pack_into("<I", data, payload + 4, 999)
-    elif corruption == "level_max":
-        struct.pack_into("<I", data, payload + 8, 255)
+    assert struct.unpack_from("<II", data, payload) == (FAST_PAYLOAD_VERSION, 0)
+    padded = struct.unpack_from("<Q", data, payload + 8)[0]
+    invalid_flags = {"unknown_flag": 0x8000, "external_fine": 8, "custom_split": 16, "implicit_centroid": 1}
+    if isinstance(corruption, int):
+        struct.pack_into("<I", data, payload, corruption)
+    elif corruption in invalid_flags:
+        struct.pack_into("<I", data, payload + 4, invalid_flags[corruption])
     elif corruption == "length":
-        struct.pack_into("<Q", data, payload + 12, padded + 1)
+        struct.pack_into("<Q", data, payload + 8, padded + 1)
     elif corruption == "nonfinite":
-        struct.pack_into("<H", data, payload + 20, 0x7E00)  # binary16 NaN
+        struct.pack_into("<H", data, payload + 16, 0x7E00)  # binary16 NaN
     elif corruption == "centroid":
-        data[payload + 36 + padded * 2 * np.dtype(np.float16).itemsize] = 255
+        data[payload + 32 + padded * 4] = 255
     else:
         data.append(0)
         struct.pack_into("<Q", data, 40, len(data) - payload)
     rewrite_payload_checksum(data)
     path.write_bytes(data)
-    message = "unsupported legacy packed/byte fast payload" if corruption in (3, 4) else None
+    if isinstance(corruption, int):
+        message = "unsupported fast payload version"
+    elif corruption == "implicit_centroid":
+        message = "unexpected implicit-centroid fast payload"
+    elif corruption in invalid_flags:
+        message = "invalid fast payload flags"
+    else:
+        message = {
+            "length": "invalid fast metadata length",
+            "nonfinite": "nonfinite fast metadata",
+            "centroid": "invalid fast centroid id",
+            "trailing": "trailing fast payload bytes",
+        }[corruption]
     with pytest.raises(RuntimeError, match=message):
         TieredQIndex.load(str(path))
-
-
-def foreign_fast_file(tmp_path):
-    """Create a valid representation that the local native fast kernel cannot consume."""
-    import platform
-    import struct
-
-    if platform.machine().lower() in ("arm64", "aarch64"):
-        pytest.skip("NEON consumes every persisted fast representation natively")
-    dimensions, rows = 8, 256
-    vectors = np.random.default_rng(59).normal(size=(rows, dimensions)).astype(np.float32)
-    index = TieredQIndex(dimensions, dimensions * 8, mode="fast", fine_tiers=False)
-    index.add(vectors)
-    path = tmp_path / "foreign.tq"
-    index.save(str(path))
-    data = bytearray(path.read_bytes())
-    payload = struct.unpack_from("<Q", data, 32)[0]
-    # Version 2 has two FP16 arrays, centroid IDs and signed int8 levels.
-    # Zero levels are valid in the ARM range on any host.
-    data[payload:] = struct.pack("<III", 2, 2, 127)
-    for length, item_size in ((rows, 2), (rows, 2), (rows, 1), (rows * dimensions, 1)):
-        data.extend(struct.pack("<Q", length))
-        data.extend(bytes(length * item_size))
-    struct.pack_into("<Q", data, 40, len(data) - payload)
-    rewrite_payload_checksum(data)
-    path.write_bytes(data)
-    return path, vectors
-
-
-def test_scalar_warning_once_on_load_and_not_on_search_or_append(tmp_path):
-    import warnings
-
-    path, vectors = foreign_fast_file(tmp_path)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        index = TieredQIndex.load(str(path))
-        assert index.uses_scalar_fast_scan
-        expected = index.search(vectors[:3])
-        assert_same(index.search(vectors[:3]), expected)
-        index.add(vectors[:1])
-        index.search(vectors[:3])
-    assert len(caught) == 1
-    assert caught[0].category is RuntimeWarning
-    assert "scalar scorer" in str(caught[0].message)
-    assert "Rebuild" in str(caught[0].message)
-
-
-def test_scalar_warning_obeys_warning_as_error(tmp_path):
-    import warnings
-
-    path, _ = foreign_fast_file(tmp_path)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", RuntimeWarning)
-        with pytest.raises(RuntimeWarning, match="scalar scorer"):
-            TieredQIndex.load(str(path))
 
 
 @pytest.mark.parametrize("mode", ["full", "fast"])
@@ -272,15 +227,3 @@ def test_native_and_exact_indexes_do_not_warn(tmp_path, mode):
         assert not loaded.uses_scalar_fast_scan
         loaded.search(vectors[:1])
     assert not caught
-
-
-def test_each_loaded_scalar_index_can_warn(tmp_path):
-    import warnings
-
-    path, _ = foreign_fast_file(tmp_path)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        first = TieredQIndex.load(str(path))
-        second = TieredQIndex.load(str(path))
-    assert first.uses_scalar_fast_scan and second.uses_scalar_fast_scan
-    assert len(caught) == 2

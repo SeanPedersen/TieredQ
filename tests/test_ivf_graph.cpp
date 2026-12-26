@@ -4,6 +4,7 @@
 // serialization round-trips bit for bit and rejects corruption; short results are padded; builds are deterministic
 // on both build paths; invalid configs and search widths are rejected.
 #include "portable_normal.h"
+#include "../src/tieredq_io.h"
 #include "tieredq/ivf_graph.h"
 #include "../src/ivf_graph_kernels.h"
 #include <algorithm>
@@ -320,6 +321,20 @@ void serialization_and_determinism() {
   const auto params = index.search_params(2.0);
   const auto a = run(index, query, params), b = run(loaded, query, params);
   require(a.ids == b.ids && a.scores == b.scores, "loaded index answers alike");
+  // The version follows the eight-byte magic. Refresh the checksum to reach the version check.
+  auto legacy = bytes;
+  const size_t body = legacy.size() - sizeof(uint64_t);
+  for (uint8_t version = 1; version <= 4; ++version) {
+    legacy.at(8) = version;
+    const auto hash = tieredq_detail::checksum(legacy.data(), body);
+    for (size_t i = 0; i < sizeof(hash); ++i) legacy[body + i] = uint8_t(hash >> (8 * i));
+    bool rejected = false;
+    try { (void)IVFGraphIndex::deserialize(legacy); }
+    catch (const std::runtime_error& e) {
+      rejected = std::string(e.what()).ends_with("unsupported format version");
+    }
+    require(rejected, "legacy IVFGraph version was not diagnosed");
+  }
   auto corrupt = bytes;
   corrupt[bytes.size() / 2] ^= 1;
   require(rejects([&] { IVFGraphIndex::deserialize(corrupt); }), "corruption rejected");
@@ -447,16 +462,16 @@ void tieredq_high_dim_and_serialization() {
     const auto fast = run(index, query, params);
     require_recall(recall(fast.ids, truth), 0.80, "tieredq high-dim recall@10");
 
-    // Serialization v3 round-trip, storage_bytes invariance, exact answer match, and corruption rejection.
+    // Serialization v5 round-trip, storage_bytes invariance, exact answer match, and corruption rejection.
     const auto bytes = index.serialize();
     const auto loaded = IVFGraphIndex::deserialize(bytes);
     require(loaded.serialize() == bytes && loaded.storage_bytes() == index.storage_bytes(),
-            "tieredq v3 round trip and storage_bytes");
+            "tieredq v5 round trip and storage_bytes");
     require(loaded.config().final_stage == IVFGraphFinal::tieredq &&
                 loaded.config().final_code_bits == 2 * dims && loaded.config().final_metric == metric,
-            "tieredq v3 config preserved");
+            "tieredq v5 config preserved");
     const auto reloaded = run(loaded, query, params);
-    require(reloaded.ids == fast.ids && reloaded.scores == fast.scores, "tieredq v3 loaded answers alike");
+    require(reloaded.ids == fast.ids && reloaded.scores == fast.scores, "tieredq v5 loaded answers alike");
     require(loaded.storage_bytes() == index.storage_bytes(), "tieredq storage_bytes stable after search");
     auto corrupt = bytes;
     corrupt[bytes.size() - 20] ^= 1;

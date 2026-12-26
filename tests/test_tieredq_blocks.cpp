@@ -20,8 +20,6 @@ void require(bool condition, const char* message) { if (!condition) throw std::r
 constexpr uint32_t dimensions = 64, centroids = 8;
 constexpr size_t training_rows = 512;
 constexpr size_t counts[] = {1, 17, 100, 256, 300, 513};
-// Candidate formats: levels (x86 / ARM ranges), nibble lookups (see tieredq_blocks.cpp).
-constexpr uint32_t candidate_formats[] = {63u << 8 | 1, 127u << 8 | 1, 2u};
 
 std::vector<float> normal_rows(size_t rows, uint32_t seed) {
   std::mt19937 random(seed); std::normal_distribution<float> normal;
@@ -227,12 +225,14 @@ void tieredq_blocks_tests() {
     if (bits_per_dim <= 4) config.max_scan_bits = 4;
     const auto codec = tq::TieredQ::train(config, training.data(), training_rows);
     const tq::TieredQFastBlocks native(codec);
-    bool rejected_legacy = false;
-    try { const tq::TieredQFastBlocks legacy(codec, 1u); }
-    catch (const std::runtime_error& e) {
-      rejected_legacy = std::string(e.what()).ends_with("does not fit this model");
+    for (uint32_t format : {0u, 1u, 63u << 8 | 1u, 127u << 8 | 1u}) {
+      bool rejected = false;
+      try { const tq::TieredQFastBlocks legacy(codec, format); }
+      catch (const std::runtime_error& e) {
+        rejected = std::string(e.what()).ends_with("unknown fast block format");
+      }
+      require(rejected, "retired block format was not diagnosed");
     }
-    require(rejected_legacy, "zero-range level format accepted");
     if (bits_per_dim == 6) {
       check_wide_blocks(codec, data, query);
       continue;
@@ -243,25 +243,10 @@ void tieredq_blocks_tests() {
     check_reset(codec, native, data, query);
     const tq::TieredQFastBlocks reopened(codec, native.format());
     require(reopened.format() == native.format() && reopened.block_bytes(300) == native.block_bytes(300), "persisted format reopens differently");
-    for (uint32_t format : candidate_formats) {
-      if (format == native.format()) continue;
-      try {
-        const tq::TieredQFastBlocks portable(codec, format);
-        check_format(codec, portable, data, query, false);
-        check_partial_blocks(codec, portable, data, query);
-        check_reset(codec, portable, data, query);
-      }
-      catch (const std::runtime_error& e) {
-        if (bits_per_dim == 1 || !std::string(e.what()).ends_with("identify this model's codes")) throw;
-      }
-    }
+    check_format(codec, reopened, data, query, false);
   }
   for (auto metric : {tq::TieredQMetric::inner_product, tq::TieredQMetric::cosine, tq::TieredQMetric::l2})
     check_block_ivf_parity(metric, training, data, query);
-  bool rejected = false;
-  try { tq::TieredQFastBlocks(tq::TieredQ::train({dimensions, dimensions, centroids}, training.data(), training_rows), 0); }
-  catch (const std::runtime_error&) { rejected = true; }
-  require(rejected, "unknown fast block format accepted");
   {
     auto config = tq::TieredQConfig::target_code_bits(dimensions, dimensions * 2);
     config.num_centroids = centroids; config.fine_tiers = false;

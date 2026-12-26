@@ -43,11 +43,17 @@ void persist(const std::string& path,const std::vector<uint8_t>& model,const std
 std::vector<uint8_t> read_bytes(const std::string& path) { std::ifstream in(path,std::ios::binary); return {std::istreambuf_iterator<char>(in),{}}; }
 // No PCA dependency: identity basis and a nonzero centroid.
 Bytes model(unsigned d,unsigned bits) {
-  Bytes out; for (auto value:{d,d*bits,1u,0u,2u,(d*bits+7)/8,(d*bits+7)/8+5u,1u,0u,d,bits,0u,0u}) out.u32(value);
+  Bytes out; for (auto value:{d,d*bits,1u,0u,TieredQ::model_format,(d*bits+7)/8,(d*bits+7)/8+5u,1u,0u,d,bits,0u,0u}) out.u32(value);
   std::vector<float> center(d,0),eye(size_t(d)*d,0),zero(d,0),sigma(d,1); center[0]=2;
   for (unsigned j=0;j<d;++j) eye[size_t(j)*d+j]=1;
   out.floats(center);
-  out.floats(eye); out.floats(zero); out.floats(sigma);
+  out.u64(eye.size());
+  for (float value:eye) {
+    const auto bits16=tieredq_detail::half_encode(value);
+    out.data.push_back(uint8_t(bits16));
+    out.data.push_back(uint8_t(bits16>>8));
+  }
+  out.floats(zero); out.floats(sigma);
   out.u32(9);
   for (unsigned b=0;b<=8;++b) { std::vector<float> levels(b ? 1u<<b : 0); for (size_t i=0;i<levels.size();++i) levels[i]=float(i)-float(levels.size()-1)/2; out.floats(levels); }
   return out;
@@ -562,9 +568,7 @@ void wide_dims_cap() {
   auto capped6=TieredQ::train(TieredQConfig{.dimensions=d,.code_bits=d*6,.num_centroids=4,.rotate_tiers=true,.max_scan_bits=7,.wide_dims=0},sample.data(),rows,42);
   for (const auto& tier:capped6.tiers()) require(tier.bits<=6,"wide_dims=0 must cap at 6 bits");
 }
-// Format-3 models store a binary16 basis. Rewriting it as a format-2 FP32 basis holding the same rounded
-// values must leave encoding, exact search and fast search unchanged, while each format round-trips.
-void binary16_basis_equivalence() {
+void binary16_basis_round_trip() {
   constexpr size_t d=40,rows=300,documents=513,k=10;
   std::mt19937 rng(11); std::normal_distribution<float> normal;
   std::vector<float> sample(rows*d),docs(documents*d),query(d);
@@ -578,27 +582,17 @@ void binary16_basis_equivalence() {
     require(u32(format_offset)==TieredQ::model_format,"trained models use the binary16 format");
     const size_t centroids_offset=tier_count_offset+4+u32(tier_count_offset)*5*4;
     const size_t basis_offset=centroids_offset+8+u64(centroids_offset)*4,basis_count=u64(basis_offset);
-    Bytes fp32; fp32.data.assign(bytes.begin(),bytes.begin()+basis_offset);
-    for (size_t i=0;i<4;++i) fp32.data[format_offset+i]=uint8_t(TieredQ::fp32_basis_model_format>>(8*i));
-    std::vector<float> rounded(basis_count);
-    for (size_t i=0;i<basis_count;++i)
-      rounded[i]=tieredq_detail::half_decode(uint16_t(bytes[basis_offset+8+2*i]|bytes[basis_offset+9+2*i]<<8));
-    fp32.floats(rounded);
-    fp32.data.insert(fp32.data.end(),bytes.begin()+basis_offset+8+2*basis_count,bytes.end());
-    const auto fp32_model=TieredQ::deserialize(fp32.data);
-    require(fp32_model.serialize()==fp32.data,"format-2 round trip");
-    require(TieredQ::deserialize(bytes).serialize()==bytes,"format-3 round trip");
-    // Rank panels pad the binary16 basis to whole 16-rank panels.
-    const size_t panel_halves=tieredq_detail::basis_panel_size(fp32_model.model_dimensions(),fp32_model.coded_dimensions());
-    require(TieredQ::deserialize(bytes).memory_bytes()+basis_count*4==fp32_model.memory_bytes()+panel_halves*2,"binary16 basis halves its memory");
-    require(half_model.encode(docs.data(),documents)==fp32_model.encode(docs.data(),documents),"binary16 basis changes encoding");
+    require(basis_count==half_model.model_dimensions()*half_model.coded_dimensions(),"binary16 basis shape");
+    const auto restored=TieredQ::deserialize(bytes);
+    require(restored.serialize()==bytes,"format-3 round trip");
+    require(half_model.encode(docs.data(),documents)==restored.encode(docs.data(),documents),"binary16 basis changes encoding");
     for (auto mode:{TieredQIndexMode::fast,TieredQIndexMode::full}) {
-      TieredQIndex half_index(half_model,mode),fp32_index(fp32_model,mode);
-      half_index.add(docs.data(),documents); fp32_index.add(docs.data(),documents);
-      for (const auto& [half_hits,fp32_hits]:{std::pair{half_index.search(query.data(),k),fp32_index.search(query.data(),k)},
-                                              std::pair{half_index.search_fast(query.data(),k),fp32_index.search_fast(query.data(),k)}})
+      TieredQIndex half_index(half_model,mode),restored_index(restored,mode);
+      half_index.add(docs.data(),documents); restored_index.add(docs.data(),documents);
+      for (const auto& [half_hits,restored_hits]:{std::pair{half_index.search(query.data(),k),restored_index.search(query.data(),k)},
+                                              std::pair{half_index.search_fast(query.data(),k),restored_index.search_fast(query.data(),k)}})
         for (size_t i=0;i<k;++i)
-          require(half_hits.at(i).id==fp32_hits.at(i).id && half_hits[i].score==fp32_hits[i].score,"binary16 basis changes search");
+          require(half_hits.at(i).id==restored_hits.at(i).id && half_hits[i].score==restored_hits[i].score,"binary16 basis changes search");
     }
   }
 }
@@ -607,7 +601,7 @@ void tieredq_model_tests(const std::string& prefix) {
   half_tests(); encoder_boundaries(); encoder_reductions(); grid_kernels(); parallel_covariance(); tieredq_encoder_tests();
   parity(prefix+".model",7,1); parity(prefix+".model",16,4); parity(prefix+".model",65,2);
   for (unsigned bits:{3u,5u,6u,7u,8u}) parity(prefix+".model",16,bits);
-  grouped_scan(); wide_dims_cap(); lazy_encoder(); binary16_basis_equivalence();
+  grouped_scan(); wide_dims_cap(); lazy_encoder(); binary16_basis_round_trip();
   parity(prefix+".model",3072,2); parity(prefix+".model",3072,4);
   std::vector<float> sample(128*16); std::mt19937 rng(7); std::normal_distribution<float> normal;
   for (auto& value:sample) value=normal(rng);
