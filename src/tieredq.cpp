@@ -469,8 +469,6 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
     active_sample.visit([&](auto value) { tieredq_detail::update_centroids_with(value,rows,d,ids.data(),centroids); });
     profile.mark("kmeans_update");
   } else {
-    // Mini-batch e-means (#45) replaces 20 Lloyd iterations: 2.5 passes over the sample reach the same recall@10.
-    constexpr double emeans_epochs=2.5;
     const auto source=[&](const uint32_t* positions,size_t count,float* out) {
       active_sample.visit([&](auto value) {
 #pragma omp parallel for schedule(static) if(count>=1024 && !omp_in_parallel())
@@ -478,7 +476,7 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
           for (int j=0;j<d;++j) out[i*size_t(d)+size_t(j)]=value(positions[i],size_t(j));
       });
     };
-    centroids=tieredq_detail::EmeansTrainer(source,rows,size_t(d),k,seed,emeans_epochs).train();
+    centroids=tieredq_detail::EmeansTrainer(source,rows,size_t(d),k,seed,tieredq_detail::codec_emeans_epochs).train();
     profile.mark("kmeans_train");
   }
   const bool spectral_stats=!std::getenv("TQ_REFERENCE_STATS");

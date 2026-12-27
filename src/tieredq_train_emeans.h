@@ -495,6 +495,10 @@ inline size_t emeans_probes(const TieredQCoarseTraining& training) {
   return training.emeans_probes ? training.emeans_probes : training.assignment_probes;
 }
 
+// Passes over the training sample for a codec's residual centroids and its split into manifolds: they reach the
+// recall@10 of 20 Lloyd iterations.
+constexpr double codec_emeans_epochs=2.5;
+
 // List training as TieredQCoarseTraining says: e-means (emeans_epochs > 0) or Lloyd iterations, each with exact or
 // restricted (assignment_supers > 0) assignment.
 inline CoarseQuantizer train_coarse(const float* sample,size_t rows,size_t dimensions,size_t lists,uint64_t seed,

@@ -21,6 +21,8 @@
 #include "tieredq_search.h"
 #include "tieredq_train_codebook.h"
 #include "tieredq_train_codebook_data.h"
+#include "tieredq_train_emeans.h"
+#include "tieredq_train_emeans.h"
 #include "tieredq_train_linalg.h"
 #include "training_rng.h"
 #include <algorithm>
@@ -667,7 +669,9 @@ TieredQ TieredQ::train_multi_manifold(TieredQConfig config, const float* sample,
       std::copy_n(coarse_src + size_t(picked[i]) * d, d, c_sample_buf.data() + i * d);
     c_sample = c_sample_buf.data();
   }
-  auto quant = tieredq_detail::train_coarse(c_sample, c_sample_n, d, target_m, seed ^ coarse_sample_salt, 20);
+  auto quant = CoarseQuantizer::from(
+      tieredq_detail::train_emeans(c_sample, c_sample_n, d, target_m, seed ^ coarse_sample_salt, tieredq_detail::codec_emeans_epochs),
+      target_m, d);
   std::vector<uint32_t> assign(rows);
   quant.assign(coarse_src, rows, assign.data());
 
