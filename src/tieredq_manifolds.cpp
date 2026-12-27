@@ -214,6 +214,7 @@ struct GateRows {
     std::vector<float> block(product(std::min(ids.size(), gate_block_rows), d));
     for (size_t first = 0; first < ids.size(); first += gate_block_rows) {
       const size_t count = std::min(gate_block_rows, ids.size() - first);
+#pragma omp parallel for schedule(static) if(!omp_in_parallel())
       for (size_t i = 0; i < count; ++i) {
         const uint32_t id = ids[first + i];
         const float* x = sample + size_t(sample_row[id]) * d;
@@ -233,9 +234,11 @@ struct GateRows {
     const int dim = int(d);
     const float one = 1.0f;
     const auto& linalg = tieredq_detail::TrainingLinalg::get();
+    const bool parallel = linalg.worker_blas(linalg.gemm, &sgemm_);
     for_each_block(ids, [&](const float* block, size_t count) {
       const int n = int(count);
-      linalg.syrk_f32(&lower, &normal, &dim, &n, &one, block, &dim, &one, result.scatter.data(), &dim);
+      if (parallel) linalg.accumulate_scatter(linalg.gemm, dim, n, one, block, result.scatter.data());
+      else linalg.syrk_f32(&lower, &normal, &dim, &n, &one, block, &dim, &one, result.scatter.data(), &dim);
       for (size_t i = 0; i < count; ++i)
         for (size_t j = 0; j < d; ++j) result.sum[j] += block[i * d + j];
     });
@@ -281,8 +284,13 @@ struct GateRows {
     for_each_block(held_out, [&](const float* block, size_t count) {
       const int n = int(count);
       const float one = 1.0f, zero = 0.0f;
-      linalg.gemm(&transposed, &normal, &dim, &n, &dim, &one, fitted.scatter.data(), &dim, block, &dim,
-                  &zero, projected.data(), &dim);
+      constexpr int slice_rows = 128;
+#pragma omp parallel for schedule(static) if(!omp_in_parallel())
+      for (int begin = 0; begin < n; begin += slice_rows) {
+        const int slice = std::min(slice_rows, n - begin);
+        linalg.gemm(&transposed, &normal, &dim, &slice, &dim, &one, fitted.scatter.data(), &dim,
+                    block + size_t(begin) * d, &dim, &zero, projected.data() + size_t(begin) * d, &dim);
+      }
       for (size_t i = 0; i < count; ++i)
         for (size_t j = 0; j < d; ++j) {
           const float v = projected[i * d + j] - offset[j];
@@ -322,6 +330,7 @@ double extra_serving_ram_bytes_per_row(const TieredQConfig& config, uint64_t n_e
 // candidates, then directly inverts the global held-out distortion curve to measure exact equivalent code bytes
 // saved per row vs exact extra serving RAM per row.
 uint32_t select_auto_manifolds(const float* sample, size_t rows, const TieredQConfig& config, uint64_t seed) {
+  tieredq_detail::StageProfile profile("tieredq_manifold_selection_profile");
   const uint64_t n_est = config.expected_rows ? config.expected_rows : uint64_t(rows);
   if (n_est < min_auto_rows || rows < 2 * min_rows_per_auto_manifold) return 1;
 
@@ -361,15 +370,19 @@ uint32_t select_auto_manifolds(const float* sample, size_t rows, const TieredQCo
     std::vector<float> subset(product(centroid_rows, d));
     const auto picked = rng.choice(all_fit.size(), centroid_rows);
     for (size_t i = 0; i < centroid_rows; ++i) copy_row(all_fit[size_t(picked[i])], subset.data() + i * d);
+    profile.mark("copy_subset");
     const auto quantizer = tieredq_detail::train_coarse(subset.data(), centroid_rows, d, k_shared, seed ^ gate_sample_salt, 10);
     centroids = quantizer.centroids();
+    profile.mark("coarse");
     for (size_t first = 0; first < gate_rows; first += centroid_rows) {
       const size_t count = std::min(centroid_rows, gate_rows - first);
+#pragma omp parallel for schedule(static)
       for (size_t i = 0; i < count; ++i) copy_row(first + i, subset.data() + i * d);
       quantizer.assign(subset.data(), count, centroid_of.data() + first);
     }
   }
 
+  profile.mark("assign_all");
   const GateRows gate{sample, d, normalize, centroids, centroid_of, sample_row};
   const auto& err = gate_distortion_table();
   const unsigned max_bits = gate_max_bits(config);
@@ -381,6 +394,7 @@ uint32_t select_auto_manifolds(const float* sample, size_t rows, const TieredQCo
     const tieredq_detail::BlasThreadCap cap(1);
     global_res = gate.fit_and_score(gate.moments(all_fit), all_held);
   }
+  profile.mark("global_fit");
   if (!global_res.ok) return 1;
   const auto global_curve = GlobalDistortionCurve::build(global_res.evals, global_res.held_energy, err,
                                                          config.code_bits, max_bits);
@@ -408,6 +422,7 @@ uint32_t select_auto_manifolds(const float* sample, size_t rows, const TieredQCo
       if (prev_net < 0.0 && est_dram > 4.0 * std::max(0.0, prev_saved) + 1.0) break;
     }
 
+    profile.mark("curve");
     const auto grouping = tieredq_detail::train_coarse(centroids.data(), k_shared, d, M,
                                                        seed ^ (gate_sample_salt + M), 15);
     std::vector<uint32_t> manifold_of(k_shared);
@@ -447,6 +462,7 @@ uint32_t select_auto_manifolds(const float* sample, size_t rows, const TieredQCo
         }
       }
     }
+    profile.mark("local_fits");
     if (failed || !scored_held) continue;
     if (scored_held < all_held.size()) local_dist *= double(all_held.size()) / double(scored_held);
 

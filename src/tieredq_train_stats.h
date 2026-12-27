@@ -1,5 +1,6 @@
 // Projected moments from PCA spectra or sampled residuals, including rounded-basis leakage into null directions.
 #pragma once
+#include <limits>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -60,17 +61,20 @@ inline bool needs_empirical_projection_stats(const std::vector<double>& eigenval
 // later can carry real energy there: their z then swamps the scale search and the fp16 factor overflows (#35).
 // Unobserved directions are assumed to vary at least as much as the least-varying observed one. A sample that varied
 // in no direction (one row, duplicates) only reveals its coordinates' magnitude, the centroids' mean square; an
-// all-zero sample reveals nothing, so the floor falls back to the coordinates of a unit-norm row.
+// all-zero sample reveals nothing, so the floor falls back to the coordinates of a unit-norm row. Energy below the
+// square of the smallest normal float counts as zero: e-means separates copies of a zero centroid by one subnormal step.
 inline void floor_unobserved_sigma(const std::vector<double>& eigenvalues,const std::vector<float>& centroids,
                                    std::vector<float>& sigma) {
+  constexpr double negligible_variance=double(std::numeric_limits<float>::min())*std::numeric_limits<float>::min();
   const size_t dimensions=eigenvalues.size();
   const auto observed=std::upper_bound(eigenvalues.begin(),eigenvalues.end(),rounding_variance(eigenvalues));
   double variance=observed==eigenvalues.end() ? 0 : *observed;
-  if (!(variance>0)) {
+  if (!(variance>negligible_variance)) {
+    variance=0;
     for (const float value:centroids) variance+=double(value)*value;
     variance/=double(centroids.size());
   }
-  if (!(variance>0)) variance=1.0/double(dimensions);
+  if (!(variance>negligible_variance)) variance=1.0/double(dimensions);
   const float floor=float(std::sqrt(variance));
   for (auto& value:sigma) value=std::max(value,floor);
 }

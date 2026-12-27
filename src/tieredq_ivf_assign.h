@@ -19,13 +19,37 @@
 
 namespace tq::tieredq_detail {
 // Exact nearest centroid per row (ties: lowest id) by FP32 sgemm over row chunks and centroid tiles: centroids
-// (lists x d, row-major) rank by row.c - half_norms[c], half_norms[c] = |c|^2 / 2.
+// (lists x d, row-major) rank by row.c - half_norms[c], half_norms[c] = |c|^2 / 2. Few lists are scored by an OpenMP
+// team with single-threaded BLAS, which also parallelizes the small batches of e-means and builds that limit BLAS to one
+// thread; many lists share one multi-threaded call's packed centroids instead.
 inline void nearest_centroids(const float* centroids,const float* half_norms,size_t lists,size_t dimensions,
                               const float* rows,size_t count,uint32_t* ids) {
-  constexpr size_t chunk_rows=4096,tile_lists=8192;
-  const BlasThreads threads;
+  constexpr size_t chunk_rows=4096,tile_lists=8192,worker_lists=512,worker_rows=128;
   const auto& linalg=TrainingLinalg::get();
   const int d=int(dimensions);
+  if (lists<=worker_lists && count>worker_rows && TrainingLinalg::worker_blas(linalg.gemm,&sgemm_)) {
+    const BlasThreads single_blas(1);
+#pragma omp parallel
+    {
+      std::vector<float> dots(product(worker_rows,lists));
+#pragma omp for schedule(dynamic)
+      for (size_t first=0;first<count;first+=worker_rows) {
+        const int n=int(std::min(worker_rows,count-first)),m=int(lists);
+        const float one=1,zero=0; const char transposed='T',normal='N';
+        linalg.gemm(&transposed,&normal,&m,&n,&d,&one,centroids,&d,rows+first*dimensions,&d,&zero,dots.data(),&m);
+        for (size_t r=0;r<size_t(n);++r) {
+          const float* score=dots.data()+r*lists;
+          float best=-std::numeric_limits<float>::infinity();
+          for (size_t j=0;j<lists;++j) {
+            const float closeness=score[j]-half_norms[j];
+            if (closeness>best) { best=closeness; ids[first+r]=uint32_t(j); }
+          }
+        }
+      }
+    }
+    return;
+  }
+  const BlasThreads threads;
   const size_t tile=std::min(tile_lists,lists);
   std::vector<float> dots(product(std::min(chunk_rows,count),tile)),best(std::min(chunk_rows,count));
   for (size_t first=0;first<count;first+=chunk_rows) {

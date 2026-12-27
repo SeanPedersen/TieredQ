@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "tieredq_blas_threads.h"
 #include "tieredq_profile.h"
 #include "tieredq_train_covariance.h"
 #if defined(__unix__) || defined(__APPLE__)
@@ -68,26 +69,44 @@ class TrainingLinalg {
     return result;
   }
 
-  // Each worker accumulates a disjoint lower-triangular tile with single-threaded BLAS.
-  template<class Fill> std::vector<double> covariance_parallel(int dimensions,size_t rows,Fill fill) const {
-    constexpr size_t chunk_rows=1024, tile_dimensions=128;
-    std::vector<double> result(size_t(dimensions)*dimensions,0),chunk(std::min(rows,chunk_rows)*dimensions);
-    const char normal='N',transpose='T'; const double alpha=1.0/double(rows-1),one=1;
+  // Adds alpha * sum x x^T of row-major rows to the lower triangle of result. Each worker owns disjoint tiles and
+  // calls single-threaded BLAS, so the OpenMP team is used even when BLAS is limited to one thread.
+  template<class Real,class Gemm> static void accumulate_scatter(Gemm gemm,int dimensions,int rows,Real alpha,
+                                                                 const Real* block,Real* result) {
+    constexpr size_t tile_dimensions=128;
+    const char normal='N',transpose='T'; const Real one=1;
     const size_t tiles=(size_t(dimensions)+tile_dimensions-1)/tile_dimensions;
+#pragma omp parallel for schedule(dynamic)
+    for (size_t task=0;task<tiles*tiles;++task) {
+      const size_t row=(task%tiles)*tile_dimensions,col=(task/tiles)*tile_dimensions;
+      if (row<col) continue;
+      const int height=int(std::min(tile_dimensions,size_t(dimensions)-row));
+      const int width=int(std::min(tile_dimensions,size_t(dimensions)-col));
+      gemm(&normal,&transpose,&height,&width,&rows,&alpha,block+row,&dimensions,block+col,&dimensions,
+           &one,result+col*size_t(dimensions)+row,&dimensions);
+    }
+  }
+  // Whether an OpenMP team of single-threaded BLAS calls may replace one multi-threaded call: the linked BLAS must be
+  // in use and limitable to one thread per worker.
+  template<class Gemm> static bool worker_blas(Gemm selected,Gemm linked) {
+    return selected==linked && BlasThreads::can_limit() && !omp_in_parallel() && omp_get_max_threads()>1;
+  }
+  template<class Real,class Gemm,class Fill>
+  static std::vector<Real> covariance_tiled(Gemm gemm,int dimensions,size_t rows,size_t chunk_rows,Fill fill) {
+    std::vector<Real> result(size_t(dimensions)*dimensions,0),chunk(std::min(rows,chunk_rows)*dimensions);
+    const Real alpha=Real(1)/Real(rows-1);
     for (size_t r0=0;r0<rows;r0+=chunk_rows) {
       const int n=int(std::min(chunk_rows,rows-r0));
       fill(r0,size_t(n),chunk.data());
-#pragma omp parallel for schedule(dynamic)
-      for (size_t task=0;task<tiles*tiles;++task) {
-        const size_t row=(task%tiles)*tile_dimensions,col=(task/tiles)*tile_dimensions;
-        if (row<col) continue;
-        const int height=int(std::min(tile_dimensions,size_t(dimensions)-row));
-        const int width=int(std::min(tile_dimensions,size_t(dimensions)-col));
-        covariance_gemm(&normal,&transpose,&height,&width,&n,&alpha,chunk.data()+row,&dimensions,
-                        chunk.data()+col,&dimensions,&one,result.data()+col*size_t(dimensions)+row,&dimensions);
-      }
+      accumulate_scatter(gemm,dimensions,n,alpha,chunk.data(),result.data());
     }
     return result;
+  }
+  template<class Fill> std::vector<double> covariance_parallel(int dimensions,size_t rows,Fill fill) const {
+    return covariance_tiled<double>(covariance_gemm,dimensions,rows,1024,fill);
+  }
+  template<class Fill> std::vector<float> covariance_parallel_f32(int dimensions,size_t rows,Fill fill) const {
+    return covariance_tiled<float>(gemm,dimensions,rows,4096,fill);
   }
 
   template<class Fill> std::vector<float> covariance_chunked_f32(int dimensions,size_t rows,Fill fill) const {

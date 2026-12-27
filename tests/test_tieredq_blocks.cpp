@@ -137,9 +137,17 @@ void check_block_ivf_parity(tq::TieredQMetric metric, const std::vector<float>& 
   require(error <= 0.02 * scale + 1e-2 * double(live), "mapped block scores drift from TieredQIVFIndex scores");
 }
 
+double mean_absolute_score(const tq::TieredQ& codec, const std::vector<float>& data, const std::vector<float>& query) {
+  const size_t count = data.size() / dimensions;
+  std::vector<float> scores(count);
+  codec.score(codec.encode(data.data(), count).data(), count, codec.query(query.data()), scores.data());
+  return std::accumulate(scores.begin(), scores.end(), 0.0, [](double sum, float score) { return sum + std::fabs(score); }) / double(count);
+}
+
 void check_format(const tq::TieredQ& codec, const tq::TieredQFastBlocks& blocks, const std::vector<float>& data,
                   const std::vector<float>& query, bool native) {
   const size_t stride = codec.bytes_per_vector();
+  const double typical_score = mean_absolute_score(codec, data, query);
   for (size_t count : counts) {
     const auto rows = codec.encode(data.data(), count);
     // Odd offset inside a larger buffer: blocks need no particular alignment.
@@ -173,9 +181,12 @@ void check_format(const tq::TieredQ& codec, const tq::TieredQFastBlocks& blocks,
     } else {
       std::vector<float> exact(count);
       codec.score(rows.data(), count, codec.query(query.data()), exact.data());
-      double error = 0, scale = 0;
-      for (size_t doc = 0; doc < count; ++doc) { error += std::fabs(scores[doc] - exact[doc]); scale += std::fabs(exact[doc]); }
-      require(error <= 0.05 * scale + 1e-3 * double(count), "block scores drift from exact codec scores");
+      double error = 0;
+      for (size_t doc = 0; doc < count; ++doc) error += std::fabs(scores[doc] - exact[doc]);
+      // The lookup's rounding error depends on the query, not on a document's own score, which may be near zero: the
+      // bound scales with the typical score, plus a deviation term for averages over few documents.
+      const double documents = double(count) + 2 * std::sqrt(double(count));
+      require(error <= 0.05 * typical_score * documents, "block scores drift from exact codec scores");
     }
   }
 }

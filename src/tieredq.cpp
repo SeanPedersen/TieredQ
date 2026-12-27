@@ -10,6 +10,7 @@
 #include "tieredq_scan_int8.h"
 #include "tieredq_blas_threads.h"
 #include "tieredq_train_linalg.h"
+#include "tieredq_train_emeans.h"
 #include "tieredq_train_kmeans.h"
 #include "tieredq_train_stats.h"
 #include "tieredq_train_residuals.h"
@@ -108,17 +109,16 @@ std::vector<float> half_norms(const std::vector<float>& centroids,size_t k,size_
   const auto exact=exact_half_norms(centroids,k,d);
   return {exact.begin(),exact.end()};
 }
-size_t nearest_centroids(const tieredq_detail::TrainingRows& x, size_t rows, size_t d, const std::vector<float>& centroids,
-                         size_t k, uint32_t* ids, bool track_changes = false) {
+void nearest_centroids(const tieredq_detail::TrainingRows& x, size_t rows, size_t d, const std::vector<float>& centroids,
+                         size_t k, uint32_t* ids) {
   const auto half = half_norms(centroids, k, d);
   const auto& linalg = tieredq_detail::TrainingLinalg::get();
-  size_t changed = 0;
   // Use single-threaded BLAS sgemm inside OpenMP workers for larger problems (faster than panel GEMM, zero oversubscription).
   if (linalg.gemm && k >= 16 && rows >= 256 && d >= 64) {
     constexpr size_t block_rows = 128;
     const size_t blocks = (rows + block_rows - 1) / block_rows;
     const tieredq_detail::BlasThreads single_blas(1);
-#pragma omp parallel if(blocks > 1 && !omp_in_parallel()) reduction(+:changed)
+#pragma omp parallel if(blocks > 1 && !omp_in_parallel())
     {
       std::vector<float> dots(std::min(rows, block_rows) * k), buffer;
 #pragma omp for schedule(dynamic)
@@ -130,28 +130,23 @@ size_t nearest_centroids(const tieredq_detail::TrainingRows& x, size_t rows, siz
         const float one = 1.0f, zero = 0.0f;
         linalg.gemm(&transposed, &normal, &ik, &in, &id, &one, centroids.data(), &id, rows_ptr, &id, &zero, dots.data(), &ik);
         for (size_t r = 0; r < n; ++r) {
-          const uint32_t next_id = argmin_centroid(dots.data() + r * k, half.data(), k);
-          if (track_changes && ids[r0 + r] != next_id) ++changed;
-          ids[r0 + r] = next_id;
+          ids[r0 + r] = argmin_centroid(dots.data() + r * k, half.data(), k);
         }
       }
     }
-    return changed;
+    return;
   }
   const auto panels = pack_panels(d, k, [&](size_t i, size_t c) { return centroids[c * d + i]; });
   const size_t width = panels.padded_columns(), blocks = (rows + BLOCK_ROWS - 1) / BLOCK_ROWS;
-#pragma omp parallel for schedule(dynamic) if(blocks > 1 && !omp_in_parallel()) reduction(+:changed)
+#pragma omp parallel for schedule(dynamic) if(blocks > 1 && !omp_in_parallel())
   for (size_t blk = 0; blk < blocks; ++blk) {
     const size_t r0 = blk * BLOCK_ROWS, n = std::min(BLOCK_ROWS, rows - r0);
     std::vector<float> dots(n * width), buffer;
     float_matrix(x.block(r0, n, buffer), n, d, panels, dots.data(), width);
     for (size_t r = 0; r < n; ++r) {
-      const uint32_t next_id = argmin_centroid(dots.data() + r * width, half.data(), k);
-      if (track_changes && ids[r0 + r] != next_id) ++changed;
-      ids[r0 + r] = next_id;
+      ids[r0 + r] = argmin_centroid(dots.data() + r * width, half.data(), k);
     }
   }
-  return changed;
 }
 // Rows per covariance chunk: a d x chunk f64 block (3 MiB at d = 1536) replaces a d x rows copy of the sample.
 constexpr size_t COVARIANCE_CHUNK_ROWS = 256;
@@ -452,7 +447,6 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   tieredq_detail::StageProfile profile;
   const auto& linalg=tieredq_detail::TrainingLinalg::get();
   TieredQ c; c.config_=config;
-  tieredq_detail::TrainingRng rng(seed); auto initial=rng.choice(rows,k);
   // Materialize scattered/normalized training rows once when within a bounded 256 MiB footprint so k-means and
   // covariance read contiguous rows instead of re-gathering on every iteration.
   constexpr size_t max_gathered_floats=64*1024*1024;
@@ -468,8 +462,6 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
     active_sample=tieredq_detail::TrainingRows{gathered.data(),size_t(d),nullptr,{}};
   }
   std::vector<float> centroids(product(k,d));
-  std::vector<float> buffer;
-  for (unsigned j=0;j<k;++j) std::copy_n(active_sample.block(initial[j],1,buffer),d,centroids.data()+size_t(j)*d);
   std::vector<uint32_t> ids(rows,UINT32_MAX);
   profile.mark("init");
   if (k==1) {
@@ -477,14 +469,17 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
     active_sample.visit([&](auto value) { tieredq_detail::update_centroids_with(value,rows,d,ids.data(),centroids); });
     profile.mark("kmeans_update");
   } else {
-    constexpr int kmeans_iterations=20;
-    for (int it=0;it<kmeans_iterations;++it) {
-      const size_t changed=nearest_centroids(active_sample,rows,d,centroids,k,ids.data(),it>0);
-      profile.mark("kmeans_assign");
-      if (it>0 && !changed) break;
-      active_sample.visit([&](auto value) { tieredq_detail::update_centroids_with(value,rows,d,ids.data(),centroids); });
-      profile.mark("kmeans_update");
-    }
+    // Mini-batch e-means (#45) replaces 20 Lloyd iterations: 2.5 passes over the sample reach the same recall@10.
+    constexpr double emeans_epochs=2.5;
+    const auto source=[&](const uint32_t* positions,size_t count,float* out) {
+      active_sample.visit([&](auto value) {
+#pragma omp parallel for schedule(static) if(count>=1024 && !omp_in_parallel())
+        for (size_t i=0;i<count;++i)
+          for (int j=0;j<d;++j) out[i*size_t(d)+size_t(j)]=value(positions[i],size_t(j));
+      });
+    };
+    centroids=tieredq_detail::EmeansTrainer(source,rows,size_t(d),k,seed,emeans_epochs).train();
+    profile.mark("kmeans_train");
   }
   const bool spectral_stats=!std::getenv("TQ_REFERENCE_STATS");
   bool use_parallel_fp64_pca=false;
@@ -500,7 +495,12 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
                           !std::getenv("TQ_TRAIN_DUMP") && !use_parallel_fp64_pca;
   std::vector<double> residual,mean,cov;
   std::vector<float> cov_f32;
-  if (k>1) nearest_centroids(active_sample,rows,d,centroids,k,ids.data());
+  if (k>1) {
+    nearest_centroids(active_sample,rows,d,centroids,k,ids.data());
+    // E-means sums in FP32. Exact FP64 means keep rounding noise out of the residuals of duplicate rows, where it would
+    // pass for observed variance.
+    active_sample.visit([&](auto value) { tieredq_detail::update_centroids_with(value,rows,d,ids.data(),centroids); });
+  }
   profile.mark("kmeans_assign");
   if (use_fp32_pca) {
     active_sample.visit([&](auto value) {
@@ -519,15 +519,17 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
       std::vector<float> mean_f32(d);
       for (int j=0;j<d;++j) mean_f32[j]=float(mean[j]);
       profile.mark("residual");
-      const tieredq_detail::BlasThreads blas_threads;
-      cov_f32=linalg.covariance_chunked_f32(d,rows,[&](size_t r0,size_t cn,float* out) {
+      const bool parallel_covariance=linalg.worker_blas(linalg.gemm,&sgemm_);
+      const tieredq_detail::BlasThreads blas_threads(parallel_covariance ? 1 : tieredq_detail::default_blas_threads());
+      const auto fill=[&](size_t r0,size_t cn,float* out) {
 #pragma omp parallel for schedule(static) if(!omp_in_parallel())
         for (size_t i=0;i<cn;++i) {
           const float* cen=centroids.data()+size_t(ids[r0+i])*size_t(d);
           float* dst=out+i*size_t(d);
           for (int j=0;j<d;++j) dst[j]=(value(r0+i,size_t(j))-cen[j])-mean_f32[j];
         }
-      });
+      };
+      cov_f32=parallel_covariance ? linalg.covariance_parallel_f32(d,rows,fill) : linalg.covariance_chunked_f32(d,rows,fill);
     });
   } else if (spectral_stats && linalg.syrk && linalg.small_covariance(d)) {
     auto centered=active_sample.visit([&](auto value) {

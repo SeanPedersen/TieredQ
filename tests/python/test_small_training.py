@@ -87,10 +87,12 @@ def test_added_rows_stay_searchable_after_rank_deficient_training():
     assert _recall_at(index, rows, queries, k) >= minimum_recall
 
 
+# 2,000 rows train enough e-means batches to split unused centroids, 32 do not always.
+@pytest.mark.parametrize("count", [32, 2000])
 @pytest.mark.parametrize("kind", ["zero", "duplicate", "low_rank"])
 @pytest.mark.parametrize("metric", ["ip", "cosine", "l2"])
-def test_add_after_degenerate_training(kind, metric):
-    dimensions, count = 64, 32
+def test_add_after_degenerate_training(kind, metric, count):
+    dimensions = 64
     rng = np.random.default_rng(42)
     rows = _degenerate_rows(rng, kind, count, dimensions)
     index = TieredQIndex(dimensions=dimensions, code_bits=4 * dimensions, metric=metric, fine_tiers=False)
