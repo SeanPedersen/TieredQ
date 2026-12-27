@@ -173,12 +173,37 @@ void chunked_fast_fine_add_test() {
   failed.add(data.data(),rows);
   require(hits(failed)==actual,"FastFine index does not recover after a failed chunked add");
 }
+// The compact row metadata is scaled per centroid from the first rows it receives, so a reloaded index must know which
+// centroids have none yet: rows appended to them then score as in the index that was never saved.
+void append_after_load_test() {
+  constexpr uint32_t dimensions=32,centroids=64;
+  constexpr size_t training_rows=512,first_rows=4,appended_rows=300,k=20;
+  std::mt19937 random(23);std::normal_distribution<float> normal;
+  std::vector<float> data(training_rows*dimensions);
+  for (auto& value:data) value=normal(random);
+  tq::TieredQConfig config=tq::TieredQConfig::target_code_bits(dimensions,dimensions);
+  config.num_centroids=centroids;config.fine_tiers=false;
+  tq::TieredQIndex index(tq::TieredQ::train(config,data.data(),training_rows));
+  index.add(data.data(),first_rows);
+  const auto path=std::filesystem::temp_directory_path()/("tieredq-append-after-load-"+std::to_string(getpid()));
+  index.save(path.string());
+  auto loaded=tq::TieredQIndex::load(path.string());
+  std::filesystem::remove(path);
+  for (auto* target:{&index,&loaded}) target->add(data.data()+first_rows*dimensions,appended_rows);
+  for (size_t query=0;query<first_rows;++query) {
+    const auto expected=index.search(data.data()+query*dimensions,k),actual=loaded.search(data.data()+query*dimensions,k);
+    require(std::equal(expected.begin(),expected.end(),actual.begin(),actual.end(),
+                       [](const auto& a,const auto& b) { return a.id==b.id && a.score==b.score; }),
+            "rows appended after a reload score differently");
+  }
+}
 } // namespace
 void tieredq_fast_mode_tests() {
   ownership_test(16);
   ownership_test(48);
   ownership_test(64);
   streamed_load_test();
+  append_after_load_test();
   for (uint32_t bits:{1u,4u,6u}) chunked_add_test(bits);
   chunked_fast_fine_add_test();
 }

@@ -144,7 +144,6 @@ template<class R> void read_fast_storage(R& reader,FastScanCache& cache,size_t c
     read_f32_array(reader,cache.c_lo.data(),k);
     read_f32_array(reader,cache.c_step.data(),k);
     for (size_t c=0;c<k;++c) if (cache.f_step[c]<0.0f || cache.c_step[c]<0.0f) bad("negative compact calibration step");
-    cache.cal_seen.assign(k,count ? uint8_t(1) : uint8_t(0));
     cache.factor={};cache.correction={};
     read_fast_bytes(reader,cache.factor_q,padded);
     read_fast_bytes(reader,cache.correction_q,padded);
@@ -164,6 +163,11 @@ template<class R> void read_fast_storage(R& reader,FastScanCache& cache,size_t c
     if (std::any_of(cache.centroid.begin(),cache.centroid.end(),[&](uint8_t id){return id>=centroids;})) bad("invalid fast centroid id");
   } else {
     cache.centroid={};
+  }
+  if (compact_meta) {
+    // The next append calibrates centroids without rows from scratch, as if the index had never been saved.
+    cache.cal_seen.assign(centroids,uint8_t(implicit_centroid && count));
+    if (!implicit_centroid) for (size_t doc=0;doc<count;++doc) cache.cal_seen[cache.centroid[doc]]=1;
   }
   read_fast_bytes(reader,cache.lookup->codes,product(product(cache.blocks,cache.lookup->pairs()),block_docs));
 }
