@@ -1,8 +1,8 @@
 # TieredQ: Variance-Aware Bit Allocation
 
-TieredQ is a vector quantization algorithm designed for high recall at low memory usage. It centers vectors, rotates them into a PCA basis, then greedily allocates 0–12 bits per principal component to minimize quantization error.
+TieredQ is a vector quantization algorithm for high recall at low memory usage. It centers vectors, rotates them into a PCA basis, then greedily allocates 0–12 bits per principal component to minimize quantization error.
 
-TieredQ matched or exceeded [RaBitQ](https://github.com/VectorDB-NTU/RaBitQ-Library) and [TurboQuant+](https://github.com/qdrant/qdrant/tree/222b2e44ab1c3f17e8246396ead6558e45041df7/lib/quantization/src/turboquant)’s recall@10 at 1, 2, and 4 bits/dim while using 34% less serving RAM and 36% less disk space on average. On DBpedia, TieredQ uses 34% less storage than 7-bit RaBitQ and 41% less than SQ8 (at matched recall@10 99.47%).
+At the same recall@10, TieredQ needs a median of 42% less RAM and disk space than [RaBitQ](https://github.com/VectorDB-NTU/RaBitQ-Library) and [TurboQuant+](https://github.com/qdrant/qdrant/tree/222b2e44ab1c3f17e8246396ead6558e45041df7/lib/quantization/src/turboquant) at 1, 2, and 4 bits/dim (8–64% across six datasets).
 
 Also includes highly optimized ANN indexes (IVFGraph) that beat [FAISS](https://github.com/facebookresearch/faiss) IVF-PQ+SQ8, [PiPNN](https://github.com/ParAlg/PiPNN) and [ScaNN](https://github.com/google-research/google-research/tree/master/scann) on both build time and QPS at equal recall.
 
@@ -12,16 +12,32 @@ Core TieredQ algorithm:
 3. Scalar quantization per dimension within the allocated bit budget
 
 - [Blog post](https://seanpedersen.github.io/posts/tieredq/)
-- [Benchmark report](docs/benchmark-report.md)
+- [Benchmark results](benchmark/results/matched-recall-20261227/README.md)
 - [C++ API contract](include/tieredq/tieredq.h): ownership, thread safety, row layout, persistence
 
-![Recall@10 versus index size in bits per original dimension for TieredQ, RaBitQ and Qdrant TQ+ on SIFT, GloVe, Landmark-Nomic, DBpedia-Gemini, DBpedia-OpenAI and MS MARCO](benchmark/results/recall-storage-20261226/recall-storage.png)
+![Recall@10 versus index size in bits per original dimension for TieredQ, RaBitQ and Qdrant TQ+ on SIFT, GloVe, Landmark-Nomic, DBpedia-Gemini, DBpedia-OpenAI and MS MARCO](benchmark/results/matched-recall-20261227/recall-storage.png)
 
-Means over three seeds; the dotted line marks 0.95 recall. [Data and method](benchmark/results/recall-storage-20261226/README.md)
+### RAM, speed and build time at matched recall
 
-### Build time at equal recall
+Each RaBitQ and Qdrant TQ+ configuration (1, 2 and 4 bits/dim) is compared with a TieredQ index at the same recall@10. TieredQ needed less RAM in all 36 comparisons. RAM saved at the reference's 1 / 2 / 4 bits:
 
-TieredQ's bit budget was tuned to match RaBitQ and Qdrant TQ+ Recall@10 targets at 1, 2, and 4 bits/dim, averaged over three seeds. TieredQ built faster than TQ+ in all 18 comparisons and faster than RaBitQ on five of six datasets at the 2-bit target and four of six at the 4-bit target. RaBitQ built faster on all six datasets at the 1-bit target. Build time includes training, encoding, and packing, measured with seed 0 and eight codec threads on an i9-7980XE. [`equal-recall.csv`](benchmark/results/issue4-current-20261105/equal-recall.csv) and [`all-timing.csv`](benchmark/results/issue4-current-20261105/all-timing.csv)
+| Dataset | vs RaBitQ | vs Qdrant TQ+ |
+| --- | ---: | ---: |
+| SIFT1M | 63 / 64 / 50% | 63 / 54 / 45% |
+| Landmark-Nomic-768 | 57 / 60 / 48% | 63 / 61 / 47% |
+| MS MARCO (Cohere) | 41 / 46 / 43% | 41 / 44 / 38% |
+| OpenAI-1536 | 38 / 42 / 37% | 43 / 41 / 31% |
+| Gemini-768 | 35 / 41 / 37% | 38 / 43 / 35% |
+| GloVe-200 | 34 / 32 / 25% | 23 / 15 / 8% |
+
+| Median at matched recall | vs RaBitQ | vs Qdrant TQ+ |
+| --- | ---: | ---: |
+| RAM and disk saved | 42% | 42% |
+| QPS, 1 thread, single queries | 0.62× (faster in 4/18) | 2.1× (faster in 18/18) |
+| QPS, 8 threads, batch 32 | 0.97× (faster in 9/18) | 2.6× (faster in 17/18) |
+| Build time | 2.3× as long (faster in 1/18) | 0.73× as long (faster in 12/18) |
+
+Measured on an 8-thread AMD EPYC 7B12 Colab VM (AVX2). [All results and method](benchmark/results/matched-recall-20261227/README.md)
 
 ## Install
 
@@ -204,7 +220,7 @@ index.search(queries, nq, /*k=*/10, /*effort=*/1.0, scores, ids);
 
 ## Benchmarks
 
-See [benchmark/README.md](benchmark/README.md) for reproducible CPU codec comparisons against RaBitQ on SIFT-1M, GloVe-200, and OpenAI-1536, and [docs/benchmark-report.md](docs/benchmark-report.md) for full results.
+See the [latest results against RaBitQ and Qdrant TQ+](benchmark/results/matched-recall-20261227/README.md) and [benchmark/README.md](benchmark/README.md) for the benchmark tools.
 
 ---
 

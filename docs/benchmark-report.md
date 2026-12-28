@@ -1,6 +1,9 @@
-# TieredQ vs RaBitQ and Qdrant TQ+: current-main benchmark
+# TieredQ vs RaBitQ and Qdrant TQ+: November 2026 benchmark
 
-Refreshed measurements for issue #4, library `c74b4e354b92d848a004e0f50199c3f7db7e0ca4`, six datasets, flat compressed top-10 search.
+> **Newer results:** [RAM, speed and build cost at matched recall, 2026-12-27](../benchmark/results/matched-recall-20261227/README.md) supersede this report's
+> comparisons with RaBitQ and Qdrant TQ+. The measurements below are from November 2026 and an older library.
+
+Measurements for issue #4, library `c74b4e354b92d848a004e0f50199c3f7db7e0ca4`, six datasets, flat compressed top-10 search.
 TieredQ uses its **default flat fast index, fine tiers enabled**, native L2 on SIFT and cosine elsewhere.
 Fine tiers refine compressed candidates when the allocation uses wide tiers, typically from around
 3 bits per original dimension; their preparation, scan and rescoring costs are included.

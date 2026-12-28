@@ -14,6 +14,7 @@ schedule after all memory reads, so one match yields both recalls (`companion_re
 """
 import argparse
 import csv
+import ctypes
 import gc
 import hashlib
 import json
@@ -61,8 +62,10 @@ def reset_peak():
     The kernel sets VmHWM to RSS at the reset, so the post-reset VmHWM is the baseline. Pages released
     between the reset and the status read (e.g. reclaim on a busy host) only lower RSS, so a few short
     retries look for a quiet read before falling back to the post-reset VmHWM.
+    Heap freed while preparing the inputs is returned first: an index reusing it would read too small.
     """
     gc.collect()
+    ctypes.CDLL(None).malloc_trim(0)
     for _ in range(RESET_ATTEMPTS):
         Path("/proc/self/clear_refs").write_text("5")
         rss, peak = memory_status()

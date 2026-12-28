@@ -1,0 +1,7 @@
+dataset,reference,reference_bits,reference_recall10,code_bits,tieredq_recall10
+sift,rabitq,1,0.2429,48,0.2511
+sift,qdrant,1,0.2685,48,0.2511
+sift,rabitq,2,0.5518,104,0.5528
+sift,qdrant,2,0.5605999999999999,112,0.5705999999999999
+sift,rabitq,4,0.8534,288,0.8524
+sift,qdrant,4,0.8525000000000001,288,0.8524
