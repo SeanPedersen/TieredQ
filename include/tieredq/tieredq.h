@@ -73,7 +73,7 @@ class AtomicSharedPtr {
 #endif
 };
 
-struct FastFine; class FastRowReader; class StageProfile; struct FastScanCache; struct FastQueryBasis; struct DecodeRows; struct DecodeScratch; struct EncoderData; class LazyEncoder;
+struct FastFine; class FastRowReader; class StageProfile; struct FastScanCache; struct FastQueryBasis; struct PackedQueryDecoder; struct DecodeRows; struct DecodeScratch; struct EncoderData; class LazyEncoder;
                            struct TrainingRows;
                            struct CoarseQuantizer; struct CoarseRouter; struct Writer; struct Reader; struct TieredQAccess; }
 enum class TieredQIndexMode { fast, full };
@@ -259,6 +259,7 @@ class TieredQ {
   std::vector<TieredQQuery> model_query_weights(const float* vectors, size_t rows) const;
   // Optional ranking-trained query projection. Stored codes are untouched and this is not serialized.
   // Query preparation scores them as <q, C'[id] + B' (scale * p + offset)> + <q, U'[id]> * corr.
+  // B' is kept in binary16. Preparation costs the same as the PCA projection when each U'[id] is a multiple of C'[id].
   // It pays off at low bit budgets (about 14–37 B/vector). Past about 70 B the shortlist is already ordered.
   // A model that scans a fine-tier prefix rejects it: the projection has to match the code the index scans.
   // Setting or clearing it is a mutation despite const: no query preparation may run concurrently.
@@ -344,14 +345,13 @@ class TieredQ {
   // Encoder-only state (fused panels, FP64 centroid projections), built on first encode().
   std::shared_ptr<tieredq_detail::LazyEncoder> encoder_;
   // Optional query projection. Not serialized. A copy shares the pointer until set_query_decoder replaces it.
-  mutable std::shared_ptr<const QueryDecoder> query_decoder_;
+  mutable std::shared_ptr<const tieredq_detail::PackedQueryDecoder> query_decoder_;
   mutable tieredq_detail::AtomicSharedPtr<std::vector<float>> gemm_basis_;  // query_weights_gemm cache (input-major d x m)
   const std::vector<float>& gemm_basis() const;
   // Building blocks for query_weights_gemm.
   std::vector<float> fuse_query_columns(std::vector<float> columns, size_t width) const;
   const float* query_lift_inputs(const float* vectors, size_t rows, std::vector<float>& inputs) const;
   static void gemm_rows(const float* a, size_t rows, size_t inner, const float* b, size_t width, float* out);
-  void project_query_tile_learned(const QueryDecoder& decoder, const float* vectors, size_t rows, TieredQQuery* out) const;
   void prepare_serving();
   tieredq_detail::EncoderData build_encoder() const;
   void encode_block(const float* rows, size_t count, uint8_t* out, float* corrections, tieredq_detail::StageProfile* profile = nullptr) const;

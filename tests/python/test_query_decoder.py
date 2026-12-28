@@ -83,3 +83,29 @@ def test_fine_tier_model_rejects_the_decoder():
     basis = np.zeros((32, 1), np.float32)
     with pytest.raises(RuntimeError, match="fine-tier prefix"):
         index.set_query_decoder(basis, basis, basis, np.zeros(1, np.float32), np.zeros(1, np.float32))
+
+
+def test_decoder_scores_agree_across_batching_and_correction_forms():
+    rows = _rows(600, 48, seed=3)
+    index = TieredQIndex(dimensions=48, code_bits=96, fine_tiers=False)
+    index.add(rows)
+    dimensions, coded, centroids = _shape(index)
+    rng = np.random.default_rng(4)
+    basis = np.linalg.qr(rng.standard_normal((dimensions, dimensions)))[0][:, :coded].astype(np.float32).copy()
+    centers = (0.1 * rng.standard_normal((centroids, dimensions))).astype(np.float32)
+    multiples = centers * rng.uniform(0.5, 2, (centroids, 1)).astype(np.float32)
+    nearly_multiples = multiples + (1e-5 * rng.standard_normal(centers.shape)).astype(np.float32)
+    scale, offset = np.full(coded, 1.1, np.float32), np.full(coded, 0.01, np.float32)
+
+    def scores(corr_dirs, queries):
+        index.set_query_decoder(basis, centers, corr_dirs, scale, offset)
+        found, ids = index.search(queries, k=len(rows))
+        by_id = np.empty_like(found)
+        np.put_along_axis(by_id, np.asarray(ids, np.int64), found, axis=1)
+        return by_id
+
+    queries = rows[:13]
+    batched = scores(multiples, queries)
+    single = np.concatenate([scores(multiples, queries[i : i + 1]) for i in range(len(queries))])
+    np.testing.assert_allclose(single, batched, atol=1e-5)
+    np.testing.assert_allclose(scores(nearly_multiples, queries), batched, atol=2e-3)
