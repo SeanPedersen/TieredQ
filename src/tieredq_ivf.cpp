@@ -726,7 +726,7 @@ void TieredQIVFIndex::search_rows(const float* queries,const TieredQQuery* weigh
         if (routed) probed=router_->probe_order(*coarse_,coarse_queries+row*coarse_dimensions(),probes,routing.super_probes);
         else {
           std::vector<float> codec_closeness;
-          const float* closeness=coarse_closeness.data()+row*lists();
+          const float* closeness=coarse_ ? coarse_closeness.data()+row*lists() : nullptr;
           if (!coarse_) {
             const auto& centroid=tieredq_detail::prepared_centroid_scores(prepared[row]);
             codec_closeness.resize(lists());
