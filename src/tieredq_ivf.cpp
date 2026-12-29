@@ -1,6 +1,7 @@
 // IVF list grouping at build, distance-ranked probing, and persistence. Lists come from the codec's centroids or
 // from a separately trained coarse quantizer (any list count). Every list is a contiguous, aligned range of one fast
 // representation, so list scans reuse the flat kernels.
+#include "tieredq_parallel.h"
 #include "tieredq/tieredq.h"
 #include "tieredq/tieredq_rows.h"
 #include "tieredq_fast_scan.h"
@@ -18,6 +19,7 @@
 #include <optional>
 #include <numeric>
 namespace tq {
+namespace {
 using tieredq_detail::bad;
 using tieredq_detail::product;
 using tieredq_detail::TopK;
@@ -25,7 +27,6 @@ using tieredq_detail::selection_block;
 using tieredq_detail::fast_list_alignment;
 using tieredq_detail::CoarseQuantizer;
 using tieredq_detail::CoarseRouter;
-namespace {
 constexpr uint32_t packed_payload_version=6,multi_manifold_payload_version=7;
 constexpr uint32_t padding_id=UINT32_MAX;
 // Scored documents per scan call at most; calls start on aligned list heads or chunk multiples, and chunk multiples are
@@ -245,8 +246,9 @@ void TieredQIVFIndex::build(const float* rows,size_t count) {
   if (count && !rows) bad("null vector data");
   const size_t d=codec().config().dimensions;
   build([rows,d](const uint32_t* ids,size_t n,float* out) {
-#pragma omp parallel for schedule(static) if(n>=256 && !omp_in_parallel())
-    for (size_t i=0;i<n;++i) std::copy_n(rows+size_t(ids[i])*d,d,out+i*d);
+    tieredq_detail::parallel_for(n, [&](size_t i) {
+      std::copy_n(rows+size_t(ids[i])*d,d,out+i*d);
+    }, n>=256 ? 0 : 1);
   },count);
 }
 
@@ -716,10 +718,9 @@ void TieredQIVFIndex::search_rows(const float* queries,const TieredQQuery* weigh
   const bool lookup_range=tieredq_detail::lookup_range_scan_supported(cache,scan_model.tiers(),pruning.prefix_tiers,
       pruning.confidence);
   tieredq_detail::with_fast_scan(cache,scan_model,model_queries,rows,[&](const auto& prepared,size_t,auto scan) {
-    const size_t workers=std::max<size_t>(1,std::min(rows,size_t(omp_get_max_threads())));
+    const size_t workers=std::max<size_t>(1,std::min(rows,tieredq_detail::max_threads()));
     std::exception_ptr failure; std::mutex failure_mutex;
-#pragma omp parallel for schedule(dynamic) num_threads(workers) if(workers>1 && !omp_in_parallel())
-    for (size_t row=0;row<rows;++row) {
+    tieredq_detail::parallel_for_dynamic(rows, 1, [&](size_t row) {
       try {
         std::vector<uint32_t> probed;
         if (routed) probed=router_->probe_order(*coarse_,coarse_queries+row*coarse_dimensions(),probes,routing.super_probes);
@@ -780,7 +781,7 @@ void TieredQIVFIndex::search_rows(const float* queries,const TieredQQuery* weigh
         std::lock_guard lock(failure_mutex);
         if (!failure) failure=std::current_exception();
       }
-    }
+    }, workers);
     if (failure) std::rethrow_exception(failure);
   },query_weights);
   if (pass || !fine) return;

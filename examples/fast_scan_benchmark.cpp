@@ -6,7 +6,6 @@
 #include <chrono>
 #include <fstream>
 #include <iostream>
-#include <omp.h>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -92,7 +91,7 @@ int main(int argc,char** argv) {
     const std::string mode=argc>4 ? argv[4] : "separate";
     const size_t first=argc>5 ? std::stoul(argv[5]) : default_query_start;
     if (!count || (mode!="separate" && mode!="alternating")) throw std::runtime_error("invalid count or timing mode");
-    omp_set_dynamic(0); omp_set_num_threads(1);
+    tq::set_num_threads(1);
     auto index=tq::TieredQIndex::load(argv[1]);
     if (index.size()<top_k) throw std::runtime_error("benchmark requires at least ten documents");
     const auto queries=read_rows<float>(argv[2],first,count,index.codec().config().dimensions);

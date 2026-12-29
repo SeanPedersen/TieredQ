@@ -6,7 +6,7 @@
 #include "tieredq_scan_query_x86.h"
 #include "tieredq_scan_lookup_avx512.h"
 #include <immintrin.h>
-#include <omp.h>
+#include "tieredq_parallel.h"
 
 namespace tq::tieredq_detail {
 __attribute__((target("avx512f,avx512bw")))
@@ -32,9 +32,9 @@ inline void scan_fast_avx512(const FastScanCache& cache, const FastScanQueryX86&
 inline void scan_fast_avx512_batch(const FastScanCache& cache,
     const std::vector<FastScanQueryX86>& queries,float* scores) {
   const size_t tile=fast_scan_query_tile_x86;
-#pragma omp parallel for schedule(static) if(queries.size()>tile && !omp_in_parallel())
-  for (size_t first=0;first<queries.size();first+=tile)
-    scan_fast_avx512_tile(cache,queries.data()+first,std::min(tile,queries.size()-first),
-        0,cache.count,scores+first*cache.count,cache.count);
+  tieredq_detail::parallel_for_chunks((queries.size() + tile - 1) / tile, [&](size_t chunk_begin, size_t chunk_end, size_t) {
+    for (size_t first = chunk_begin * tile; first < chunk_end * tile; first+=tile) scan_fast_avx512_tile(cache,queries.data()+first,std::min(tile,queries.size()-first),
+          0,cache.count,scores+first*cache.count,cache.count);
+  }, queries.size()>tile ? 0 : 1);
 }
 } // namespace tq::tieredq_detail

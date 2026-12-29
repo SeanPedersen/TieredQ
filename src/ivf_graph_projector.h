@@ -3,6 +3,7 @@
 // rows (float32 or float16). The streaming build re-projects the rows each stage needs instead of holding them
 // (ivf_graph_build.cpp).
 #pragma once
+#include "tieredq_parallel.h"
 #include "ivf_graph_state.h"
 #include "tieredq_layout.h"
 #include "tieredq_train_linalg.h"
@@ -18,12 +19,13 @@ class Projector {
   size_t slab_floats(size_t count) const { return count * state_.dimensions(); }
 
   // z (count x pca_dims) of input rows ids[i] (ids null: first + i); norm2 (nullable) receives |x - mean|^2.
-  // parallel: OpenMP centring with the caller's BLAS threads; otherwise serial (inside an OpenMP loop).
+  // parallel: thread pool centring with the caller's BLAS threads; otherwise serial (inside a thread pool loop).
   void project(size_t first, const uint32_t* ids, size_t count, float* slab, float* z, float* norm2,
                bool parallel) const {
     if (parallel) {
-#pragma omp parallel for schedule(static)
-      for (size_t i = 0; i < count; ++i) centre(ids ? size_t(ids[i]) : first + i, slab + i * dims(), norm2, i);
+      tieredq_detail::parallel_for(count, [&](size_t i) {
+        centre(ids ? size_t(ids[i]) : first + i, slab + i * dims(), norm2, i);
+      });
     } else {
       for (size_t i = 0; i < count; ++i) centre(ids ? size_t(ids[i]) : first + i, slab + i * dims(), norm2, i);
     }
@@ -37,12 +39,11 @@ class Projector {
   // outside2 = max(norm2 - |z|^2, 0), in place over norm2.
   void outside_energy(const float* z, size_t count, float* norm2) const {
     const size_t pca = state_.pca_dims;
-#pragma omp parallel for schedule(static)
-    for (size_t i = 0; i < count; ++i) {
+    tieredq_detail::parallel_for(count, [&](size_t i) {
       float inside = 0;
       for (size_t p = 0; p < pca; ++p) inside += z[i * pca + p] * z[i * pca + p];
       norm2[i] = std::max(norm2[i] - inside, 0.0f);
-    }
+    });
   }
 
  private:
@@ -79,8 +80,9 @@ class HeldProjections {
   void store(size_t first, size_t count, const float* z) {
     if (!half()) return;  // float32 rows are projected in place
     uint16_t* out = f16_.data() + first * pca_;
-#pragma omp parallel for schedule(static)
-    for (size_t i = 0; i < count * pca_; ++i) out[i] = tieredq_detail::half_encode(z[i]);
+    tieredq_detail::parallel_for(count * pca_, [&](size_t i) {
+      out[i] = tieredq_detail::half_encode(z[i]);
+    });
   }
   // Row r: a pointer into the float32 rows, or decoded into scratch (pca floats).
   const float* row(size_t r, float* scratch) const {

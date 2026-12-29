@@ -33,12 +33,13 @@
 #include <limits>
 #include <mutex>
 #include <numeric>
-#include <omp.h>
+#include "tieredq_parallel.h"
 #include <queue>
 #include <stdexcept>
 #include <utility>
 
 namespace tq {
+namespace {
 using tieredq_detail::bad;
 using tieredq_detail::CoarseQuantizer;
 using tieredq_detail::CoarseRouter;
@@ -47,8 +48,6 @@ using tieredq_detail::Layout;
 using tieredq_detail::product;
 using tieredq_detail::selection_block;
 using tieredq_detail::TopK;
-
-namespace {
 constexpr uint32_t ivf_multi_manifold_payload_version = 7;
 constexpr uint32_t padding_id = UINT32_MAX;
 constexpr size_t min_auto_rows = 32768;
@@ -73,9 +72,9 @@ size_t aligned_down(size_t value) { return value / fast_list_alignment * fast_li
 
 void normalize_rows_copy(const float* src, size_t count, size_t d, std::vector<float>& dst) {
   dst.resize(product(count, d));
-#pragma omp parallel for schedule(static) if(count >= 1024 && !omp_in_parallel())
-  for (size_t i = 0; i < count; ++i)
+  tieredq_detail::parallel_for(count, [&](size_t i) {
     tieredq_detail::normalize_row(src + i * d, d, dst.data() + i * d);
+  }, count >= 1024 ? 0 : 1);
 }
 
 void compute_half_norms(const std::vector<float>& centroids, size_t count, size_t d, std::vector<float>& out) {
@@ -216,8 +215,7 @@ struct GateRows {
     std::vector<float> block(product(std::min(ids.size(), gate_block_rows), d));
     for (size_t first = 0; first < ids.size(); first += gate_block_rows) {
       const size_t count = std::min(gate_block_rows, ids.size() - first);
-#pragma omp parallel for schedule(static) if(!omp_in_parallel())
-      for (size_t i = 0; i < count; ++i) {
+      tieredq_detail::parallel_for(count, [&](size_t i) {
         const uint32_t id = ids[first + i];
         const float* x = sample + size_t(sample_row[id]) * d;
         const float* c = centroids.data() + size_t(centroid_of[id]) * d;
@@ -225,7 +223,7 @@ struct GateRows {
         if (normalize) tieredq_detail::normalize_row(x, d, out);
         else std::copy_n(x, d, out);
         for (size_t j = 0; j < d; ++j) out[j] -= c[j];
-      }
+      });
       visit(block.data(), count);
     }
   }
@@ -236,7 +234,7 @@ struct GateRows {
     const int dim = int(d);
     const float one = 1.0f;
     const auto& linalg = tieredq_detail::TrainingLinalg::get();
-    const bool parallel = linalg.worker_blas(linalg.gemm, &sgemm_);
+    const bool parallel = linalg.supports_worker_blas();
     for_each_block(ids, [&](const float* block, size_t count) {
       const int n = int(count);
       if (parallel) linalg.accumulate_scatter(linalg.gemm, dim, n, one, block, result.scatter.data());
@@ -287,12 +285,13 @@ struct GateRows {
       const int n = int(count);
       const float one = 1.0f, zero = 0.0f;
       constexpr int slice_rows = 128;
-#pragma omp parallel for schedule(static) if(!omp_in_parallel())
-      for (int begin = 0; begin < n; begin += slice_rows) {
-        const int slice = std::min(slice_rows, n - begin);
-        linalg.gemm(&transposed, &normal, &dim, &slice, &dim, &one, fitted.scatter.data(), &dim,
-                    block + size_t(begin) * d, &dim, &zero, projected.data() + size_t(begin) * d, &dim);
-      }
+      tieredq_detail::parallel_for_chunks((n + slice_rows - 1) / slice_rows, [&](size_t chunk_begin, size_t chunk_end, size_t) {
+        for (int begin = int(chunk_begin * slice_rows); begin < int(chunk_end * slice_rows); begin += slice_rows) {
+          const int slice = std::min(slice_rows, n - begin);
+          linalg.gemm(&transposed, &normal, &dim, &slice, &dim, &one, fitted.scatter.data(), &dim,
+                      block + size_t(begin) * d, &dim, &zero, projected.data() + size_t(begin) * d, &dim);
+        }
+      });
       for (size_t i = 0; i < count; ++i)
         for (size_t j = 0; j < d; ++j) {
           const float v = projected[i * d + j] - offset[j];
@@ -378,8 +377,9 @@ uint32_t select_auto_manifolds(const float* sample, size_t rows, const TieredQCo
     profile.mark("coarse");
     for (size_t first = 0; first < gate_rows; first += centroid_rows) {
       const size_t count = std::min(centroid_rows, gate_rows - first);
-#pragma omp parallel for schedule(static)
-      for (size_t i = 0; i < count; ++i) copy_row(first + i, subset.data() + i * d);
+      tieredq_detail::parallel_for(count, [&](size_t i) {
+        copy_row(first + i, subset.data() + i * d);
+      });
       quantizer.assign(subset.data(), count, centroid_of.data() + first);
     }
   }
@@ -438,31 +438,31 @@ uint32_t select_auto_manifolds(const float* sample, size_t rows, const TieredQCo
     size_t scored_held = 0;
     std::vector<size_t> coded_locals(M, global_curve.coded_at_budget);
     bool failed = false;
+    std::mutex gate_mutex;
 
-    const size_t workers = std::max<size_t>(1, std::min<size_t>({size_t(M), size_t(omp_get_max_threads()), ram_cap_workers}));
+    const size_t workers = std::max<size_t>(1, std::min<size_t>({size_t(M), tieredq_detail::max_threads(), ram_cap_workers}));
     {
       const tieredq_detail::BlasThreads single_blas(1);
-#pragma omp parallel for schedule(dynamic) num_threads(workers) if(workers > 1 && !omp_in_parallel())
-      for (int mi = 0; mi < int(M); ++mi) {
+      tieredq_detail::parallel_for_dynamic(int(M), 1, [&](int mi) {
         const tieredq_detail::BlasThreadCap cap(1);
         const auto& fit = fit_ids[size_t(mi)];
         const auto& held = held_ids[size_t(mi)];
-        if (fit.size() < 2 || held.empty()) continue;
+        if (fit.size() < 2 || held.empty()) return;
         const auto res = gate.fit_and_score(gate.moments(fit), held);
         if (!res.ok) {
-#pragma omp critical(tieredq_manifold_gate)
+          std::lock_guard<std::mutex> lock(gate_mutex);
           failed = true;
-          continue;
+          return;
         }
         const auto [dist_m, coded_m] = local_held_out_distortion(res.evals, res.held_energy, err,
                                                                  config.code_bits, max_bits);
-#pragma omp critical(tieredq_manifold_gate)
         {
+          std::lock_guard<std::mutex> lock(gate_mutex);
           local_dist += dist_m;
           scored_held += held.size();
           coded_locals[size_t(mi)] = coded_m;
         }
-      }
+      }, workers);
     }
     profile.mark("local_fits");
     if (failed || !scored_held) continue;
@@ -704,13 +704,14 @@ TieredQ TieredQ::train_multi_manifold(TieredQConfig config, const float* sample,
   std::exception_ptr failure;
   std::mutex failure_mutex;
 
-  const size_t workers = std::max<size_t>(1, std::min<size_t>(active, size_t(omp_get_max_threads())));
+  const size_t workers = std::max<size_t>(1, std::min<size_t>(active, tieredq_detail::max_threads()));
   const tieredq_detail::BlasThreads single_blas(1);
-#pragma omp parallel num_threads(workers) if(workers > 1 && !omp_in_parallel())
-  {
+  std::atomic<size_t> next{0};
+  tieredq_detail::parallel_workers(tieredq_detail::choose_workers(active, workers), [&](size_t) {
     const tieredq_detail::BlasThreadCap cap(1);
-#pragma omp for schedule(dynamic)
-    for (ptrdiff_t mi = 0; mi < ptrdiff_t(active); ++mi) {
+    while (true) {
+      const size_t mi = next.fetch_add(1, std::memory_order_relaxed);
+      if (mi >= active) break;
       const size_t m = size_t(mi);
       try {
         const auto& ids = members[m];
@@ -727,9 +728,9 @@ TieredQ TieredQ::train_multi_manifold(TieredQConfig config, const float* sample,
       } catch (...) {
         std::lock_guard lock(failure_mutex);
         if (!failure) failure = std::current_exception();
-      }
     }
-  }
+    }
+  });
   if (failure) std::rethrow_exception(failure);
 
   std::vector<TieredQ> subcodecs;
@@ -782,8 +783,7 @@ void TieredQ::assign_manifolds(const float* rows, size_t count, uint32_t* out) c
   const size_t d = config_.dimensions;
   const size_t active = manifolds_.size();
   const bool is_cos = (config_.metric == TieredQMetric::cosine);
-#pragma omp parallel for schedule(static) if(count >= 1024 && !omp_in_parallel())
-  for (size_t i = 0; i < count; ++i) {
+  tieredq_detail::parallel_for(count, [&](size_t i) {
     const float* row = rows + i * d;
     std::vector<float> norm_buf;
     const float* x = row;
@@ -800,7 +800,7 @@ void TieredQ::assign_manifolds(const float* rows, size_t count, uint32_t* out) c
       if (score > best_score) { best_score = score; best_m = uint32_t(m); }
     }
     out[i] = best_m;
-  }
+  }, count >= 1024 ? 0 : 1);
 }
 
 void TieredQ::encode_multi_manifold(const float* rows, size_t count, uint8_t* out, float* corrections) const {
@@ -1056,18 +1056,19 @@ void TieredQIVFIndex::build_multi_manifold(const RowLoader& rows, size_t count,
     }
   }
 
-  // Build each manifold's contiguous fast-scan TieredQIndex in parallel (BlasThreads(1) outside OpenMP).
+  // Build each manifold's contiguous fast-scan TieredQIndex in parallel (BlasThreads(1) outside thread pool).
   std::vector<std::unique_ptr<TieredQIndex>> built_docs(active);
   std::mutex loader_mutex, failure_mutex;
   std::exception_ptr failure;
-  const size_t workers = std::max<size_t>(1, std::min<size_t>(active, size_t(omp_get_max_threads())));
+  const size_t workers = std::max<size_t>(1, std::min<size_t>(active, tieredq_detail::max_threads()));
   const tieredq_detail::BlasThreads single_blas(1);
 
-#pragma omp parallel num_threads(workers) if(workers > 1 && !omp_in_parallel())
-  {
+  std::atomic<size_t> next{0};
+  tieredq_detail::parallel_workers(tieredq_detail::choose_workers(active, workers), [&](size_t) {
     const tieredq_detail::BlasThreadCap cap(1);
-#pragma omp for schedule(dynamic)
-    for (ptrdiff_t mi = 0; mi < ptrdiff_t(active); ++mi) {
+    while (true) {
+      const size_t mi = next.fetch_add(1, std::memory_order_relaxed);
+      if (mi >= active) break;
       const size_t m = size_t(mi);
       try {
         TieredQ sub = model.manifold(m);
@@ -1182,9 +1183,9 @@ void TieredQIVFIndex::build_multi_manifold(const RowLoader& rows, size_t count,
       } catch (...) {
         std::lock_guard lock(failure_mutex);
         if (!failure) failure = std::current_exception();
-      }
     }
-  }
+    }
+  });
   if (failure) std::rethrow_exception(failure);
 
   manifold_docs_.clear();
@@ -1305,12 +1306,11 @@ void TieredQIVFIndex::search_rows_multi_manifold(const float* queries, size_t ro
     coarse_->closeness(c_q, rows, coarse_closeness.data());
   }
 
-  const size_t workers = std::max<size_t>(1, std::min<size_t>(rows, size_t(omp_get_max_threads())));
+  const size_t workers = std::max<size_t>(1, std::min<size_t>(rows, tieredq_detail::max_threads()));
   std::exception_ptr failure;
   std::mutex failure_mutex;
 
-#pragma omp parallel for schedule(dynamic) num_threads(workers) if(workers > 1 && !omp_in_parallel())
-  for (size_t row = 0; row < rows; ++row) {
+  tieredq_detail::parallel_for_dynamic(rows, 1, [&](size_t row) {
     try {
       const float* q_raw = queries + row * d;
       const float* q_metric = q_metric_all + row * d;
@@ -1419,7 +1419,7 @@ void TieredQIVFIndex::search_rows_multi_manifold(const float* queries, size_t ro
               if (state.fine) saved[state.manifold] = std::move(state.fine_weights);
           }
           (*pass)[row]=std::move(pool);
-          continue;
+          return;
         }
         if (any_fine && !external_fine_) {
           for (const auto& state:prepared) {
@@ -1451,7 +1451,7 @@ void TieredQIVFIndex::search_rows_multi_manifold(const float* queries, size_t ro
       std::lock_guard lock(failure_mutex);
       if (!failure) failure = std::current_exception();
     }
-  }
+  }, workers);
   if (failure) std::rethrow_exception(failure);
 }
 

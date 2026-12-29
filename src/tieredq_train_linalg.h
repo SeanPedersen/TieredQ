@@ -1,41 +1,28 @@
-// Training's BLAS/LAPACK routines: the linked ones, or a backend loaded at run time from TIEREDQ_BLAS.
+// Linear algebra dispatch shared across training, metric lifting, and query GEMMs.
+// Backed entirely by TieredQ's native C++20 SIMD GEMM/SYRK and LAPACK decompositions (tieredq_linalg_native.h).
 #pragma once
 #include <algorithm>
-#include <cstdlib>
-#include <stdexcept>
-#include <string>
 #include <vector>
 #include "tieredq_blas_threads.h"
+#include "tieredq_linalg_native.h"
+#include "tieredq_parallel.h"
 #include "tieredq_profile.h"
 #include "tieredq_train_covariance.h"
-#if defined(__unix__) || defined(__APPLE__)
-#include <dlfcn.h>
-#endif
-
-extern "C" {
-void dgemm_(const char*,const char*,const int*,const int*,const int*,const double*,const double*,const int*,const double*,
-            const int*,const double*,double*,const int*);
-void dsyevd_(const char*,const char*,const int*,double*,const int*,double*,double*,const int*,int*,const int*,int*);
-void ssyevd_(const char*,const char*,const int*,float*,const int*,float*,float*,const int*,int*,const int*,int*);
-void dgeqrf_(const int*,const int*,double*,const int*,double*,double*,const int*,int*);
-void dorgqr_(const int*,const int*,const int*,double*,const int*,const double*,double*,const int*,int*);
-void dsyrk_(const char*,const char*,const int*,const int*,const double*,const double*,const int*,const double*,double*,const int*);
-void ssyrk_(const char*,const char*,const int*,const int*,const float*,const float*,const int*,const float*,float*,const int*);
-void sgemm_(const char*,const char*,const int*,const int*,const int*,const float*,const float*,const int*,const float*,
-            const int*,const float*,float*,const int*);
-}
 
 namespace tq::tieredq_detail {
 class TrainingLinalg {
  public:
-  decltype(&dsyevd_) eigen=&dsyevd_;
-  decltype(&ssyevd_) eigen_f32=&ssyevd_;
-  decltype(&dgeqrf_) qr=&dgeqrf_;
-  decltype(&dorgqr_) generate_q=&dorgqr_;
-  decltype(&dsyrk_) syrk=&dsyrk_;
-  decltype(&ssyrk_) syrk_f32=&ssyrk_;
-  decltype(&sgemm_) gemm=&sgemm_;
-  decltype(&dgemm_) covariance_gemm=&dgemm_;
+  decltype(&native_dsyevd) eigen=&native_dsyevd;
+  decltype(&native_ssyevd) eigen_f32=&native_ssyevd;
+  decltype(&native_dsyevr) eigen_range=&native_dsyevr;
+  decltype(&native_dgeqrf) qr=&native_dgeqrf;
+  decltype(&native_dorgqr) generate_q=&native_dorgqr;
+  decltype(&native_dsyrk) syrk=&native_dsyrk;
+  decltype(&native_ssyrk) syrk_f32=&native_ssyrk;
+  decltype(&native_sgemm) gemm=&native_sgemm;
+  decltype(&native_dgemm) covariance_gemm=&native_dgemm;
+  decltype(&native_dpotrf) cholesky=&native_dpotrf;
+  decltype(&native_dtrtri) tri_inverse=&native_dtrtri;
 
   std::vector<double> covariance(const std::vector<double>& residual,const std::vector<double>& mean,
                                  int dimensions,int rows,StageProfile& profile) const {
@@ -55,8 +42,7 @@ class TrainingLinalg {
     return false;
 #endif
   }
-  // syrk accumulated over row chunks: fill(r0, n, out) writes centered rows [r0, r0 + n) row-major, so no rows x d
-  // copy of the sample exists.
+
   template<class Fill> std::vector<double> covariance_chunked(int dimensions,size_t rows,Fill fill) const {
     constexpr size_t chunk_rows=1024;
     std::vector<double> result(size_t(dimensions)*dimensions,0),chunk(std::min(rows,chunk_rows)*dimensions);
@@ -70,27 +56,25 @@ class TrainingLinalg {
   }
 
   // Adds alpha * sum x x^T of row-major rows to the lower triangle of result. Each worker owns disjoint tiles and
-  // calls single-threaded BLAS, so the OpenMP team is used even when BLAS is limited to one thread.
+  // calls single-threaded GEMM inside the thread pool.
   template<class Real,class Gemm> static void accumulate_scatter(Gemm gemm,int dimensions,int rows,Real alpha,
                                                                  const Real* block,Real* result) {
     constexpr size_t tile_dimensions=128;
     const char normal='N',transpose='T'; const Real one=1;
     const size_t tiles=(size_t(dimensions)+tile_dimensions-1)/tile_dimensions;
-#pragma omp parallel for schedule(dynamic)
-    for (size_t task=0;task<tiles*tiles;++task) {
+    tieredq_detail::parallel_for_dynamic(tiles*tiles, 1, [&](size_t task) {
       const size_t row=(task%tiles)*tile_dimensions,col=(task/tiles)*tile_dimensions;
-      if (row<col) continue;
+      if (row<col) return;
       const int height=int(std::min(tile_dimensions,size_t(dimensions)-row));
       const int width=int(std::min(tile_dimensions,size_t(dimensions)-col));
       gemm(&normal,&transpose,&height,&width,&rows,&alpha,block+row,&dimensions,block+col,&dimensions,
            &one,result+col*size_t(dimensions)+row,&dimensions);
-    }
+    });
   }
-  // Whether an OpenMP team of single-threaded BLAS calls may replace one multi-threaded call: the linked BLAS must be
-  // in use and limitable to one thread per worker.
-  template<class Gemm> static bool worker_blas(Gemm selected,Gemm linked) {
-    return selected==linked && BlasThreads::can_limit() && !omp_in_parallel() && omp_get_max_threads()>1;
-  }
+
+  bool supports_worker_blas() const { return !in_parallel() && max_threads()>1; }
+  bool supports_worker_dgemm() const { return !in_parallel() && max_threads()>1; }
+
   template<class Real,class Gemm,class Fill>
   static std::vector<Real> covariance_tiled(Gemm gemm,int dimensions,size_t rows,size_t chunk_rows,Fill fill) {
     std::vector<Real> result(size_t(dimensions)*dimensions,0),chunk(std::min(rows,chunk_rows)*dimensions);
@@ -133,53 +117,8 @@ class TrainingLinalg {
   }
 
   static const TrainingLinalg& get() {
-    static const TrainingLinalg selected=load();
-    return selected;
+    static const TrainingLinalg instance{};
+    return instance;
   }
-
- private:
-  static TrainingLinalg load() {
-    TrainingLinalg result;
-    const char* path=std::getenv("TIEREDQ_BLAS");
-    if (!path || !*path) return result;
-    const char* stage=std::getenv("TIEREDQ_BLAS_STAGE");
-    const std::string selection=stage ? stage : "all";
-    if (selection!="all" && selection!="covariance" && selection!="eigen" && selection!="qr" && selection!="gemm")
-      throw std::runtime_error("TieredQ: BLAS stage must be all, covariance, eigen, qr or gemm");
-#if defined(__unix__) || defined(__APPLE__)
-    int flags=RTLD_NOW|RTLD_LOCAL;
-#ifdef RTLD_DEEPBIND
-    flags|=RTLD_DEEPBIND;
-#endif
-    // The backend must use LP64 Fortran integers. Keep it loaded for the cached function pointers.
-    void* handle=dlopen(path,flags);
-    if (!handle) throw std::runtime_error(std::string("TieredQ: cannot load BLAS: ")+dlerror());
-    try {
-      result.eigen=symbol<decltype(result.eigen)>(handle,"dsyevd_");
-      result.eigen_f32=symbol<decltype(result.eigen_f32)>(handle,"ssyevd_");
-      result.qr=symbol<decltype(result.qr)>(handle,"dgeqrf_");
-      result.generate_q=symbol<decltype(result.generate_q)>(handle,"dorgqr_");
-      result.syrk=symbol<decltype(result.syrk)>(handle,"dsyrk_");
-      result.syrk_f32=symbol<decltype(result.syrk_f32)>(handle,"ssyrk_");
-      result.gemm=symbol<decltype(result.gemm)>(handle,"sgemm_");
-      result.covariance_gemm=reinterpret_cast<decltype(result.covariance_gemm)>(dlsym(handle,"dgemm_"));
-    } catch (...) { dlclose(handle); throw; }
-    if (selection=="all") return result;
-    if (selection!="covariance") { result.syrk=&dsyrk_; result.syrk_f32=&ssyrk_; result.covariance_gemm=&dgemm_; }
-    if (selection!="eigen") { result.eigen=&dsyevd_; result.eigen_f32=&ssyevd_; }
-    if (selection!="qr") { result.qr=&dgeqrf_; result.generate_q=&dorgqr_; }
-    if (selection!="gemm") result.gemm=&sgemm_;
-    return result;
-#else
-    throw std::runtime_error("TieredQ: dynamic BLAS is unavailable on this platform");
-#endif
-  }
-#if defined(__unix__) || defined(__APPLE__)
-  template<class Function> static Function symbol(void* handle,const char* name) {
-    auto value=reinterpret_cast<Function>(dlsym(handle,name));
-    if (!value) throw std::runtime_error(std::string("TieredQ: BLAS is missing ")+name);
-    return value;
-  }
-#endif
 };
 } // namespace tq::tieredq_detail

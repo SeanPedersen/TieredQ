@@ -1,10 +1,10 @@
 # TieredQ Rust codec bindings
 
-These bindings expose the native TieredQ inner-product codec. They currently
-support Linux with a C++20 GCC toolchain, OpenMP, and OpenBLAS with LAPACK.
-The crate compiles the codec source from this repository; it is not published
-to crates.io. Add a Git dependency pinned to a TieredQ commit, or use a local
-path to `bindings/rust`.
+These bindings expose the native TieredQ inner-product codec. They compile the
+self-contained C++20 codec source directly from this repository with zero
+external C/Fortran dependencies (no OpenBLAS, LAPACK, or OpenMP required).
+The crate is not published to crates.io. Add a Git dependency pinned to a
+TieredQ commit, or use a local path to `bindings/rust`.
 
 ```rust
 use tieredq::Codec;
@@ -22,10 +22,10 @@ let scores = restored.score(&vectors[..8], &encoded)?; // one query, 32 scores
 
 Inputs are contiguous row-major `f32` slices. Codes are contiguous rows of
 `bytes_per_vector()` bytes, including codec metadata. Score output is query-major.
-A codec owns native state; load separate models on separate threads. C++ and
-OpenBLAS may use their own threads; set `OMP_NUM_THREADS` and
-`OPENBLAS_NUM_THREADS` to control nested parallelism.
+A codec owns native state; load separate models on separate threads. C++ may
+use TieredQ's worker pool; set `TIEREDQ_NUM_THREADS` (or `OMP_NUM_THREADS`) to
+control nested parallelism.
 
 ```sh
-OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 cargo test --manifest-path bindings/rust/Cargo.toml
+TIEREDQ_NUM_THREADS=1 cargo test --manifest-path bindings/rust/Cargo.toml
 ```

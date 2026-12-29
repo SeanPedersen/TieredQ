@@ -7,7 +7,7 @@
 #include <limits>
 #include <mutex>
 #include <numeric>
-#include <omp.h>
+#include "tieredq_parallel.h"
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #endif
@@ -75,34 +75,32 @@ auto prepare_search_queries(const float* queries,size_t rows,size_t dimensions,P
   std::vector<Prepared> prepared(rows);
   if (!rows) return prepared;
   std::exception_ptr failure; std::mutex failure_mutex;
-#pragma omp parallel for schedule(static) num_threads(std::min(rows,size_t(omp_get_max_threads()))) if(rows>1 && !omp_in_parallel())
-  for (size_t row=0;row<rows;++row) {
+  tieredq_detail::parallel_for(rows, [&](size_t row) {
     try { prepared[row]=prepare(queries+row*dimensions); }
     catch (...) {
       std::lock_guard<std::mutex> lock(failure_mutex);
       if (!failure) failure=std::current_exception();
     }
-  }
+  }, rows>1 ? std::min(rows,tieredq_detail::max_threads()) : 1);
   if (failure) std::rethrow_exception(failure);
   return prepared;
 }
 // Rows per preparation tile: as tall as `tallest` (sharing basis traffic) while still giving every worker a tile.
 inline size_t query_tile_height(size_t rows,size_t tallest) {
-  const size_t workers=omp_in_parallel() ? 1 : std::max<size_t>(1,size_t(omp_get_max_threads()));
+  const size_t workers=tieredq_detail::in_parallel() ? 1 : std::max<size_t>(1,tieredq_detail::max_threads());
   return std::clamp<size_t>((rows+workers-1)/workers,1,tallest);
 }
 // Runs task(i) for i in [0, count) in parallel (serially inside a parallel region); rethrows the first failure.
 template<class Task>
 void parallel_tasks(size_t count,Task task) {
   std::exception_ptr failure; std::mutex failure_mutex;
-#pragma omp parallel for schedule(static) num_threads(std::max<size_t>(1,std::min(count,size_t(omp_get_max_threads())))) if(count>1 && !omp_in_parallel())
-  for (size_t i=0;i<count;++i) {
+  tieredq_detail::parallel_for(count, [&](size_t i) {
     try { task(i); }
     catch (...) {
       std::lock_guard<std::mutex> lock(failure_mutex);
       if (!failure) failure=std::current_exception();
     }
-  }
+  }, count>1 ? std::max<size_t>(1,std::min(count,tieredq_detail::max_threads())) : 1);
   if (failure) std::rethrow_exception(failure);
 }
 // Prepares queries in tiles of up to `tile` rows, tiles in parallel: prepare_tile(first_query, rows, out).

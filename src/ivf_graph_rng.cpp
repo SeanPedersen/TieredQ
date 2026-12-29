@@ -1,7 +1,7 @@
 // IVFGraphIndex navigable RNG graph builder: fast MSB-only IVF self-search (returning C candidates per record
 // scored on record-ordered SQ8 or high-dim 128-B nav_q4) with immediate forward RNG pruning, followed by
 // deterministic reverse-edge merging and RNG pruning into CSR (graph_offsets, graph). Bit-for-bit deterministic
-// independent of OpenMP thread count, and avoids allocating an N x C candidate matrix.
+// independent of configured worker count, and avoids allocating an N x C candidate matrix.
 #include "ivf_graph_engine.h"
 #include "ivf_graph_kernels.h"
 #include "ivf_graph_projector.h"
@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
-#include <omp.h>
+#include "tieredq_parallel.h"
 #include <vector>
 
 namespace tq::ivf_graph {
@@ -152,8 +152,8 @@ void build_graph(IVFGraphIndex::State& state, const float* rows, const HeldProje
   const tieredq_detail::BlasThreads single_blas(1);
   const float* graph_input_rows =
       (!state.has_nav() && state.config.final_stage == IVFGraphFinal::tieredq) ? rows : nullptr;
-#pragma omp parallel
-  {
+  std::atomic<size_t> next{0};
+  tieredq_detail::parallel_workers(tieredq_detail::choose_workers(blocks), [&](size_t) {
     QueryEngine engine(state, self, graph_input_rows, state.has_nav(), true);
     RecordScorer scorer(state, k, rows);
     std::vector<float> z_block(held ? block * pca : 0), outside_block(held ? block : 0);
@@ -161,8 +161,9 @@ void build_graph(IVFGraphIndex::State& state, const float* rows, const HeldProje
     std::vector<Scored> best, cands;
     std::vector<float> pair_scratch;
     cands.reserve(cand_k);
-#pragma omp for schedule(dynamic, 1)
-    for (size_t b = 0; b < blocks; ++b) {
+    while (true) {
+      const size_t b = next.fetch_add(1, std::memory_order_relaxed);
+      if (b >= blocks) break;
       const size_t first = b * block, count = std::min(block, n - first);
       if (held) {
         for (size_t j = 0; j < count; ++j) {
@@ -192,65 +193,68 @@ void build_graph(IVFGraphIndex::State& state, const float* rows, const HeldProje
         }
         fwd_deg[rec] = uint32_t(rng_prune(cands, max_deg, rng_alpha2, scorer, fwd_flat.data() + size_t(rec) * max_deg,
                                           pair_scratch));
-      }
     }
-  }
+    }
+  });
 
   // Stage 2: Build reverse-edge CSR deterministically and merge + RNG-prune overflowing nodes into final CSR.
   std::vector<std::atomic<uint32_t>> rev_deg(n);
   for (auto& d : rev_deg) d.store(0, std::memory_order_relaxed);
-#pragma omp parallel for schedule(static)
-  for (size_t r = 0; r < n; ++r)
+  tieredq_detail::parallel_for(n, [&](size_t r) {
     for (uint32_t e = 0; e < fwd_deg[r]; ++e)
       rev_deg[fwd_flat[r * max_deg + e]].fetch_add(1, std::memory_order_relaxed);
+  });
 
   std::vector<uint32_t> rev_offsets(n + 1, 0);
   for (size_t r = 0; r < n; ++r) rev_offsets[r + 1] = rev_offsets[r] + rev_deg[r].load(std::memory_order_relaxed);
   for (size_t r = 0; r < n; ++r) rev_deg[r].store(0, std::memory_order_relaxed);
   std::vector<uint32_t> rev_edges(rev_offsets[n]);
-#pragma omp parallel for schedule(static)
-  for (size_t r = 0; r < n; ++r)
+  tieredq_detail::parallel_for(n, [&](size_t r) {
     for (uint32_t e = 0; e < fwd_deg[r]; ++e) {
       const uint32_t dst = fwd_flat[r * max_deg + e];
       rev_edges[rev_offsets[dst] + rev_deg[dst].fetch_add(1, std::memory_order_relaxed)] = uint32_t(r);
     }
+  });
   std::vector<std::atomic<uint32_t>>().swap(rev_deg);
 
   std::vector<uint32_t> out_flat(n * max_deg, 0);
   std::vector<uint32_t> out_deg(n, 0);
   const size_t max_rev_cands = std::max<size_t>(64, 4 * max_deg);
-#pragma omp parallel
-  {
+  std::atomic<size_t> next_row{0};
+  tieredq_detail::parallel_workers(tieredq_detail::choose_workers((n + 255) / 256), [&](size_t) {
     RecordScorer scorer(state, k, rows);
     std::vector<uint32_t> merged;
     std::vector<Scored> cands;
     std::vector<float> pair_scratch;
-#pragma omp for schedule(dynamic, 256)
-    for (size_t r = 0; r < n; ++r) {
-      merged.clear();
-      for (uint32_t e = 0; e < fwd_deg[r]; ++e) merged.push_back(fwd_flat[r * max_deg + e]);
-      for (uint32_t e = rev_offsets[r]; e < rev_offsets[r + 1]; ++e) merged.push_back(rev_edges[e]);
-      std::sort(merged.begin(), merged.end());
-      merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
-      merged.erase(std::remove(merged.begin(), merged.end(), uint32_t(r)), merged.end());
-      if (merged.empty()) continue;
-      uint32_t* dst = out_flat.data() + r * max_deg;
-      // Fast path: when combined degree already fits max_deg, skip scoring and RNG pruning.
-      if (merged.size() <= max_deg) {
-        std::copy(merged.begin(), merged.end(), dst);
-        out_deg[r] = uint32_t(merged.size());
-        continue;
+    while (true) {
+      const size_t index = next_row.fetch_add(256, std::memory_order_relaxed);
+      if (index >= n) break;
+      for (size_t r = index; r < std::min(n, index + 256); ++r) {
+        merged.clear();
+        for (uint32_t e = 0; e < fwd_deg[r]; ++e) merged.push_back(fwd_flat[r * max_deg + e]);
+        for (uint32_t e = rev_offsets[r]; e < rev_offsets[r + 1]; ++e) merged.push_back(rev_edges[e]);
+        std::sort(merged.begin(), merged.end());
+        merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
+        merged.erase(std::remove(merged.begin(), merged.end(), uint32_t(r)), merged.end());
+        if (merged.empty()) continue;
+        uint32_t* dst = out_flat.data() + r * max_deg;
+        // Fast path: when combined degree already fits max_deg, skip scoring and RNG pruning.
+        if (merged.size() <= max_deg) {
+          std::copy(merged.begin(), merged.end(), dst);
+          out_deg[r] = uint32_t(merged.size());
+          continue;
+        }
+        scorer.prepare(uint32_t(r));
+        cands.clear();
+        cands.reserve(merged.size());
+        for (const uint32_t nb : merged) cands.emplace_back(scorer.dist_to(nb), nb);
+        const size_t keep = std::min(cands.size(), max_rev_cands);
+        std::partial_sort(cands.begin(), cands.begin() + std::ptrdiff_t(keep), cands.end());
+        cands.resize(keep);
+        out_deg[r] = uint32_t(rng_prune(cands, max_deg, rng_alpha2, scorer, dst, pair_scratch));
       }
-      scorer.prepare(uint32_t(r));
-      cands.clear();
-      cands.reserve(merged.size());
-      for (const uint32_t nb : merged) cands.emplace_back(scorer.dist_to(nb), nb);
-      const size_t keep = std::min(cands.size(), max_rev_cands);
-      std::partial_sort(cands.begin(), cands.begin() + std::ptrdiff_t(keep), cands.end());
-      cands.resize(keep);
-      out_deg[r] = uint32_t(rng_prune(cands, max_deg, rng_alpha2, scorer, dst, pair_scratch));
     }
-  }
+  });
   fwd_flat = {};
   fwd_deg = {};
   rev_offsets = {};
@@ -259,9 +263,9 @@ void build_graph(IVFGraphIndex::State& state, const float* rows, const HeldProje
   state.graph_offsets.assign(n + 1, 0);
   for (size_t r = 0; r < n; ++r) state.graph_offsets[r + 1] = state.graph_offsets[r] + out_deg[r];
   state.graph.resize(state.graph_offsets[n]);
-#pragma omp parallel for schedule(static)
-  for (size_t r = 0; r < n; ++r)
+  tieredq_detail::parallel_for(n, [&](size_t r) {
     std::copy_n(out_flat.data() + r * max_deg, out_deg[r], state.graph.data() + state.graph_offsets[r]);
+  });
   state.graph_k = uint32_t(max_deg);
 }
 }  // namespace tq::ivf_graph

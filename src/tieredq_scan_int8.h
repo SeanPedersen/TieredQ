@@ -10,7 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
-#include <omp.h>
+#include "tieredq_parallel.h"
 #include <stdexcept>
 #include <vector>
 
@@ -153,8 +153,7 @@ inline void calibrate_compact_metadata(FastScanCache& cache, size_t base_doc, si
   if (any_requant && base_doc > 0) {
     if (cache.centroid.empty())
       throw std::runtime_error("TieredQ: cannot append to implicit-centroid compact storage");
-#pragma omp parallel for schedule(static) if(base_doc >= 4096 && !omp_in_parallel())
-    for (size_t doc = 0; doc < base_doc; ++doc) {
+    tieredq_detail::parallel_for(base_doc, [&](size_t doc) {
       const uint8_t c = cache.centroid[doc];
       if (need_f[c]) {
         const float sf = old_flo[c] + old_fstep[c] * float(cache.factor_q[doc]);
@@ -164,10 +163,9 @@ inline void calibrate_compact_metadata(FastScanCache& cache, size_t base_doc, si
         const float co = old_clo[c] + old_cstep[c] * float(cache.correction_q[doc]);
         cache.correction_q[doc] = quantize_u8_affine(co, cache.c_lo[c], inv_cstep[c]);
       }
-    }
+    }, base_doc >= 4096 ? 0 : 1);
   }
-#pragma omp parallel for schedule(static) if(count >= 1024 && !omp_in_parallel())
-  for (size_t i = 0; i < count; ++i) {
+  tieredq_detail::parallel_for(count, [&](size_t i) {
     const uint8_t* row = rows + i * stride;
     const size_t doc = base_doc + i;
     const uint8_t c = row[code_bytes];
@@ -176,7 +174,7 @@ inline void calibrate_compact_metadata(FastScanCache& cache, size_t base_doc, si
     const float co = layout.correction(row);
     cache.factor_q[doc] = quantize_u8_affine(sf, cache.f_lo[c], inv_fstep[c]);
     cache.correction_q[doc] = quantize_u8_affine(co, cache.c_lo[c], inv_cstep[c]);
-  }
+  }, count >= 1024 ? 0 : 1);
 }
 
 inline void build_fast_scan_metadata(FastScanCache& cache, size_t padded,

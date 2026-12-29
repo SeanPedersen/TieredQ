@@ -1,6 +1,6 @@
 // Runtime-sized TieredQ codec (TieredQ) and flat index (TieredQIndex). Include <tieredq/tieredq.h> and link
-// TieredQ::TieredQ (LAPACK/BLAS, optional OpenMP); no Python dependency. Symbols in tq::tieredq_detail and headers under
-// detail/ are private.
+// TieredQ::TieredQ (C++20 standard library + threads; zero external BLAS/LAPACK/OpenMP dependencies). Symbols in
+// tq::tieredq_detail and headers under detail/ are private.
 //
 // Contract shared by the public headers:
 // - Ownership: pointer inputs (rows, queries, payloads) are borrowed for the call only; outputs go to caller-owned
@@ -10,8 +10,9 @@
 //   buffers; caches built lazily on first use (encoder state, the query_weights_gemm basis) are built once under
 //   synchronization. Mutations (add, build_fast_scan, assignment, set_query_decoder / clear_query_decoder, destruction)
 //   need external synchronization against all other calls on the same object.
-// - Parallelism: training, encode, decode and batch searches use OpenMP and follow the caller's OpenMP settings
-//   (OMP_NUM_THREADS / omp_set_num_threads). Do not change process-wide BLAS, OpenMP or kernel settings during calls.
+// - Parallelism: training, encode, decode and batch searches use TieredQ's C++20 thread pool (configured via
+//   tq::set_num_threads(), TIEREDQ_NUM_THREADS, or OMP_NUM_THREADS). Do not change process-wide BLAS or kernel settings
+//   during calls.
 // - Encoded rows (encode, score, decode): code_bytes() packed code bytes, then metadata_bytes: the centroid id (one
 //   byte), the scale and the centroid correction (little-endian binary16 each). bytes_per_vector() is their sum.
 // - Persistence: save/load files carry checksums and are fully validated (format, shapes, trailing bytes) before load
@@ -761,4 +762,9 @@ class TieredQIVFIndex {
   std::vector<uint8_t> list_local_cid_;
   std::vector<TieredQIndex> manifold_docs_;
 };
+// Sets the maximum worker thread count used by TieredQ's C++20 thread pool (0 restores the default from
+// TIEREDQ_NUM_THREADS, OMP_NUM_THREADS, or std::thread::hardware_concurrency()).
+void set_num_threads(size_t threads);
+size_t get_num_threads();
+
 } // namespace tq

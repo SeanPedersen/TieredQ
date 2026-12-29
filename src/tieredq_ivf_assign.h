@@ -7,6 +7,7 @@
 // list lies in a probed super gets the exact label up to floating-point near-ties (the panel kernel and BLAS sum in
 // different orders).
 #pragma once
+#include "tieredq_parallel.h"
 #include "tieredq/tieredq.h"
 #include "tieredq_encode_float.h"
 #include "tieredq_ivf_bound.h"
@@ -19,7 +20,7 @@
 
 namespace tq::tieredq_detail {
 // Exact nearest centroid per row (ties: lowest id) by FP32 sgemm over row chunks and centroid tiles: centroids
-// (lists x d, row-major) rank by row.c - half_norms[c], half_norms[c] = |c|^2 / 2. Few lists are scored by an OpenMP
+// (lists x d, row-major) rank by row.c - half_norms[c], half_norms[c] = |c|^2 / 2. Few lists are scored by a thread pool
 // team with single-threaded BLAS, which also parallelizes the small batches of e-means and builds that limit BLAS to one
 // thread; many lists share one multi-threaded call's packed centroids instead.
 inline void nearest_centroids(const float* centroids,const float* half_norms,size_t lists,size_t dimensions,
@@ -27,13 +28,15 @@ inline void nearest_centroids(const float* centroids,const float* half_norms,siz
   constexpr size_t chunk_rows=4096,tile_lists=8192,worker_lists=512,worker_rows=128;
   const auto& linalg=TrainingLinalg::get();
   const int d=int(dimensions);
-  if (lists<=worker_lists && count>worker_rows && TrainingLinalg::worker_blas(linalg.gemm,&sgemm_)) {
+  if (lists<=worker_lists && count>worker_rows && linalg.supports_worker_blas()) {
     const BlasThreads single_blas(1);
-#pragma omp parallel
-    {
+    std::atomic<size_t> next{0};
+    tieredq_detail::parallel_workers(tieredq_detail::choose_workers((count + worker_rows - 1) / worker_rows), [&](size_t) {
       std::vector<float> dots(product(worker_rows,lists));
-#pragma omp for schedule(dynamic)
-      for (size_t first=0;first<count;first+=worker_rows) {
+      while (true) {
+        const size_t index = next.fetch_add(1, std::memory_order_relaxed);
+        if (index >= (count + worker_rows - 1) / worker_rows) break;
+        const size_t first = index * worker_rows;
         const int n=int(std::min(worker_rows,count-first)),m=int(lists);
         const float one=1,zero=0; const char transposed='T',normal='N';
         linalg.gemm(&transposed,&normal,&m,&n,&d,&one,centroids,&d,rows+first*dimensions,&d,&zero,dots.data(),&m);
@@ -44,9 +47,9 @@ inline void nearest_centroids(const float* centroids,const float* half_norms,siz
             const float closeness=score[j]-half_norms[j];
             if (closeness>best) { best=closeness; ids[first+r]=uint32_t(j); }
           }
-        }
       }
-    }
+      }
+    });
     return;
   }
   const BlasThreads threads;
@@ -61,14 +64,13 @@ inline void nearest_centroids(const float* centroids,const float* half_norms,siz
       const int mi=int(m),ni=int(n); const float one=1,zero=0; const char transposed='T',normal='N';
       linalg.gemm(&transposed,&normal,&mi,&ni,&d,&one,centroids+list0*dimensions,&d,rows+first*dimensions,&d,&zero,
                   dots.data(),&mi);
-#pragma omp parallel for schedule(static) if(n>1 && !omp_in_parallel())
-      for (size_t r=0;r<n;++r) {
+      tieredq_detail::parallel_for(n, [&](size_t r) {
         const float* score=dots.data()+r*m;
         for (size_t j=0;j<m;++j) {
           const float closeness=score[j]-half_norms[list0+j];
           if (closeness>best[r]) { best[r]=closeness; ids[first+r]=uint32_t(list0+j); }
         }
-      }
+      }, n>1 ? 0 : 1);
     }
   }
 }
@@ -134,8 +136,9 @@ class RestrictedAssigner {
       state.best_list.assign(n*probes_,std::numeric_limits<uint32_t>::max());
       if (bound_) assign_bounded(chunk,n,state);
       else score_slots(chunk,n,state,0,probes_);
-#pragma omp parallel for schedule(static) if(n>1 && !omp_in_parallel())
-      for (size_t row=0;row<n;++row) ids[first+row]=best_of_probes(state,row);
+      tieredq_detail::parallel_for(n, [&](size_t row) {
+        ids[first+row]=best_of_probes(state,row);
+      }, n>1 ? 0 : 1);
       // Only empty probed supers leave no label; those rows fall back to the exact one.
       for (size_t row=0;row<n;++row)
         if (ids[first+row]==std::numeric_limits<uint32_t>::max()) coarse_.assign(chunk+row*coarse_.dimensions,1,ids+first+row);
@@ -173,8 +176,7 @@ class RestrictedAssigner {
     closeness.resize(product(n,supers_.lists));
     supers_.closeness(chunk,n,closeness.data());
     probed.resize(n*probes_);
-#pragma omp parallel for schedule(static) if(n>1 && !omp_in_parallel())
-    for (size_t row=0;row<n;++row) {
+    tieredq_detail::parallel_for(n, [&](size_t row) {
       const float* score=closeness.data()+row*supers_.lists;
       std::vector<uint32_t> order(supers_.lists);
       std::iota(order.begin(),order.end(),0u);
@@ -182,7 +184,7 @@ class RestrictedAssigner {
         return score[a]>score[b] || (score[a]==score[b] && a<b);
       });
       std::copy_n(order.begin(),probes_,probed.begin()+row*probes_);
-    }
+    }, n>1 ? 0 : 1);
   }
 
   // The slots (row * probes + p) of probes [probe_begin, probe_end) grouped by super, a counting sort, as work items of
@@ -208,9 +210,9 @@ class RestrictedAssigner {
 
   void score_slots(const float* chunk,size_t n,ChunkState& state,size_t probe_begin,size_t probe_end) const {
     const auto work=group_slots(n,state,probe_begin,probe_end);
-#pragma omp parallel for schedule(dynamic) if(work.size()>1 && !omp_in_parallel())
-    for (size_t item=0;item<work.size();++item)
+    tieredq_detail::parallel_for_dynamic(work.size(), 1, [&](size_t item) {
       score_block(chunk,work[item].super,state.slots.data()+work[item].first,work[item].count,state.best,state.best_list);
+    }, work.size()>1 ? 0 : 1);
   }
 
   void assign_bounded(const float* chunk,size_t n,ChunkState& state) const {
@@ -218,8 +220,7 @@ class RestrictedAssigner {
     state.projected.resize(product(n,dp)); state.projected_sq.resize(n); state.residual.resize(n); state.limit.resize(n);
     { const BlasThreads threads; bound_->project(chunk,n,state.projected.data()); }
     score_slots(chunk,n,state,0,1);
-#pragma omp parallel for schedule(static) if(n>1 && !omp_in_parallel())
-    for (size_t row=0;row<n;++row) {
+    tieredq_detail::parallel_for(n, [&](size_t row) {
       const float row_sq=ProjectionBound::squared_norm(chunk+row*d,d);
       const float projected_sq=ProjectionBound::squared_norm(state.projected.data()+row*dp,dp);
       state.projected_sq[row]=projected_sq;
@@ -228,11 +229,11 @@ class RestrictedAssigner {
       const uint32_t list=state.best_list[slot];
       state.limit[row]=list==std::numeric_limits<uint32_t>::max() ? std::numeric_limits<float>::infinity()
           : row_sq-2*state.best[slot]+bound_slack*(row_sq+2*coarse_.half_norms[list]);
-    }
+    }, n>1 ? 0 : 1);
     const auto work=group_slots(n,state,1,probes_);
-#pragma omp parallel for schedule(dynamic) if(work.size()>1 && !omp_in_parallel())
-    for (size_t item=0;item<work.size();++item)
+    tieredq_detail::parallel_for_dynamic(work.size(), 1, [&](size_t item) {
       score_bounded_block(chunk,work[item].super,state.slots.data()+work[item].first,work[item].count,state);
+    }, work.size()>1 ? 0 : 1);
   }
 
   uint32_t best_of_probes(const ChunkState& state,size_t row) const {

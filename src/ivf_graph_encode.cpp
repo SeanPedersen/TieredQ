@@ -10,11 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
-#include <omp.h>
-
-namespace tq::tieredq_detail {
-void TieredQAccess::release_encoder(TieredQ& c) { c.encoder_ = std::make_shared<LazyEncoder>(); }
-}  // namespace tq::tieredq_detail
+#include "tieredq_parallel.h"
 
 namespace tq::ivf_graph {
 namespace {
@@ -119,13 +115,13 @@ std::vector<uint32_t> layout_cells(State& s, const FinePartition& part, const st
   gaussian_grid(sum, sum2, double(used), fine_span, s.fine_lo, s.fine_step);
   std::vector<uint8_t> codes(fines * pca);
   std::vector<float> by_cell(fines * pca);
-#pragma omp parallel for schedule(static)
-  for (size_t f = 0; f < fines; ++f)
+  tieredq_detail::parallel_for(fines, [&](size_t f) {
     for (size_t d = 0; d < pca; ++d) {
       const uint8_t c = code4(part.centroids[f * pca + d], s.fine_lo[d], s.fine_step[d]);
       codes[f * pca + d] = c;
       by_cell[f * pca + d] = s.fine_lo[d] + s.fine_step[d] * float(c);
     }
+  });
 
   // coarse lists into slots, each list's cells into positions slot * m + i, both along chains
   std::vector<bool> empty_list(lists);
@@ -141,8 +137,7 @@ std::vector<uint32_t> layout_cells(State& s, const FinePartition& part, const st
   s.coarse.resize(lists * s.coarse_dims);
   s.coarse_norm.resize(lists);
   std::vector<uint32_t> position(fines);
-#pragma omp parallel for schedule(dynamic, 16)
-  for (size_t slot = 0; slot < lists; ++slot) {
+  tieredq_detail::parallel_for_dynamic(lists, 16, [&](size_t slot) {
     const size_t list = slot_list[slot];
     const float* head = coarse_head.data() + list * s.coarse_dims;
     std::copy_n(head, s.coarse_dims, s.coarse.data() + slot * s.coarse_dims);
@@ -151,7 +146,7 @@ std::vector<uint32_t> layout_cells(State& s, const FinePartition& part, const st
     for (size_t i = 0; i < m; ++i) empty[i] = cell_rows[list * m + i] == 0;
     const auto order = chain_order(by_cell.data() + list * m * pca, m, pca, empty);
     for (size_t i = 0; i < m; ++i) position[list * m + order[i]] = uint32_t(slot * m + i);
-  }
+  });
 
   const size_t suffix = suffix_bytes(pca);
   s.fine_hi.resize(fines * plane_bytes);
@@ -160,8 +155,7 @@ std::vector<uint32_t> layout_cells(State& s, const FinePartition& part, const st
   s.fine_hi_bias.resize(fines);
   decoded.resize(fines * pca);
   s.record_offsets.assign(fines + 1, 0);
-#pragma omp parallel for schedule(static)
-  for (size_t f = 0; f < fines; ++f) {
+  tieredq_detail::parallel_for(fines, [&](size_t f) {
     const size_t pos = position[f];
     const uint8_t* c = codes.data() + f * pca;
     pack_bitplane(c, pca, s.fine_hi.data() + pos * plane_bytes, s.fine_suffix.data() + pos * suffix);
@@ -176,7 +170,7 @@ std::vector<uint32_t> layout_cells(State& s, const FinePartition& part, const st
     s.fine_bias[pos] = cell_rows[f] ? bias : empty;
     s.fine_hi_bias[pos] = cell_rows[f] ? hi_bias : empty;
     s.record_offsets[pos + 1] = cell_rows[f];
-  }
+  });
   std::partial_sum(s.record_offsets.begin(), s.record_offsets.end(), s.record_offsets.begin());
   return position;
 }
@@ -196,11 +190,10 @@ void group_records(State& s, const FinePartition& part, const std::vector<uint32
 ResidualMoments residual_moments(const State& s, const float* z, const std::vector<float>& decoded) {
   const size_t pca = s.pca_dims, n = s.rows;
   ResidualMoments out{std::vector<double>(pca, 0.0), std::vector<double>(pca, 0.0)};
-#pragma omp parallel
-  {
+  std::mutex merge_mutex;
+  tieredq_detail::parallel_for_chunks(n, [&](size_t chunk_begin, size_t chunk_end, size_t) {
     std::vector<double> local(pca, 0.0), local2(pca, 0.0);
-#pragma omp for schedule(static)
-    for (size_t rec = 0; rec < n; ++rec) {
+    for (size_t rec = chunk_begin; rec < chunk_end; ++rec) {
       const float* zr = z + size_t(s.ids[rec]) * pca;
       const float* c = decoded.data() + size_t(s.record_cell[rec]) * pca;
       for (size_t d = 0; d < pca; ++d) {
@@ -209,9 +202,9 @@ ResidualMoments residual_moments(const State& s, const float* z, const std::vect
         local2[d] += v * v;
       }
     }
-#pragma omp critical
+      std::lock_guard<std::mutex> lock(merge_mutex);
     for (size_t d = 0; d < pca; ++d) out.sum[d] += local[d], out.sum2[d] += local2[d];
-  }
+  });
   return out;
 }
 
@@ -260,11 +253,9 @@ void encode_sketches(State& s, SketchTermBuffers& terms, size_t first, size_t co
   const bool full_sketch = !s.sketch_suffix.empty();
   const bool do_nav = s.has_nav();
   const size_t n_blocks = s.nav_blocks(), n_bytes = s.nav_bytes();
-#pragma omp parallel
-  {
+  tieredq_detail::parallel_for_chunks(count, [&](size_t chunk_begin, size_t chunk_end, size_t) {
     std::vector<uint8_t> codes(pca), nav_codes(do_nav ? pca : 0);
-#pragma omp for schedule(static)
-    for (size_t rec = first; rec < first + count; ++rec) {
+    for (size_t rec = first + chunk_begin; rec < first + chunk_end; ++rec) {
       const size_t row = s.ids[rec];
       const float* zr = z + (record_order ? rec - first : row) * pca;
       const float* c = decoded.data() + size_t(s.record_cell[rec]) * pca;
@@ -325,7 +316,7 @@ void encode_sketches(State& s, SketchTermBuffers& terms, size_t first, size_t co
         terms.nav[2 * rec + 1] = std::sqrt(outside);
       }
     }
-  }
+  });
 }
 
 void pack_affine_u16_terms(const std::vector<float>& src, std::vector<uint16_t>& dst, TermAffine& affine) {
@@ -352,11 +343,10 @@ void pack_affine_u16_terms(const std::vector<float>& src, std::vector<uint16_t>&
   const float inv0 = affine.step[0] > 0.0f ? 1.0f / affine.step[0] : 0.0f;
   const float inv1 = affine.step[1] > 0.0f ? 1.0f / affine.step[1] : 0.0f;
   dst.resize(src.size());
-#pragma omp parallel for schedule(static) if (pairs >= 4096)
-  for (size_t i = 0; i < pairs; ++i) {
+  tieredq_detail::parallel_for(pairs, [&](size_t i) {
     dst[2 * i] = inv0 > 0.0f ? uint16_t(std::clamp(std::rint((src[2 * i] - min0) * inv0), 0.0f, u16_max)) : 0;
     dst[2 * i + 1] = inv1 > 0.0f ? uint16_t(std::clamp(std::rint((src[2 * i + 1] - min1) * inv1), 0.0f, u16_max)) : 0;
-  }
+  }, pairs >= 4096 ? 0 : 1);
 }
 
 void finalize_sketch_terms(State& s, SketchTermBuffers& terms) {
@@ -454,9 +444,9 @@ void encode_final(State& s, const float* rows) {
       s.tq_codes.resize(n * raw_stride);
       for (size_t first = 0; first < n; first += slab_rows) {
         const size_t count = std::min(slab_rows, n - first);
-#pragma omp parallel for schedule(static)
-        for (size_t i = 0; i < count; ++i)
+        tieredq_detail::parallel_for(count, [&](size_t i) {
           std::copy_n(rows + size_t(s.ids[first + i]) * dims, dims, slab.data() + i * dims);
+        });
         s.tq_codec->encode(slab.data(), count, s.tq_codes.data() + first * raw_stride);
       }
       s.tq_plan.compact_meta = false;
@@ -478,18 +468,17 @@ void encode_final(State& s, const float* rows) {
     std::vector<uint8_t> raw_slab(std::min(n, slab_rows) * raw_stride);
     for (size_t first = 0; first < n; first += slab_rows) {
       const size_t count = std::min(slab_rows, n - first);
-#pragma omp parallel for schedule(static)
-      for (size_t i = 0; i < count; ++i)
+      tieredq_detail::parallel_for(count, [&](size_t i) {
         std::copy_n(rows + size_t(s.ids[first + i]) * dims, dims, slab.data() + i * dims);
+      });
       s.tq_codec->encode(slab.data(), count, raw_slab.data());
-#pragma omp parallel for schedule(static)
-      for (size_t i = 0; i < count; ++i) {
+      tieredq_detail::parallel_for(count, [&](size_t i) {
         const uint8_t* src = raw_slab.data() + i * raw_stride;
         uint8_t* dst = s.tq_codes.data() + (first + i) * compact_stride;
         std::memcpy(dst, src, cb + 1);
         raw_yf[first + i] = std::sqrt(std::max(0.0f, layout.factor(src)));
         raw_corr[first + i] = layout.correction(src);
-      }
+      });
       for (size_t i = 0; i < count; ++i) {
         const uint8_t c = s.tq_codes[(first + i) * compact_stride + cb];
         seen[c] = 1;
@@ -514,21 +503,20 @@ void encode_final(State& s, const float* rows) {
       f_inv[c] = s.tq_plan.f_step[c] > 0.0f ? 1.0f / s.tq_plan.f_step[c] : 0.0f;
       c_inv[c] = s.tq_plan.c_step[c] > 0.0f ? 1.0f / s.tq_plan.c_step[c] : 0.0f;
     }
-#pragma omp parallel for schedule(static)
-    for (size_t i = 0; i < n; ++i) {
+    tieredq_detail::parallel_for(n, [&](size_t i) {
       uint8_t* dst = s.tq_codes.data() + i * compact_stride;
       const uint8_t c = dst[cb];
       dst[cb + 1] = f_inv[c] > 0.0f ? uint8_t(std::clamp<long>(std::lround((raw_yf[i] - s.tq_plan.f_lo[c]) * f_inv[c]), 0, 255)) : 0;
       dst[cb + 2] = c_inv[c] > 0.0f ? uint8_t(std::clamp<long>(std::lround((raw_corr[i] - s.tq_plan.c_lo[c]) * c_inv[c]), 0, 255)) : 0;
-    }
+    });
     prepare_tq_serving(s);
     return;
   }
   if (s.config.final_stage == IVFGraphFinal::fp16) {
     s.fp16.resize(n * dims);
-#pragma omp parallel for schedule(static)
-    for (size_t rec = 0; rec < n; ++rec)
+    tieredq_detail::parallel_for(n, [&](size_t rec) {
       for (size_t d = 0; d < dims; ++d) s.fp16[rec * dims + d] = tqd::half_encode(rows[size_t(s.ids[rec]) * dims + d]);
+    });
     return;
   }
   std::vector<float> lo(dims, std::numeric_limits<float>::infinity()), hi(dims, -std::numeric_limits<float>::infinity());
@@ -539,8 +527,7 @@ void encode_final(State& s, const float* rows) {
   for (size_t d = 0; d < dims; ++d) s.sq8_step[d] = (hi[d] - lo[d]) / sq8_levels;
   s.sq8.resize(n * dims);
   s.sq8_norm2.resize(n);
-#pragma omp parallel for schedule(static)
-  for (size_t rec = 0; rec < n; ++rec) {
+  tieredq_detail::parallel_for(n, [&](size_t rec) {
     float norm2 = 0;
     for (size_t d = 0; d < dims; ++d) {
       const float step = s.sq8_step[d], x = rows[size_t(s.ids[rec]) * dims + d];
@@ -550,6 +537,6 @@ void encode_final(State& s, const float* rows) {
       norm2 += v * v;
     }
     s.sq8_norm2[rec] = norm2;
-  }
+  });
 }
 }  // namespace tq::ivf_graph

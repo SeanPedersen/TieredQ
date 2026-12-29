@@ -1,3 +1,4 @@
+#include "tieredq_parallel.h"
 #include "tieredq/tieredq_nested.h"
 #include "tieredq_io.h"
 #include <algorithm>
@@ -23,15 +24,14 @@ template<class Work>
 void parallel_queries(size_t rows,Work work) {
   std::exception_ptr failure;
   std::mutex mutex;
-  #pragma omp parallel for schedule(dynamic) if(rows>1 && !omp_in_parallel())
-  for (size_t q=0;q<rows;++q) {
+  tieredq_detail::parallel_for_dynamic(rows, 1, [&](size_t q) {
     try {
       work(q);
     } catch (...) {
       std::lock_guard lock(mutex);
       if (!failure) failure=std::current_exception();
     }
-  }
+  }, rows>1 ? 0 : 1);
   if (failure) std::rethrow_exception(failure);
 }
 

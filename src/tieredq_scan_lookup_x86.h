@@ -9,7 +9,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
-#include <omp.h>
+#include "tieredq_parallel.h"
 #include <optional>
 
 namespace tq::tieredq_detail {
@@ -164,8 +164,7 @@ inline void pack_lookup_rows(FastScanLookupCache& lookup, const uint8_t* rows, s
   for (size_t g = 0; g < ngroups; ++g) packers[g] = FastGroupPacker(lookup, lookup.groups[g]);
   const size_t start_doc = first_doc + lead;
   const size_t num_blocks = (rest + lookup_block_docs - 1) / lookup_block_docs;
-#pragma omp parallel for schedule(static) if(num_blocks > 1 && !omp_in_parallel())
-  for (size_t b = 0; b < num_blocks; ++b) {
+  tieredq_detail::parallel_for(num_blocks, [&](size_t b) {
     const size_t i0 = lead + b * lookup_block_docs;
     const size_t n = std::min(lookup_block_docs, rest - b * lookup_block_docs);
     const size_t block_idx = (start_doc / lookup_block_docs) + b;
@@ -185,7 +184,7 @@ inline void pack_lookup_rows(FastScanLookupCache& lookup, const uint8_t* rows, s
         for (size_t lane = 0; lane < n; ++lane) dst[lane] = p0.pack(rows + (i0 + lane) * stride);
       }
     }
-  }
+  }, num_blocks > 1 ? 0 : 1);
 }
 struct FastScanLookupQuery {
   std::vector<int8_t> tables;

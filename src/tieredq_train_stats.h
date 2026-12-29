@@ -5,7 +5,7 @@
 #include <array>
 #include <cmath>
 #include <vector>
-#include <omp.h>
+#include "tieredq_parallel.h"
 #include <utility>
 #include "tieredq/tieredq.h"
 #include "tieredq_encode_float.h"
@@ -26,12 +26,19 @@ inline RowShape row_shape(const TrainingRows& sample,size_t rows,size_t dimensio
   if (!rows) return {};
   double norm_sum=0,energy_sum=0;
   sample.visit([&](auto value) {
-#pragma omp parallel for schedule(static) reduction(+:norm_sum,energy_sum) if(rows*dimensions>=65536 && !omp_in_parallel())
-    for (size_t i=0;i<rows;++i) {
-      double square=0;
-      for (size_t j=0;j<dimensions;++j) { const double v=value(i,j); square+=v*v; }
-      norm_sum+=std::sqrt(square); energy_sum+=square;
-    }
+    std::mutex reduction_mutex;
+    tieredq_detail::parallel_for_chunks(rows, [&](size_t chunk_begin, size_t chunk_end, size_t) {
+      auto local_norm_sum = 0.0;
+      auto local_energy_sum = 0.0;
+      for (size_t i = chunk_begin; i < chunk_end; ++i) {
+        double square=0;
+        for (size_t j=0;j<dimensions;++j) { const double v=value(i,j); square+=v*v; }
+        local_norm_sum+=std::sqrt(square); local_energy_sum+=square;
+      }
+      std::lock_guard<std::mutex> lock(reduction_mutex);
+      norm_sum += local_norm_sum;
+      energy_sum += local_energy_sum;
+    }, rows*dimensions>=65536 ? 0 : 1);
   });
   const double average_norm=norm_sum/double(rows),energy=energy_sum/double(rows);
   RowShape shape;
@@ -142,8 +149,7 @@ inline void projection_stats(const std::vector<float>& projected,size_t rows,siz
                              std::vector<float>& mean,std::vector<float>& sigma) {
   constexpr size_t column_tile=8;
   mean.resize(columns); sigma.resize(columns);
-#pragma omp parallel for schedule(static)
-  for (size_t block=0;block<(columns+column_tile-1)/column_tile;++block) {
+  tieredq_detail::parallel_for((columns+column_tile-1)/column_tile, [&](size_t block) {
     const size_t begin=block*column_tile,width=std::min(column_tile,columns-begin);
     std::array<double,column_tile> sums{},squares{};
     for (size_t i=0;i<rows;++i) for (size_t j=0;j<width;++j) {
@@ -154,6 +160,6 @@ inline void projection_stats(const std::vector<float>& projected,size_t rows,siz
       const auto moments=projected_moments(sums[j],squares[j],rows);
       mean[begin+j]=moments.first; sigma[begin+j]=moments.second;
     }
-  }
+  });
 }
 } // namespace tq::tieredq_detail

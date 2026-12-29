@@ -1,4 +1,5 @@
 // Index ownership, append transactions and exhaustive exact/fast query execution.
+#include "tieredq_parallel.h"
 #include "tieredq/tieredq.h"
 #include "tieredq_heap.h"
 #include "tieredq_io.h"
@@ -476,16 +477,17 @@ void TieredQIndex::rescore_fine_hits(const float* query,const TieredQQuery& weig
   if (hits.empty()) return;
   const size_t stride=fine_tiers_->prefix.bytes_per_vector();
   std::vector<uint8_t> rows(product(hits.size(),stride)+tieredq_detail::fine_read_slack);
-  const size_t pieces=omp_in_parallel() ? 1 : std::max<size_t>(1,std::min(hits.size(),size_t(omp_get_max_threads())));
-  #pragma omp parallel for schedule(static) if(pieces>1)
-  for (ptrdiff_t piece=0;piece<ptrdiff_t(pieces);++piece) {
-    const size_t begin=hits.size()*size_t(piece)/pieces,end=hits.size()*(size_t(piece)+1)/pieces;
-    thread_local std::vector<uint32_t> docs; thread_local std::vector<const uint8_t*> row_of;
-    docs.resize(end-begin); row_of.resize(end-begin);
-    for (size_t i=begin;i<end;++i) { docs[i-begin]=hits[i].id; row_of[i-begin]=rows.data()+i*stride; }
-    fine_tiers_->reader->read(*fast_,docs.data(),docs.size(),rows.data()+begin*stride);
-    score_fine(weights,hits.data()+begin,end-begin,row_of.data());
-  }
+  const size_t pieces=tieredq_detail::in_parallel() ? 1 : std::max<size_t>(1,std::min(hits.size(),tieredq_detail::max_threads()));
+  tieredq_detail::parallel_for_chunks(ptrdiff_t(pieces), [&](size_t chunk_begin, size_t chunk_end, size_t) {
+    for (ptrdiff_t piece = ptrdiff_t(chunk_begin); piece < ptrdiff_t(chunk_end); ++piece) {
+      const size_t begin=hits.size()*size_t(piece)/pieces,end=hits.size()*(size_t(piece)+1)/pieces;
+      thread_local std::vector<uint32_t> docs; thread_local std::vector<const uint8_t*> row_of;
+      docs.resize(end-begin); row_of.resize(end-begin);
+      for (size_t i=begin;i<end;++i) { docs[i-begin]=hits[i].id; row_of[i-begin]=rows.data()+i*stride; }
+      fine_tiers_->reader->read(*fast_,docs.data(),docs.size(),rows.data()+begin*stride);
+      score_fine(weights,hits.data()+begin,end-begin,row_of.data());
+    }
+  }, pieces>1 ? 0 : 1);
   if (query) for (auto& h:hits) finish_scores(query,&h.score,1);
 }
 void TieredQIndex::scan_batch_fine_candidates(const float* queries,size_t rows,size_t depth,
@@ -498,9 +500,9 @@ void TieredQIndex::scan_batch_fine_candidates(const float* queries,size_t rows,s
   fast_search(*fast_,scan_codec(),model.data,rows,std::min(depth,size()),
       [&](size_t row,std::vector<TieredQHit> found) { candidates[row]=std::move(found); },&weights);
   const size_t d=codec_.config().dimensions;
-  #pragma omp parallel for schedule(static) if(rows>1 && !omp_in_parallel())
-  for (size_t r=0;r<rows;++r)
+  tieredq_detail::parallel_for(rows, [&](size_t r) {
     for (auto& h:candidates[r]) finish_scores(queries+r*d,&h.score,1);
+  }, rows>1 ? 0 : 1);
 }
 std::vector<TieredQHit> TieredQIndex::search_fast_model(const float* vector,size_t k) const {
   if (!fast_) return fast_mode_ ? std::vector<TieredQHit>{} : search_model(vector,k,TieredQKernel::automatic);
@@ -519,16 +521,17 @@ std::vector<TieredQHit> TieredQIndex::search_fast_model(const float* vector,size
   std::vector<uint8_t> rows(product(result.size(),stride)+tieredq_detail::fine_read_slack);
   // One query's candidates rarely share lookup blocks, so each costs a cache line per pair byte; slices on all
   // workers keep those misses in flight together and score where they were read.
-  const size_t pieces=omp_in_parallel() ? 1 : std::max<size_t>(1,std::min(result.size(),size_t(omp_get_max_threads())));
-  #pragma omp parallel for schedule(static) if(pieces>1)
-  for (ptrdiff_t piece=0;piece<ptrdiff_t(pieces);++piece) {
-    const size_t begin=result.size()*size_t(piece)/pieces,end=result.size()*(size_t(piece)+1)/pieces;
-    thread_local std::vector<uint32_t> docs; thread_local std::vector<const uint8_t*> row_of;
-    docs.resize(end-begin); row_of.resize(end-begin);
-    for (size_t i=begin;i<end;++i) { docs[i-begin]=result[i].id; row_of[i-begin]=rows.data()+i*stride; }
-    fine_tiers_->reader->read(*fast_,docs.data(),docs.size(),rows.data()+begin*stride);
-    score_fine(weights[0],result.data()+begin,end-begin,row_of.data());
-  }
+  const size_t pieces=tieredq_detail::in_parallel() ? 1 : std::max<size_t>(1,std::min(result.size(),tieredq_detail::max_threads()));
+  tieredq_detail::parallel_for_chunks(ptrdiff_t(pieces), [&](size_t chunk_begin, size_t chunk_end, size_t) {
+    for (ptrdiff_t piece = ptrdiff_t(chunk_begin); piece < ptrdiff_t(chunk_end); ++piece) {
+      const size_t begin=result.size()*size_t(piece)/pieces,end=result.size()*(size_t(piece)+1)/pieces;
+      thread_local std::vector<uint32_t> docs; thread_local std::vector<const uint8_t*> row_of;
+      docs.resize(end-begin); row_of.resize(end-begin);
+      for (size_t i=begin;i<end;++i) { docs[i-begin]=result[i].id; row_of[i-begin]=rows.data()+i*stride; }
+      fine_tiers_->reader->read(*fast_,docs.data(),docs.size(),rows.data()+begin*stride);
+      score_fine(weights[0],result.data()+begin,end-begin,row_of.data());
+    }
+  }, pieces>1 ? 0 : 1);
   keep_best(result,found);
   return result;
 }
@@ -584,14 +587,13 @@ void TieredQIndex::rescore_candidates(const TieredQQuery* weights,
     std::sort(docs.begin(),docs.end()); docs.erase(std::unique(docs.begin(),docs.end()),docs.end());
     decoded.resize(product(docs.size(),stride)+tieredq_detail::fine_read_slack);
     const size_t pieces=(docs.size()+tieredq_detail::fine_decode_docs-1)/tieredq_detail::fine_decode_docs;
-    #pragma omp parallel for schedule(dynamic) if(!omp_in_parallel())
-    for (ptrdiff_t piece=0;piece<ptrdiff_t(pieces);++piece) {
+    tieredq_detail::parallel_for_dynamic(ptrdiff_t(pieces), 1, [&](ptrdiff_t piece) {
       const size_t begin=size_t(piece)*tieredq_detail::fine_decode_docs;
       const size_t n=std::min(tieredq_detail::fine_decode_docs,docs.size()-begin);
       reader->read(*fast_,docs.data()+begin,n,decoded.data()+begin*stride);
-    }
-    #pragma omp parallel for schedule(dynamic) if(!omp_in_parallel())
-    for (ptrdiff_t row=ptrdiff_t(first);row<ptrdiff_t(last);++row) {
+    });
+    tieredq_detail::parallel_for_dynamic(last - first, 1, [&](size_t offset) {
+      const size_t row = first + offset;
       auto& hits=candidates[size_t(row)];
       thread_local std::vector<const uint8_t*> row_of;
       row_of.resize(hits.size());
@@ -599,7 +601,7 @@ void TieredQIndex::rescore_candidates(const TieredQQuery* weights,
         row_of[i]=decoded.data()+size_t(std::lower_bound(docs.begin(),docs.end(),hits[i].id)-docs.begin())*stride;
       score_fine(weights[size_t(row)],hits.data(),hits.size(),row_of.data());
       keep_best(hits,k);
-    }
+    });
   }
 }
 void TieredQIndex::search_batch_fast(const float* queries,size_t rows,size_t k,
@@ -625,50 +627,52 @@ void TieredQIndex::search_batch_fast(const float* queries,size_t rows,size_t k,
       // Shared global candidate pool across manifolds before Pass-2 rescoring cuts rescore work by Mx (#86).
       std::vector<std::vector<std::vector<TieredQHit>>> survivors(active,std::vector<std::vector<TieredQHit>>(rows));
       struct ManifoldCand { float score; uint32_t manifold, local_id; };
-#pragma omp parallel for schedule(static) if(rows>1 && !omp_in_parallel())
-      for (size_t r=0;r<rows;++r) {
-        std::vector<ManifoldCand> pool;
-        pool.reserve(active*depth);
-        for (size_t m=0;m<active;++m) {
-          if (b_cands[m].empty()) continue;
-          for (const auto& h:b_cands[m][r]) pool.push_back({h.score,uint32_t(m),h.id});
+      tieredq_detail::parallel_for_chunks(rows, [&](size_t chunk_begin, size_t chunk_end, size_t) {
+        for (size_t r = chunk_begin; r < chunk_end; ++r) {
+          std::vector<ManifoldCand> pool;
+          pool.reserve(active*depth);
+          for (size_t m=0;m<active;++m) {
+            if (b_cands[m].empty()) continue;
+            for (const auto& h:b_cands[m][r]) pool.push_back({h.score,uint32_t(m),h.id});
+          }
+          const size_t keep=std::min(depth,pool.size());
+          std::partial_sort(pool.begin(),pool.begin()+keep,pool.end(),[](const ManifoldCand& a,const ManifoldCand& b) {
+            return a.score!=b.score ? a.score>b.score : (a.manifold!=b.manifold ? a.manifold<b.manifold : a.local_id<b.local_id);
+          });
+          for (size_t i=0;i<keep;++i) survivors[pool[i].manifold][r].push_back({pool[i].score,pool[i].local_id});
         }
-        const size_t keep=std::min(depth,pool.size());
-        std::partial_sort(pool.begin(),pool.begin()+keep,pool.end(),[](const ManifoldCand& a,const ManifoldCand& b) {
-          return a.score!=b.score ? a.score>b.score : (a.manifold!=b.manifold ? a.manifold<b.manifold : a.local_id<b.local_id);
-        });
-        for (size_t i=0;i<keep;++i) survivors[pool[i].manifold][r].push_back({pool[i].score,pool[i].local_id});
-      }
+      }, rows>1 ? 0 : 1);
       b_cands.clear();
       const size_t d=codec_.config().dimensions;
       for (size_t m=0;m<active;++m) {
         if (!manifold_buckets_[m].size()) continue;
         manifold_buckets_[m].rescore_candidates(weights[m].data(),survivors[m],depth);
-#pragma omp parallel for schedule(static) if(rows>1 && !omp_in_parallel())
-        for (size_t r=0;r<rows;++r)
+        tieredq_detail::parallel_for(rows, [&](size_t r) {
           for (auto& h:survivors[m][r]) manifold_buckets_[m].finish_scores(queries+r*d,&h.score,1);
+        }, rows>1 ? 0 : 1);
       }
-#pragma omp parallel for schedule(static) if(rows>1 && !omp_in_parallel())
-      for (size_t r=0;r<rows;++r) {
-        std::vector<ManifoldCand> merged;
-        merged.reserve(depth);
-        for (size_t m=0;m<active;++m)
-          for (const auto& h:survivors[m][r]) merged.push_back({h.score,uint32_t(m),h.id});
-        const size_t out_n=std::min(found,merged.size());
-        std::partial_sort(merged.begin(),merged.begin()+out_n,merged.end(),
-            [](const ManifoldCand& a,const ManifoldCand& b) {
-              return a.score!=b.score ? a.score>b.score : (a.manifold!=b.manifold ? a.manifold<b.manifold : a.local_id<b.local_id);
-            });
-        std::vector<TieredQHit> top;
-        top.reserve(out_n);
-        for (size_t i=0;i<out_n;++i) {
-          uint32_t gid=0;
-          manifold_ids_.ids(&merged[i].manifold,&merged[i].local_id,1,&gid);
-          top.push_back({merged[i].score,gid});
+      tieredq_detail::parallel_for_chunks(rows, [&](size_t chunk_begin, size_t chunk_end, size_t) {
+        for (size_t r = chunk_begin; r < chunk_end; ++r) {
+          std::vector<ManifoldCand> merged;
+          merged.reserve(depth);
+          for (size_t m=0;m<active;++m)
+            for (const auto& h:survivors[m][r]) merged.push_back({h.score,uint32_t(m),h.id});
+          const size_t out_n=std::min(found,merged.size());
+          std::partial_sort(merged.begin(),merged.begin()+out_n,merged.end(),
+              [](const ManifoldCand& a,const ManifoldCand& b) {
+                return a.score!=b.score ? a.score>b.score : (a.manifold!=b.manifold ? a.manifold<b.manifold : a.local_id<b.local_id);
+              });
+          std::vector<TieredQHit> top;
+          top.reserve(out_n);
+          for (size_t i=0;i<out_n;++i) {
+            uint32_t gid=0;
+            manifold_ids_.ids(&merged[i].manifold,&merged[i].local_id,1,&gid);
+            top.push_back({merged[i].score,gid});
+          }
+          keep_best(top,found);
+          for (size_t i=0;i<found;++i) { scores[r*found+i]=top[i].score; ids[r*found+i]=top[i].id; }
         }
-        keep_best(top,found);
-        for (size_t i=0;i<found;++i) { scores[r*found+i]=top[i].score; ids[r*found+i]=top[i].id; }
-      }
+      }, rows>1 ? 0 : 1);
       return;
     }
     std::vector<std::vector<float>> b_scores(active);
@@ -681,22 +685,23 @@ void TieredQIndex::search_batch_fast(const float* queries,size_t rows,size_t k,
       b_ids[m].resize(product(rows,b_k[m]));
       manifold_buckets_[m].search_batch_fast(queries,rows,b_k[m],b_scores[m].data(),b_ids[m].data());
     }
-#pragma omp parallel for schedule(static) if(rows>1 && !omp_in_parallel())
-    for (size_t r=0;r<rows;++r) {
-      std::vector<TieredQHit> merged;
-      merged.reserve(active*found);
-      for (size_t m=0;m<active;++m) {
-        if (!b_k[m]) continue;
-        const uint32_t mid=uint32_t(m);
-        for (size_t i=0;i<b_k[m];++i) {
-          uint32_t gid=0;
-          manifold_ids_.ids(&mid,&b_ids[m][r*b_k[m]+i],1,&gid);
-          merged.push_back({b_scores[m][r*b_k[m]+i],gid});
+    tieredq_detail::parallel_for_chunks(rows, [&](size_t chunk_begin, size_t chunk_end, size_t) {
+      for (size_t r = chunk_begin; r < chunk_end; ++r) {
+        std::vector<TieredQHit> merged;
+        merged.reserve(active*found);
+        for (size_t m=0;m<active;++m) {
+          if (!b_k[m]) continue;
+          const uint32_t mid=uint32_t(m);
+          for (size_t i=0;i<b_k[m];++i) {
+            uint32_t gid=0;
+            manifold_ids_.ids(&mid,&b_ids[m][r*b_k[m]+i],1,&gid);
+            merged.push_back({b_scores[m][r*b_k[m]+i],gid});
+          }
         }
+        keep_best(merged,found);
+        for (size_t i=0;i<found;++i) { scores[r*found+i]=merged[i].score; ids[r*found+i]=merged[i].id; }
       }
-      keep_best(merged,found);
-      for (size_t i=0;i<found;++i) { scores[r*found+i]=merged[i].score; ids[r*found+i]=merged[i].id; }
-    }
+    }, rows>1 ? 0 : 1);
     return;
   }
   const ModelQueries model(codec_,queries,rows);
@@ -768,22 +773,23 @@ void TieredQIndex::search_batch(const float* queries,size_t rows,size_t k,
       b_ids[m].resize(product(rows,b_k[m]));
       manifold_buckets_[m].search_batch(queries,rows,b_k[m],b_scores[m].data(),b_ids[m].data());
     }
-#pragma omp parallel for schedule(static) if(rows>1 && !omp_in_parallel())
-    for (size_t r=0;r<rows;++r) {
-      std::vector<TieredQHit> merged;
-      merged.reserve(active*found);
-      for (size_t m=0;m<active;++m) {
-        if (!b_k[m]) continue;
-        const uint32_t mid=uint32_t(m);
-        for (size_t i=0;i<b_k[m];++i) {
-          uint32_t gid=0;
-          manifold_ids_.ids(&mid,&b_ids[m][r*b_k[m]+i],1,&gid);
-          merged.push_back({b_scores[m][r*b_k[m]+i],gid});
+    tieredq_detail::parallel_for_chunks(rows, [&](size_t chunk_begin, size_t chunk_end, size_t) {
+      for (size_t r = chunk_begin; r < chunk_end; ++r) {
+        std::vector<TieredQHit> merged;
+        merged.reserve(active*found);
+        for (size_t m=0;m<active;++m) {
+          if (!b_k[m]) continue;
+          const uint32_t mid=uint32_t(m);
+          for (size_t i=0;i<b_k[m];++i) {
+            uint32_t gid=0;
+            manifold_ids_.ids(&mid,&b_ids[m][r*b_k[m]+i],1,&gid);
+            merged.push_back({b_scores[m][r*b_k[m]+i],gid});
+          }
         }
+        keep_best(merged,found);
+        for (size_t i=0;i<found;++i) { scores[r*found+i]=merged[i].score; ids[r*found+i]=merged[i].id; }
       }
-      keep_best(merged,found);
-      for (size_t i=0;i<found;++i) { scores[r*found+i]=merged[i].score; ids[r*found+i]=merged[i].id; }
-    }
+    }, rows>1 ? 0 : 1);
     return;
   }
   const ModelQueries model(codec_,queries,rows);
@@ -796,7 +802,7 @@ void TieredQIndex::search_batch_model(const float* queries,size_t rows,size_t k,
     float* scores,uint32_t* ids) const {
   const size_t dimensions=codec_.model_dimensions(),stride=codec_.bytes_per_vector();
   const size_t found=std::min(k,size());
-  const size_t available=std::max<size_t>(1,size_t(omp_get_max_threads()));
+  const size_t available=std::max<size_t>(1,tieredq_detail::max_threads());
   const size_t chunk=std::min<size_t>(4,rows),query_chunks=(rows+chunk-1)/chunk;
   size_t segments=1;
   if (rows>1 && query_chunks<2*available)
@@ -810,8 +816,7 @@ void TieredQIndex::search_batch_model(const float* queries,size_t rows,size_t k,
   std::vector<float> partial_scores(tasks*chunk*found);
   std::vector<uint32_t> partial_ids(tasks*chunk*found),partial_counts(tasks*chunk);
   std::exception_ptr failure; std::mutex failure_mutex;
-#pragma omp parallel for schedule(dynamic) num_threads(workers) if(tasks>1 && !omp_in_parallel())
-  for (size_t task=0;task<tasks;++task) {
+  tieredq_detail::parallel_for_dynamic(tasks, 1, [&](size_t task) {
     try {
       const size_t first=(task/segments)*chunk,count=std::min(chunk,rows-first);
       const size_t begin=std::min((task%segments)*segment_blocks*selection_block,size());
@@ -838,22 +843,23 @@ void TieredQIndex::search_batch_model(const float* queries,size_t rows,size_t k,
       std::lock_guard<std::mutex> lock(failure_mutex);
       if (!failure) failure=std::current_exception();
     }
-  }
+  }, tasks>1 ? workers : 1);
   if (failure) std::rethrow_exception(failure);
-#pragma omp parallel for schedule(static) num_threads(std::min(rows,available)) if(rows>1 && !omp_in_parallel())
-  for (size_t row=0;row<rows;++row) {
-    const size_t chunk_index=row/chunk,local=row%chunk;
-    std::vector<TieredQHit> hits; hits.reserve(segments*found);
-    for (size_t segment=0;segment<segments;++segment) {
-      const size_t task=chunk_index*segments+segment,offset=(task*chunk+local)*found;
-      for (size_t hit=0;hit<partial_counts[task*chunk+local];++hit)
-        hits.push_back({partial_scores[offset+hit],partial_ids[offset+hit]});
+  tieredq_detail::parallel_for_chunks(rows, [&](size_t chunk_begin, size_t chunk_end, size_t) {
+    for (size_t row = chunk_begin; row < chunk_end; ++row) {
+      const size_t chunk_index=row/chunk,local=row%chunk;
+      std::vector<TieredQHit> hits; hits.reserve(segments*found);
+      for (size_t segment=0;segment<segments;++segment) {
+        const size_t task=chunk_index*segments+segment,offset=(task*chunk+local)*found;
+        for (size_t hit=0;hit<partial_counts[task*chunk+local];++hit)
+          hits.push_back({partial_scores[offset+hit],partial_ids[offset+hit]});
+      }
+      std::sort(hits.begin(),hits.end(),better_hit);
+      for (size_t hit=0;hit<found;++hit) {
+        scores[row*found+hit]=hits[hit].score;
+        ids[row*found+hit]=hits[hit].id;
+      }
     }
-    std::sort(hits.begin(),hits.end(),better_hit);
-    for (size_t hit=0;hit<found;++hit) {
-      scores[row*found+hit]=hits[hit].score;
-      ids[row*found+hit]=hits[hit].id;
-    }
-  }
+  }, rows>1 ? std::min(rows,available) : 1);
 }
 } // namespace tq

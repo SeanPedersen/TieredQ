@@ -1,4 +1,4 @@
-// IVFGraphIndex: batched search over OpenMP workers, accessors and the versioned, checksummed byte format.
+// IVFGraphIndex: batched search over thread pool workers, accessors and the versioned, checksummed byte format.
 #include "ivf_graph_engine.h"
 #include "ivf_graph_state.h"
 #include "tieredq_blas_threads.h"
@@ -9,7 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <omp.h>
+#include "tieredq_parallel.h"
 #include <stdexcept>
 
 namespace tq {
@@ -151,12 +151,13 @@ void IVFGraphIndex::search(const float* queries, size_t rows, size_t k, const IV
   const size_t dims = s.dimensions(), block = ivf_graph::QueryEngine::block_queries;
   const size_t blocks = (rows + block - 1) / block;
   const tqd::BlasThreads single_blas(1);  // projection GEMMs run per worker
-#pragma omp parallel if (blocks > 1)
-  {
+  std::atomic<size_t> next{0};
+  tieredq_detail::parallel_workers(tieredq_detail::choose_workers(blocks, blocks > 1 ? 0 : 1), [&](size_t) {
     ivf_graph::QueryEngine engine(s, params);
     std::vector<ivf_graph::Scored> best;
-#pragma omp for schedule(dynamic, 1)
-    for (size_t b = 0; b < blocks; ++b) {
+    while (true) {
+      const size_t b = next.fetch_add(1, std::memory_order_relaxed);
+      if (b >= blocks) break;
       const size_t first = b * block, count = std::min(block, rows - first);
       engine.route(queries + first * dims, count);
       for (size_t j = 0; j < count; ++j) {
@@ -167,9 +168,9 @@ void IVFGraphIndex::search(const float* queries, size_t rows, size_t k, const IV
           scores[i * k + t] = found ? -best[t].first : -std::numeric_limits<float>::infinity();
           ids[i * k + t] = found ? s.ids[best[t].second] : ivf_graph::no_row;
         }
-      }
     }
-  }
+    }
+  });
 }
 
 size_t IVFGraphIndex::size() const { return state_->rows; }

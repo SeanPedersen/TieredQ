@@ -18,17 +18,10 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
-#include <omp.h>
+#include "tieredq_parallel.h"
+#include "tieredq_train_linalg.h"
 #include <stdexcept>
 #include <string>
-
-extern "C" {
-void ssyrk_(const char*, const char*, const int*, const int*, const float*, const float*, const int*, const float*,
-            float*, const int*);
-void dsyevr_(const char*, const char*, const char*, const int*, double*, const int*, const double*, const double*,
-             const int*, const int*, const double*, int*, double*, double*, const int*, int*, double*, const int*,
-             int*, const int*, int*);
-}
 
 namespace tq {
 namespace ivf_graph {
@@ -56,10 +49,11 @@ void train_pca(State& s, const float* rows, size_t count) {
   s.mean.resize(dims);
   for (size_t d = 0; d < dims; ++d) s.mean[d] = float(mean[d] / double(n));
   std::vector<float> sample(n * dims);
-#pragma omp parallel for schedule(static)
-  for (size_t i = 0; i < n; ++i)
+  tieredq_detail::parallel_for(n, [&](size_t i) {
     for (size_t d = 0; d < dims; ++d) sample[i * dims + d] = rows[picked[i] * dims + d] - s.mean[d];
+  });
 
+  const auto& linalg = tqd::TrainingLinalg::get();
   std::vector<double> scatter(dims * dims);
   {
     std::vector<float> scatter32(dims * dims, 0.0f);
@@ -67,7 +61,7 @@ void train_pca(State& s, const float* rows, size_t count) {
     const char lower = 'L', normal = 'N';
     const int di = int(dims), ni = int(n);
     const float one = 1.0f, zero = 0.0f;
-    ssyrk_(&lower, &normal, &di, &ni, &one, sample.data(), &di, &zero, scatter32.data(), &di);
+    linalg.syrk_f32(&lower, &normal, &di, &ni, &one, sample.data(), &di, &zero, scatter32.data(), &di);
     std::copy(scatter32.begin(), scatter32.end(), scatter.begin());
   }
   sample = {};
@@ -78,14 +72,16 @@ void train_pca(State& s, const float* rows, size_t count) {
   double work_query = 0;
   std::vector<double> values(dims), eigen(dims * kept);
   std::vector<int> support(2 * kept);
-  dsyevr_(&vectors, &by_index, &lower, &di, scatter.data(), &di, &none, &none, &il, &iu, &none, &found, values.data(),
-          eigen.data(), &di, support.data(), &work_query, &lwork, &iwork_query, &liwork, &info);
+  linalg.eigen_range(&vectors, &by_index, &lower, &di, scatter.data(), &di, &none, &none, &il, &iu, &none, &found,
+                     values.data(), eigen.data(), &di, support.data(), &work_query, &lwork, &iwork_query, &liwork,
+                     &info);
   lwork = int(work_query);
   liwork = iwork_query;
   std::vector<double> work(size_t(std::max(lwork, 1)));
   std::vector<int> iwork(size_t(std::max(liwork, 1)));
-  dsyevr_(&vectors, &by_index, &lower, &di, scatter.data(), &di, &none, &none, &il, &iu, &none, &found, values.data(),
-          eigen.data(), &di, support.data(), work.data(), &lwork, iwork.data(), &liwork, &info);
+  linalg.eigen_range(&vectors, &by_index, &lower, &di, scatter.data(), &di, &none, &none, &il, &iu, &none, &found,
+                     values.data(), eigen.data(), &di, support.data(), work.data(), &lwork, iwork.data(), &liwork,
+                     &info);
   if (info != 0 || size_t(found) != kept) throw std::runtime_error("IVFGraphIndex: PCA eigensolver failed");
   s.basis.assign(pca * dims, 0.0f);
   s.basis_offset.assign(pca, 0.0f);
@@ -144,13 +140,12 @@ tqd::CoarseQuantizer train_coarse(const State& s, const Projector& projector, co
     }
   }
   const tqd::TrainingRowSource source = [&](const uint32_t* positions, size_t n, float* out) {
-#pragma omp parallel for schedule(static)
-    for (size_t i = 0; i < n; ++i) {
+    tieredq_detail::parallel_for(n, [&](size_t i) {
       if (held)
         held->copy_row(picked[positions[i]], out + i * pca);
       else
         std::copy_n(sample_z.data() + size_t(positions[i]) * pca, pca, out + i * pca);
-    }
+    });
   };
   TieredQCoarseTraining training;
   training.assignment_supers = 0;
@@ -177,8 +172,9 @@ std::vector<uint32_t> assign_lists(const State& s, const tqd::CoarseQuantizer& c
   for (size_t first = 0; first < count; first += slab_rows) {
     const size_t n = std::min(slab_rows, count - first);
     if (held) {
-#pragma omp parallel for schedule(static)
-      for (size_t i = 0; i < n; ++i) held->copy_row(first + i, block.data() + i * pca);
+      tieredq_detail::parallel_for(n, [&](size_t i) {
+        held->copy_row(first + i, block.data() + i * pca);
+      });
     } else {
       projector.project(first, nullptr, n, slab.data(), block.data(), outside2.data() + first, true);
       projector.outside_energy(block.data(), n, outside2.data() + first);
@@ -239,13 +235,15 @@ FinePartition train_fine(const State& s, const Projector& projector, const HeldP
   }
   FinePartition part{std::vector<float>(lists * m * pca), std::vector<uint32_t>(count)};
   const tqd::BlasThreads single_blas(1);
-#pragma omp parallel
-  {
-    omp_set_num_threads(1);  // the trainer's own parallel regions run on this thread
+  std::atomic<size_t> next{0};
+  tieredq_detail::parallel_workers(tieredq_detail::choose_workers(lists), [&](size_t) {
     std::vector<float> rows, centroids, slab(held ? 0 : projector.slab_floats(list_project_rows));
     std::vector<uint32_t> labels;
-#pragma omp for schedule(dynamic, 1)
-    for (size_t list = 0; list < lists; ++list) {
+    while (true) {
+      const size_t index = next.fetch_add(1, std::memory_order_relaxed);
+      if (index >= lists) break;
+      const size_t list = index;
+      {
       const size_t first = list_begin[list], n = list_begin[list + 1] - first;
       const uint32_t* members = by_list.data() + first;
       rows.resize(n * pca);
@@ -264,7 +262,8 @@ FinePartition train_fine(const State& s, const Projector& projector, const HeldP
         add_cell_sums(rows.data(), n, pca, labels.data(), sums->cell_sum.data() + list * m * pca,
                       sums->list_sq.data() + list * pca);
     }
-  }
+    }
+  });
   return part;
 }
 
@@ -278,8 +277,9 @@ void encode_sketches_gathered(State& s, SketchTermBuffers& terms, const Projecto
   for (size_t first = 0; first < n; first += slab_rows) {
     const size_t count = std::min(slab_rows, n - first);
     if (held) {
-#pragma omp parallel for schedule(static)
-      for (size_t i = 0; i < count; ++i) held->copy_row(s.ids[first + i], block.data() + i * pca);
+      tieredq_detail::parallel_for(count, [&](size_t i) {
+        held->copy_row(s.ids[first + i], block.data() + i * pca);
+      });
     } else {
       projector.project(0, s.ids.data() + first, count, slab.data(), block.data(), nullptr, true);
     }

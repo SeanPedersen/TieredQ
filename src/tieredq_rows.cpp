@@ -1,3 +1,4 @@
+#include "tieredq_parallel.h"
 #include "tieredq/tieredq_rows.h"
 #include "tieredq_io.h"
 #include <algorithm>
@@ -261,12 +262,11 @@ TieredQIVFIndex::RowLoader sq8_row_loader(const int8_t* codes,size_t rows,std::v
   return [codes,rows,scales=std::move(scales),offsets=std::move(offsets)](const uint32_t* ids,size_t count,float* out) {
     const size_t d=scales.size();
     for (size_t i=0;i<count;++i) if (ids[i]>=rows) bad("SQ8 row id out of range");
-#pragma omp parallel for schedule(static) if(count>=sq8_parallel_rows)
-    for (size_t i=0;i<count;++i) {
+    tieredq_detail::parallel_for(count, [&](size_t i) {
       const int8_t* code=codes+size_t(ids[i])*d;
       float* row=out+i*d;
       for (size_t j=0;j<d;++j) row[j]=float(code[j])*scales[j]+offsets[j];
-    }
+    }, count>=sq8_parallel_rows ? 0 : 1);
   };
 }
 } // namespace tq

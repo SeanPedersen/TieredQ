@@ -3,7 +3,7 @@
 #include "tieredq_fast_dispatch.h"
 #include "tieredq_scan_lookup_neon.h"
 #include <arm_neon.h>
-#include <omp.h>
+#include "tieredq_parallel.h"
 
 namespace tq::tieredq_detail {
 struct FastScanQuery {
@@ -25,9 +25,9 @@ inline void scan_fast_neon(const FastScanCache& cache,const FastScanQuery& query
 }
 inline void scan_fast_neon_batch(const FastScanCache& cache,
     const std::vector<FastScanQuery>& queries,float* scores) {
-#pragma omp parallel for schedule(static) if(queries.size()>fast_scan_query_tile_neon && !omp_in_parallel())
-  for (size_t first=0;first<queries.size();first+=fast_scan_query_tile_neon)
-    scan_fast_neon_tile(cache,queries.data()+first,std::min(fast_scan_query_tile_neon,queries.size()-first),
-        0,cache.count,scores+first*cache.count,cache.count);
+  tieredq_detail::parallel_for_chunks((queries.size() + fast_scan_query_tile_neon - 1) / fast_scan_query_tile_neon, [&](size_t chunk_begin, size_t chunk_end, size_t) {
+    for (size_t first = chunk_begin * fast_scan_query_tile_neon; first < chunk_end * fast_scan_query_tile_neon; first+=fast_scan_query_tile_neon) scan_fast_neon_tile(cache,queries.data()+first,std::min(fast_scan_query_tile_neon,queries.size()-first),
+          0,cache.count,scores+first*cache.count,cache.count);
+  }, queries.size()>fast_scan_query_tile_neon ? 0 : 1);
 }
 } // namespace tq::tieredq_detail

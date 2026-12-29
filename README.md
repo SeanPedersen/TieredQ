@@ -187,7 +187,7 @@ The repository includes [Rust codec bindings](bindings/rust/README.md) for train
 
 ## C++
 
-Requires CMake 3.18+, a C++20 compiler, OpenMP, and BLAS/LAPACK (OpenBLAS or MKL recommended). `liburing` is optional for concurrent SSD tier reads.
+Requires CMake 3.18+ and a C++20 compiler (zero external BLAS, LAPACK, or OpenMP dependencies; compiles cleanly with GCC, Clang, or `ftlc`). `liburing` is optional on Linux for concurrent SSD tier reads.
 
 ```sh
 cmake -S . -B build

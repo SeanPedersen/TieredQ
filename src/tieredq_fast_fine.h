@@ -13,7 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
-#include <omp.h>
+#include "tieredq_parallel.h"
 #include <string>
 #include <vector>
 
@@ -406,30 +406,31 @@ struct FastFine {
       }
     }
     const size_t per_code_tiers=contiguous_nonfine ? first_nonfine : tiers.size();
-#pragma omp parallel for schedule(static) if(count>=256 && !omp_in_parallel())
-    for (size_t i=0;i<count;++i) {
-      const uint8_t* row=rows+i*model_stride;
-      uint8_t* out=prefix_rows ? prefix_rows+i*prefix_stride : nullptr;
-      uint8_t* fine=fine_rows ? fine_rows+i*fine_stride : nullptr;
-      if (out) std::memset(out,0,prefix_code);
-      if (fine) std::memset(fine,0,fine_stride);
-      for (size_t ti=0;ti<per_code_tiers;++ti) {
-        const auto& t=tiers[ti];
-        const uint32_t pbits=t.prefix_bits,fmask=(1u<<t.fine_bits)-1;
-        const uint32_t s_off=t.source_offset;
-        if (!pbits) {
-          if (fine) copy_bit_range(row,s_off,fine,t.fine_offset,size_t(t.dimensions)*t.bits);
-          continue;
+    tieredq_detail::parallel_for_chunks(count, [&](size_t chunk_begin, size_t chunk_end, size_t) {
+      for (size_t i = chunk_begin; i < chunk_end; ++i) {
+        const uint8_t* row=rows+i*model_stride;
+        uint8_t* out=prefix_rows ? prefix_rows+i*prefix_stride : nullptr;
+        uint8_t* fine=fine_rows ? fine_rows+i*fine_stride : nullptr;
+        if (out) std::memset(out,0,prefix_code);
+        if (fine) std::memset(fine,0,fine_stride);
+        for (size_t ti=0;ti<per_code_tiers;++ti) {
+          const auto& t=tiers[ti];
+          const uint32_t pbits=t.prefix_bits,fmask=(1u<<t.fine_bits)-1;
+          const uint32_t s_off=t.source_offset;
+          if (!pbits) {
+            if (fine) copy_bit_range(row,s_off,fine,t.fine_offset,size_t(t.dimensions)*t.bits);
+            continue;
+          }
+          for (uint32_t j=0;j<t.dimensions;++j) {
+            const uint32_t code=read_wide_code(row,s_off+j*t.bits,t.bits);
+            if (out) write_code(out,t.prefix_offset+j*pbits,pbits,code>>t.fine_bits);
+            if (fine && t.fine_bits) write_code(fine,t.fine_offset+j*t.fine_bits,t.fine_bits,code&fmask);
+          }
         }
-        for (uint32_t j=0;j<t.dimensions;++j) {
-          const uint32_t code=read_wide_code(row,s_off+j*t.bits,t.bits);
-          if (out) write_code(out,t.prefix_offset+j*pbits,pbits,code>>t.fine_bits);
-          if (fine && t.fine_bits) write_code(fine,t.fine_offset+j*t.fine_bits,t.fine_bits,code&fmask);
-        }
+        if (out && contiguous_nonfine && nonfine_bits) copy_bit_range(row,nonfine_src_bit,out,nonfine_dst_bit,nonfine_bits);
+        if (out) std::memcpy(out+prefix_code,row+model_code,metadata_bytes);
       }
-      if (out && contiguous_nonfine && nonfine_bits) copy_bit_range(row,nonfine_src_bit,out,nonfine_dst_bit,nonfine_bits);
-      if (out) std::memcpy(out+prefix_code,row+model_code,metadata_bytes);
-    }
+    }, count>=256 ? 0 : 1);
   }
 
   void extract_fine(const TieredQ& model,const uint8_t* rows,size_t count,uint8_t* fine_rows,size_t fine_stride=0) const {

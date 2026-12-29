@@ -7,10 +7,10 @@
 #include "tieredq_metric.h"
 #include <algorithm>
 #include <cmath>
-#include <omp.h>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -141,15 +141,16 @@ void batch_invariance(const TieredQ& codec,const std::vector<uint8_t>& codes,con
     require(std::equal(part.rows.begin(),part.rows.end(),expected.rows.begin()+3*dimensions),label+": decode depends on the batch");
     require(std::equal(part.offsets.begin(),part.offsets.end(),expected.offsets.begin()+3),label+": offsets depend on the batch");
   }
-  const int threads=omp_get_max_threads();
-  omp_set_num_threads(1);
+  const size_t threads=tq::get_num_threads();
+  tq::set_num_threads(1);
   const auto single=decode(codec,codes.data(),rows,TieredQReconstruction::codes);
-  omp_set_num_threads(threads);
+  tq::set_num_threads(threads);
   require(single.rows==expected.rows,label+": decode depends on the thread count");
   std::vector<float> nested(rows*dimensions);
-#pragma omp parallel for num_threads(2)
-  for (size_t i=0;i<rows;++i) codec.decode(codes.data()+i*stride,1,nested.data()+i*dimensions);
-  require(nested==expected.rows,label+": decode differs inside a parallel region");
+  std::thread t0([&] { for (size_t i=0;i<rows/2;++i) codec.decode(codes.data()+i*stride,1,nested.data()+i*dimensions); });
+  std::thread t1([&] { for (size_t i=rows/2;i<rows;++i) codec.decode(codes.data()+i*stride,1,nested.data()+i*dimensions); });
+  t0.join(); t1.join();
+  require(nested==expected.rows,label+": decode differs across concurrent threads");
 }
 
 void matches_scores(const TieredQ& codec,const std::vector<uint8_t>& codes,const std::string& label) {

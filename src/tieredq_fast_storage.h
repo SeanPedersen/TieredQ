@@ -1,5 +1,6 @@
 // Fast-only representation ownership, transactional append and versioned cache persistence.
 #pragma once
+#include "tieredq_parallel.h"
 #include "tieredq_io.h"
 #include "tieredq_scan_lookup_x86.h"
 
@@ -45,12 +46,19 @@ inline void append_fast_rows(FastScanCache& cache,size_t stride,size_t code_byte
   const size_t blocks=(total+block_docs-1)/block_docs,padded=blocks*block_docs;
   const Layout layout{code_bytes};
   int bad_centroid = 0, bad_payload = 0;
-#pragma omp parallel for schedule(static) reduction(|:bad_centroid,bad_payload) if(count >= 256 && !omp_in_parallel())
-  for (size_t i = 0; i < count; ++i) {
-    const uint8_t* row = rows + i * stride;
-    if (row[code_bytes] >= centroids) bad_centroid = 1;
-    else if (!std::isfinite(layout.factor(row)) || !std::isfinite(layout.correction(row))) bad_payload = 1;
-  }
+  std::mutex reduction_mutex;
+  tieredq_detail::parallel_for_chunks(count, [&](size_t chunk_begin, size_t chunk_end, size_t) {
+    auto local_bad_centroid = 0;
+    auto local_bad_payload = 0;
+    for (size_t i = chunk_begin; i < chunk_end; ++i) {
+      const uint8_t* row = rows + i * stride;
+      if (row[code_bytes] >= centroids) local_bad_centroid = 1;
+      else if (!std::isfinite(layout.factor(row)) || !std::isfinite(layout.correction(row))) local_bad_payload = 1;
+    }
+    std::lock_guard<std::mutex> lock(reduction_mutex);
+    bad_centroid |= local_bad_centroid;
+    bad_payload |= local_bad_payload;
+  }, count >= 256 ? 0 : 1);
   if (bad_centroid) bad("invalid fast centroid id");
   if (bad_payload) bad("nonfinite fp16 metadata");
   auto reserve=[](auto& values,size_t required) {
@@ -76,14 +84,13 @@ inline void append_fast_rows(FastScanCache& cache,size_t stride,size_t code_byte
   if (cache.compact_meta) {
     calibrate_compact_metadata(cache, base_doc, count, stride, code_bytes, centroids, rows);
   } else {
-#pragma omp parallel for schedule(static) if(count >= 1024 && !omp_in_parallel())
-    for (size_t i = 0; i < count; ++i) {
+    tieredq_detail::parallel_for(count, [&](size_t i) {
       const uint8_t* row = rows + i * stride;
       const size_t doc = base_doc + i;
       cache.factor[doc] = layout.half(row, layout.factor_offset());
       cache.correction[doc] = layout.half(row, layout.correction_offset());
       cache.centroid[doc] = row[code_bytes];
-    }
+    }, count >= 1024 ? 0 : 1);
   }
   pack_lookup_rows(*cache.lookup, rows, stride, base_doc, count);
   cache.count=total;cache.blocks=blocks;

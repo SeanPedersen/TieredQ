@@ -19,7 +19,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
-#include <omp.h>
+#include "tieredq_parallel.h"
 
 namespace tq {
 using tieredq_detail::BlasAssigner;
@@ -81,12 +81,13 @@ struct RowReader {
     const float* source=read(row,1,out);
     if (source!=out) std::copy_n(source,d,out);
   }
-  // read() split over the OpenMP workers.
+  // read() split over the thread pool workers.
   const float* read_parallel(size_t first,size_t count,std::vector<float>& buffer) const {
     if (borrows()) return rows+first*d;
     buffer.resize(product(count,d));
-#pragma omp parallel for schedule(static)
-    for (size_t r=0;r<count;++r) read(first+r,1,buffer.data()+r*d);
+    tieredq_detail::parallel_for(count, [&](size_t r) {
+      read(first+r,1,buffer.data()+r*d);
+    });
     return buffer.data();
   }
 };
@@ -198,8 +199,9 @@ struct TieredQIVFFlatIndex::State {
     auto picked=rng.choice(count,sample_rows);
     std::sort(picked.begin(),picked.end());
     const tieredq_detail::TrainingRowSource source=[&](const uint32_t* positions,size_t n,float* out) {
-#pragma omp parallel for schedule(static)
-      for (size_t i=0;i<n;++i) input.copy(picked[positions[i]],out+i*d);
+      tieredq_detail::parallel_for(n, [&](size_t i) {
+        input.copy(picked[positions[i]],out+i*d);
+      });
     };
     const bool emeans=config.trainer==TieredQIVFFlatTrainer::emeans;
     const TieredQCoarseTraining training{config.iterations,0,TieredQCoarseTraining{}.assignment_probes,
@@ -211,12 +213,11 @@ struct TieredQIVFFlatIndex::State {
     const size_t d=dimensions,count=size();
     codes=std::vector<int8_t>(); codec={};
     vectors.resize(product(count,d));
-#pragma omp parallel for schedule(static)
-    for (size_t pos=0;pos<count;++pos) {
+    tieredq_detail::parallel_for(count, [&](size_t pos) {
       float* row=vectors.data()+pos*d;
       input.copy(ids[pos],row);
       score_factors[pos]=l2() ? dot(row,row,d)/2 : 0.0f;
-    }
+    });
   }
 
   void store_codes(const RowReader& input,const SQ8Codec* given) {
@@ -225,11 +226,9 @@ struct TieredQIVFFlatIndex::State {
     scale_cosine=given && input.unit_rows;
     codec=given ? *given : trained_codec(input,count);
     codes.resize(product(count,d));
-#pragma omp parallel
-    {
+    tieredq_detail::parallel_for_chunks(count, [&](size_t chunk_begin, size_t chunk_end, size_t) {
       std::vector<float> row(d);
-#pragma omp for schedule(static)
-      for (size_t pos=0;pos<count;++pos) {
+      for (size_t pos = chunk_begin; pos < chunk_end; ++pos) {
         int8_t* code=codes.data()+pos*d;
         if (given) std::copy_n(input.codes+size_t(ids[pos])*d,d,code);
         else { input.copy(ids[pos],row.data()); codec.encode(row.data(),code); }
@@ -239,21 +238,20 @@ struct TieredQIVFFlatIndex::State {
           score_factors[pos]=l2() ? squared/2 : (squared>0 ? 1/std::sqrt(squared) : 0);
         } else score_factors[pos]=0;
       }
-    }
+    });
   }
 
   SQ8Codec trained_codec(const RowReader& input,size_t count) const {
     const size_t d=dimensions;
     SQ8Range range(d);
-#pragma omp parallel
-    {
+    std::mutex merge_mutex;
+    tieredq_detail::parallel_for_chunks(count, [&](size_t chunk_begin, size_t chunk_end, size_t) {
       SQ8Range local(d);
       std::vector<float> row(d);
-#pragma omp for schedule(static) nowait
-      for (size_t r=0;r<count;++r) { input.copy(r,row.data()); local.add(row.data()); }
-#pragma omp critical
+      for (size_t r = chunk_begin; r < chunk_end; ++r) { input.copy(r,row.data()); local.add(row.data()); }
+      std::lock_guard<std::mutex> lock(merge_mutex);
       range.merge(local);
-    }
+    });
     return SQ8Codec::spanning(range.low,range.high);
   }
 
@@ -267,11 +265,9 @@ struct TieredQIVFFlatIndex::State {
     for (size_t first=0;first<count;first+=chunk) {
       const size_t n=std::min(chunk,count-first);
       dots(centroids.data(),L,queries.read_parallel(first,n,buffer),n,d,closeness.data());
-#pragma omp parallel
-      {
+      tieredq_detail::parallel_for_chunks(n, [&](size_t chunk_begin, size_t chunk_end, size_t) {
         std::vector<uint32_t> order(L);
-#pragma omp for schedule(static)
-        for (size_t r=0;r<n;++r) {
+        for (size_t r = chunk_begin; r < chunk_end; ++r) {
           float* score=closeness.data()+r*L;
           for (size_t c=0;c<L;++c) score[c]-=coarse->half_norms[c];
           std::iota(order.begin(),order.end(),0u);
@@ -279,7 +275,7 @@ struct TieredQIVFFlatIndex::State {
           std::partial_sort(order.begin(),order.begin()+ptrdiff_t(nprobe),order.end(),better);
           std::copy_n(order.begin(),nprobe,probes.begin()+ptrdiff_t((first+r)*nprobe));
         }
-      }
+      });
     }
     return probes;
   }
@@ -312,14 +308,15 @@ struct TieredQIVFFlatIndex::State {
 
     const RowReader rows=stored();
     const size_t list_tile_rows=std::max<size_t>(1,list_tile_floats/d);
-    const int threads=omp_get_max_threads();
+    const int threads=int(tieredq_detail::max_threads());
     const BlasThreads single(1);  // each worker's sgemm stays on its own thread
-#pragma omp parallel num_threads(threads)
-    {
+    std::atomic<size_t> next{0};
+    tieredq_detail::parallel_workers(tieredq_detail::choose_workers(tasks.size(), threads), [&](size_t) {
       Workspace work;
       work.query.resize(d);
-#pragma omp for schedule(dynamic,1)
-      for (size_t t=0;t<tasks.size();++t) {
+      while (true) {
+        const size_t t = next.fetch_add(1, std::memory_order_relaxed);
+        if (t >= tasks.size()) break;
         const auto [begin,end]=tasks[t];
         const size_t n=end-begin;
         work.best_scores.assign(n*k,missing_score);
@@ -377,9 +374,9 @@ struct TieredQIVFFlatIndex::State {
             scores[out*k+j]=l2() ? 2*closeness-query_norm : closeness;
             out_ids[out*k+j]=work.best_ids[member*k+j];
           }
-        }
       }
-    }
+      }
+    });
   }
 };
 
