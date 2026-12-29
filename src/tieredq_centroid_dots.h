@@ -7,7 +7,11 @@
 #include <vector>
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #define TQ_CENTROID_DOTS_X86 1
+#define TQ_CENTROID_DOTS_LANES 1
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#define TQ_CENTROID_DOTS_LANES 1
+#include <arm_neon.h>
 #endif
 
 namespace tq::tieredq_detail {
@@ -28,17 +32,17 @@ void centroid_dot_tile(const float* lanes,const float* centroids,size_t d,size_t
   }
 }
 
-#ifdef TQ_CENTROID_DOTS_X86
 constexpr size_t single_query_centroids=centroid_fill_tile;
 constexpr size_t single_query_rows=4;  // up to here, one query at a time beats a mostly padded tile
+#ifdef TQ_CENTROID_DOTS_X86
 inline bool single_query_dots_supported() {
   static const bool supported=__builtin_cpu_supports("avx2");
   return supported;
 }
 // One query against single_query_centroids centroids given by their rows: SIMD lanes run across centroids, whose rows are
 // transposed four dimensions at a time. Two groups of eight hide the latency of the ordered additions.
-__attribute__((target("avx2"))) inline void single_query_dots_avx2(const float* query,const float* const* centroids,size_t d,
-                                                                   float* dots) {
+__attribute__((target("avx2"))) inline void single_query_dots(const float* query,const float* const* centroids,size_t d,
+                                                              float* dots) {
   constexpr size_t groups=2,lanes=8,dims=4;
   __m256 sum[groups]={_mm256_setzero_ps(),_mm256_setzero_ps()};
   size_t i=0;
@@ -64,6 +68,33 @@ __attribute__((target("avx2"))) inline void single_query_dots_avx2(const float* 
   for (size_t group=0;group<groups;++group) _mm256_storeu_ps(dots+group*lanes,sum[group]);
   for (;i<d;++i) for (size_t id=0;id<single_query_centroids;++id) dots[id]+=query[i]*centroids[id][i];
 }
+#elif defined(TQ_CENTROID_DOTS_LANES)
+inline bool single_query_dots_supported() { return true; }
+// Same layout in four groups of four centroids.
+inline void single_query_dots(const float* query,const float* const* centroids,size_t d,float* dots) {
+  constexpr size_t lanes=4,groups=single_query_centroids/lanes,dims=4;
+  float32x4_t sum[groups];
+  for (auto& group:sum) group=vdupq_n_f32(0);
+  size_t i=0;
+  for (;i+dims<=d;i+=dims) {
+    const float32x4_t q=vld1q_f32(query+i);
+    for (size_t group=0;group<groups;++group) {
+      const float* const* base=centroids+group*lanes;
+      const float32x4x2_t low=vzipq_f32(vld1q_f32(base[0]+i),vld1q_f32(base[2]+i));
+      const float32x4x2_t high=vzipq_f32(vld1q_f32(base[1]+i),vld1q_f32(base[3]+i));
+      const float32x4x2_t first=vzipq_f32(low.val[0],high.val[0]),last=vzipq_f32(low.val[1],high.val[1]);
+      // Separate multiplies and adds: a fused product would change the bits.
+      float32x4_t s=sum[group];
+      s=vaddq_f32(s,vmulq_laneq_f32(first.val[0],q,0));
+      s=vaddq_f32(s,vmulq_laneq_f32(first.val[1],q,1));
+      s=vaddq_f32(s,vmulq_laneq_f32(last.val[0],q,2));
+      s=vaddq_f32(s,vmulq_laneq_f32(last.val[1],q,3));
+      sum[group]=s;
+    }
+  }
+  for (size_t group=0;group<groups;++group) vst1q_f32(dots+group*lanes,sum[group]);
+  for (;i<d;++i) for (size_t id=0;id<single_query_centroids;++id) dots[id]+=query[i]*centroids[id][i];
+}
 #else
 inline bool single_query_dots_supported() { return false; }
 #endif
@@ -71,12 +102,12 @@ inline bool single_query_dots_supported() { return false; }
 // Calls emit(id, dot) for each of the listed centroids; needs single_query_dots_supported().
 template<class Emit>
 void for_listed_centroid_dots(const float* query,const float* centroids,size_t d,const uint8_t* ids,size_t count,Emit emit) {
-#ifdef TQ_CENTROID_DOTS_X86
+#ifdef TQ_CENTROID_DOTS_LANES
   for (size_t first=0;first<count;first+=single_query_centroids) {
     const size_t live=std::min(single_query_centroids,count-first);
     const float* rows[single_query_centroids]; float dots[single_query_centroids];
     for (size_t lane=0;lane<single_query_centroids;++lane) rows[lane]=centroids+size_t(ids[first+std::min(lane,live-1)])*d;
-    single_query_dots_avx2(query,rows,d,dots);
+    single_query_dots(query,rows,d,dots);
     for (size_t lane=0;lane<live;++lane) emit(size_t(ids[first+lane]),dots[lane]);
   }
 #else
@@ -88,14 +119,14 @@ void for_listed_centroid_dots(const float* query,const float* centroids,size_t d
 template<class Emit>
 void for_each_centroid_dot(const float* queries,size_t rows,const float* centroids,size_t count,size_t d,Emit emit) {
   size_t id=0;
-#ifdef TQ_CENTROID_DOTS_X86
+#ifdef TQ_CENTROID_DOTS_LANES
   if (rows<=single_query_rows && single_query_dots_supported()) {
     float dots[single_query_centroids];
     for (;id+single_query_centroids<=count;id+=single_query_centroids) {
       const float* tile[single_query_centroids];
       for (size_t lane=0;lane<single_query_centroids;++lane) tile[lane]=centroids+(id+lane)*d;
       for (size_t row=0;row<rows;++row) {
-        single_query_dots_avx2(queries+row*d,tile,d,dots);
+        single_query_dots(queries+row*d,tile,d,dots);
         for (size_t lane=0;lane<single_query_centroids;++lane) emit(id+lane,row,dots[lane]);
       }
     }

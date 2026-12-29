@@ -534,7 +534,7 @@ void lane_decoding_test() {
       std::vector<uint8_t> expected(count*stride,untouched),actual=expected;
       for (size_t i=0;i<count;++i)
         fast_rows::read_lookup_codes(program,gathered.data()+i,fast_rows::decode_lanes,packed,expected.data()+i*stride);
-      fast_rows::read_lookup_codes_avx2(program,gathered.data(),fast_rows::decode_lanes,count,columns,actual.data(),stride);
+      fast_rows::read_lookup_code_lanes(program,gathered.data(),fast_rows::decode_lanes,count,columns,actual.data(),stride);
       require(actual==expected,"lane decoding differs from the one-document decoder");
     }
   }
@@ -575,7 +575,7 @@ void lane_dots_test() {
       prefix_row[lane]=prefix_rows.data()+(first+lane)*prefix_bytes;
       fine_row[lane]=fine_rows.data()+(first+lane)*fine_bytes;
     }
-    fine_dots_avx2(fine.tiers,levels,prefix_row,prefix_bytes,fine_row,fine_bytes,weights.data(),dots);
+    fine_dots(fine.tiers,levels,prefix_row,prefix_bytes,fine_row,fine_bytes,weights.data(),dots);
     for (size_t lane=0;lane<fine_dot_lanes;++lane)
       require(dots[lane]==fine.dot(levels,prefix_row[lane],fine_row[lane],weights.data()),"lane dots change a score");
   }

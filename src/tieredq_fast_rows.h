@@ -2,7 +2,7 @@
 #pragma once
 #include "tieredq/tieredq.h"
 #include "tieredq_fast_storage.h"
-#include "tieredq_fast_rows_avx2.h"
+#include "tieredq_fast_rows_lanes.h"
 #include <array>
 #include <climits>
 #include <numeric>
@@ -162,7 +162,7 @@ class FastRowReader {
     if (lanes) {
       thread_local std::vector<uint8_t> columns;
       for (size_t i=0;i<count;i+=decode_lanes)
-        read_lookup_codes_avx2(program_,gathered.data()+i,slots,std::min(decode_lanes,count-i),columns,rows+i*stride_,stride_);
+        read_lookup_code_lanes(program_,gathered.data()+i,slots,std::min(decode_lanes,count-i),columns,rows+i*stride_,stride_);
     } else {
       for (size_t i=0;i<count;++i) read_lookup_codes(program_,gathered.data()+i,slots,packed,rows+i*stride_);
     }

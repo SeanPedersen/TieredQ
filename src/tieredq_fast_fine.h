@@ -551,7 +551,7 @@ struct FastFine {
     if (fine_dot_lanes_supported()) for (;i+fine_dot_lanes<=count;i+=fine_dot_lanes) {
       const uint8_t* prefix_rows[fine_dot_lanes]; const uint8_t* fine_rows[fine_dot_lanes]; float dots[fine_dot_lanes];
       for (size_t lane=0;lane<fine_dot_lanes;++lane) { prefix_rows[lane]=prefix_row(i+lane); fine_rows[lane]=fine_row(i+lane); }
-      fine_dots_avx2(tiers,levels,prefix_rows,prefix.code_bytes(),fine_rows,fine_bytes,weights,dots);
+      fine_dots(tiers,levels,prefix_rows,prefix.code_bytes(),fine_rows,fine_bytes,weights,dots);
       for (size_t lane=0;lane<fine_dot_lanes;++lane) emit(i+lane,dots[lane]);
     }
     for (;i<count;++i) emit(i,dot(levels,prefix_row(i),fine_row(i),weights));
