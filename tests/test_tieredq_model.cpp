@@ -4,7 +4,6 @@
 #include "tieredq_layout.h"
 #include "tieredq_encode.h"
 #include "tieredq_train_linalg.h"
-#include "tieredq_blas_threads.h"
 #include "tieredq_train_kmeans.h"
 #include "tieredq_train_stats.h"
 #include "tieredq_train_covariance.h"
@@ -298,7 +297,6 @@ void parallel_covariance() {
   auto fill=[&](size_t first,size_t count,double* output) {
     std::copy_n(input.data()+first*dimensions,count*dimensions,output);
   };
-  const BlasThreads threads(1);
   const auto reference=linalg.covariance_chunked(int(dimensions),rows,fill);
   const auto actual=linalg.covariance_parallel(int(dimensions),rows,fill);
   for (size_t col=0;col<dimensions;++col)

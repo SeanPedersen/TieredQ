@@ -140,20 +140,19 @@ class FastRowReader {
     const auto& lookup=*cache.lookup;
     const size_t pairs=lookup.pairs();
     thread_local std::vector<uint32_t> packed; thread_local std::vector<uint8_t> gathered;
-    thread_local std::vector<const uint8_t*> first; thread_local std::vector<size_t> strides;
-    packed.resize(ranks_); gathered.resize(count*pairs); first.resize(count); strides.resize(count);
+    thread_local std::vector<const uint8_t*> first;
+    packed.resize(ranks_); gathered.resize(count*pairs); first.resize(count);
     for (size_t i=0;i<count;++i) {
       const size_t block=docs[i]/lookup_block_docs;
       first[i]=lookup.codes.data()+block*pairs*lookup_block_docs+docs[i]%lookup_block_docs;
-      strides[i]=lookup.stride(block);
     }
     // Pair-major copy: contiguous stores here, and each document decodes at stride count.
     constexpr size_t prefetch_pairs=16;
     for (size_t p=0;p<pairs;++p) {
       uint8_t* out=gathered.data()+p*count;
       for (size_t i=0;i<count;++i) {
-        if (p+prefetch_pairs<pairs) __builtin_prefetch(first[i]+(p+prefetch_pairs)*strides[i]);
-        out[i]=first[i][p*strides[i]];
+        if (p+prefetch_pairs<pairs) __builtin_prefetch(first[i]+(p+prefetch_pairs)*lookup_block_docs);
+        out[i]=first[i][p*lookup_block_docs];
       }
     }
     for (size_t i=0;i<count;++i) read_lookup_codes(program_,gathered.data()+i,count,packed,rows+i*stride_);

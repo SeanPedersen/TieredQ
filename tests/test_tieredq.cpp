@@ -355,7 +355,6 @@ void tieredq_emeans_tests();
 void tieredq_ivf_training_tests();
 void tieredq_ivf_flat_tests();
 void tieredq_nested_tests();
-void tieredq_blocks_tests();
 void tieredq_fast_fine_tests();
 void tieredq_defaults_tests();
 void tieredq_manifolds_tests();
@@ -384,7 +383,6 @@ int main() {
     tieredq_fast_fine_tests();
     tieredq_defaults_tests();
     tieredq_manifolds_tests();
-    tieredq_blocks_tests();
     fast_scan_test();
     fast_scan_test(128,4);
     tieredq_projection_tests();

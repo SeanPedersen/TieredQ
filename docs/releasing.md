@@ -5,7 +5,7 @@ maintainer's PyPI credentials. There is no GitHub release workflow.
 
 ## Build and validate
 
-The Mac needs uv, a C++20 compiler, CMake and Homebrew `libomp`. Hartmut needs
+The Mac needs uv, a C++20 compiler, and CMake. Hartmut needs
 uv and a running Docker daemon accessible to the SSH user. The default SSH
 host is `sean@hartmut`; override it with `--linux-host user@host`.
 
@@ -41,14 +41,12 @@ terminal. A failed command stops the release; it never proceeds to upload.
 
 Linux wheels require glibc 2.28 or newer. macOS wheels target the build Mac's
 architecture (Apple Silicon on the current release machine). The build requests
-macOS 14 as its baseline; delocate raises the wheel's minimum macOS version when
-bundled libraries require a newer version. Inspect the final wheel tags before
-publishing. A lower deployment target requires a compatible build of `libomp`;
-setting `MACOSX_DEPLOYMENT_TARGET` explicitly also asks delocate to enforce it.
-The current release Mac's Homebrew `libomp` produces macOS 26+ wheels.
+macOS 14 as its baseline (`MACOSX_DEPLOYMENT_TARGET=14.0`); delocate verifies
+the wheel's dependencies and minimum macOS version. Inspect the final wheel tags
+before publishing.
 Intel macOS, Linux ARM, Windows, musl Linux and free-threaded Python are outside
 this initial release set. Other supported environments can build from source
-with the native dependencies described in the README.
+with a C++20 compiler and CMake.
 
 Optional Linux io_uring support is disabled in release wheels for a consistent
 dependency set; source builds retain automatic detection. Bundled-library

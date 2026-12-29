@@ -181,7 +181,6 @@ class SuperRestriction {
       for (size_t at=begin[s];at<begin[s+1];at+=block_rows) work.push_back({s,at,std::min(block_rows,begin[s+1]-at)});
     best_.assign(probed_.size(),-std::numeric_limits<float>::infinity());
     best_ids_.assign(probed_.size(),std::numeric_limits<uint32_t>::max());
-    const BlasThreads single(1);  // each worker's sgemm stays on its own thread
     std::atomic<size_t> next{0};
     tieredq_detail::parallel_workers(tieredq_detail::choose_workers(work.size()), [&](size_t) {
       std::vector<float> block,dots;
@@ -221,7 +220,6 @@ class SuperRestriction {
     std::vector<float> half(supers_),closeness(product(std::min(chunk_rows,n),supers_));
     half_norms(means_.data(),supers_,d_,half.data());
     for (size_t s=0;s<supers_;++s) if (member_offsets_[s]==member_offsets_[s+1]) half[s]=std::numeric_limits<float>::infinity();
-    const BlasThreads threads;
     const auto& linalg=TrainingLinalg::get();
     for (size_t first=0;first<n;first+=chunk_rows) {
       const size_t m=std::min(chunk_rows,n-first);

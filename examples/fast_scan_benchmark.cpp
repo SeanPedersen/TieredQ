@@ -1,4 +1,4 @@
-// Single-thread end-to-end exact/fast comparison using an existing index and held-out float32 queries.
+// Single-thread end-to-end exact/fast comparison using an existing full-mode index and held-out float32 queries.
 // Separate mode measures warm steady state; alternating mode also exposes competition between both caches.
 // Optional truth.u32 contains ten little-endian uint32 neighbor ids per selected query, starting at row zero.
 #include <tieredq/tieredq.h>
@@ -94,6 +94,8 @@ int main(int argc,char** argv) {
     tq::set_num_threads(1);
     auto index=tq::TieredQIndex::load(argv[1]);
     if (index.size()<top_k) throw std::runtime_error("benchmark requires at least ten documents");
+    if (index.mode()!=tq::TieredQIndexMode::full)
+      throw std::runtime_error("benchmark requires a full-mode index so search() runs exact bit-plane scoring");
     const auto queries=read_rows<float>(argv[2],first,count,index.codec().config().dimensions);
     const auto truth=argc>6 ? read_rows<uint32_t>(argv[6],0,count,top_k) : std::vector<uint32_t>{};
     if (std::any_of(truth.begin(),truth.end(),[&](uint32_t id){return id>=index.size();}))

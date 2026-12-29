@@ -103,7 +103,7 @@ inline void scan_lookup_chunks_avx512(const FastScanCache& c, const FastScanLook
   const auto& lookup=*c.lookup;
   __m512 dots[Chunks][4];
   lookup_chunks_avx512<Chunks>(lookup,q,lookup.codes.data()+block*lookup.pairs()*lookup_block_docs,first_chunk,dots,
-                               lookup.stride(block));
+                               lookup_block_docs);
   for(size_t chunk=0;chunk<Chunks;++chunk)for(size_t t=0;t<4;++t){
     const size_t doc=block*lookup_block_docs+(first_chunk+chunk)*lookup_chunk_docs+t*lookup_vector_docs;
     if(doc>=first && doc<first+count)lookup_epilogue(c,q,doc,dots[chunk][t],out,first,first+count,fixed_cid);

@@ -7,7 +7,6 @@
 #include "ivf_graph_build.h"
 #include "ivf_graph_engine.h"
 #include "ivf_graph_projector.h"
-#include "tieredq_blas_threads.h"
 #include "tieredq_ivf_assign.h"
 #include "tieredq_layout.h"
 #include "tieredq_train_emeans.h"
@@ -57,7 +56,6 @@ void train_pca(State& s, const float* rows, size_t count) {
   std::vector<double> scatter(dims * dims);
   {
     std::vector<float> scatter32(dims * dims, 0.0f);
-    const tqd::BlasThreads threads;
     const char lower = 'L', normal = 'N';
     const int di = int(dims), ni = int(n);
     const float one = 1.0f, zero = 0.0f;
@@ -108,7 +106,6 @@ void project_rows(const State& s, const Projector& projector, size_t count, Held
   outside2.resize(count);
   std::vector<float> slab(projector.slab_floats(std::min(count, project_chunk)));
   std::vector<float> block(held.half() ? std::min(count, project_chunk) * pca : 0);
-  const tqd::BlasThreads threads;
   for (size_t first = 0; first < count; first += project_chunk) {
     const size_t n = std::min(project_chunk, count - first);
     float* z = held.half() ? block.data() : held.f32() + first * pca;
@@ -132,7 +129,6 @@ tqd::CoarseQuantizer train_coarse(const State& s, const Projector& projector, co
     std::vector<float> slab(projector.slab_floats(std::min(sample, slab_rows)));
     std::vector<uint32_t> ids(std::min(sample, slab_rows));
     sample_z.resize(sample * pca);
-    const tqd::BlasThreads threads;
     for (size_t first = 0; first < sample; first += slab_rows) {
       const size_t rows = std::min(slab_rows, sample - first);
       for (size_t i = 0; i < rows; ++i) ids[i] = uint32_t(picked[first + i]);
@@ -168,7 +164,6 @@ std::vector<uint32_t> assign_lists(const State& s, const tqd::CoarseQuantizer& c
   std::vector<float> slab(held ? 0 : projector.slab_floats(std::min(count, slab_rows)));
   std::vector<float> block(std::min(count, slab_rows) * pca);
   if (!held) outside2.resize(count);
-  const tqd::BlasThreads threads;
   for (size_t first = 0; first < count; first += slab_rows) {
     const size_t n = std::min(slab_rows, count - first);
     if (held) {
@@ -234,7 +229,6 @@ FinePartition train_fine(const State& s, const Projector& projector, const HeldP
     for (size_t r = 0; r < count; ++r) by_list[cursor[list_of[r]]++] = uint32_t(r);
   }
   FinePartition part{std::vector<float>(lists * m * pca), std::vector<uint32_t>(count)};
-  const tqd::BlasThreads single_blas(1);
   std::atomic<size_t> next{0};
   tieredq_detail::parallel_workers(tieredq_detail::choose_workers(lists), [&](size_t) {
     std::vector<float> rows, centroids, slab(held ? 0 : projector.slab_floats(list_project_rows));
@@ -273,7 +267,6 @@ void encode_sketches_gathered(State& s, SketchTermBuffers& terms, const Projecto
                               const std::vector<float>& outside2, const std::vector<float>& decoded) {
   const size_t n = s.rows, pca = s.pca_dims, slab_rows = std::min(n, held ? project_chunk : stream_rows(s));
   std::vector<float> slab(held ? 0 : projector.slab_floats(slab_rows)), block(slab_rows * pca);
-  const tqd::BlasThreads threads;
   for (size_t first = 0; first < n; first += slab_rows) {
     const size_t count = std::min(slab_rows, n - first);
     if (held) {

@@ -98,7 +98,7 @@ struct TieredQConfig {
   // Fine tiers refine a 6..8-bit Lloyd-Max prefix up to max_tier_bits. The fast scan
   // reads only each code's top max_scan_bits (its prefix) before rescoring its candidates exactly, at the same stored
   // bytes. Models get them whenever the allocation codes ranks wider than the prefix. The flat TieredQIndex,
-  // TieredQIVFIndex and TieredQFastBlocks serve fine-tier models; other indexes reject them, so train their models with
+  // and TieredQIVFIndex serve fine-tier models; other indexes reject them, so train their models with
   // fine_tiers off.
   bool fine_tiers = true;
   uint32_t max_tier_bits = 12;
@@ -171,7 +171,6 @@ struct TieredQPanels {
 class TieredQRowFileWriter;
 class TieredQIndex;
 class TieredQNestedIVFIndex;
-class TieredQFastBlocks;
 class TieredQ {
  public:
   static TieredQ train(TieredQConfig config, const float* sample, size_t rows, uint64_t seed = 0);
@@ -204,7 +203,7 @@ class TieredQ {
   size_t memory_bytes() const;
   uint32_t model_id() const;
   // Reconstructs count encoded rows into count * config().dimensions floats: approximate input vectors (normalized for
-  // cosine). Parallel over row blocks outside OpenMP regions with bounded scratch per thread; a row decodes to the same
+  // cosine). TieredQ's native C++20 thread pool processes row blocks with bounded scratch per thread; a row decodes to the same
   // values in any batch. With score_equivalent rows, up to float rounding and without a learned query decoder:
   //   inner product: score = <q, row>;  cosine: score = <q / |q|, row>;
   //   L2: score mapped to negative squared distance (map_scores) = 2 * (<q, row> + offset) - |q|^2.
@@ -229,7 +228,7 @@ class TieredQ {
   // in model space: the metric's normalized or lifted vectors (model_dimensions() wide); TieredQIndex maps L2 scores
   // to negative squared distances.
   std::vector<uint8_t> encode(const float* rows, size_t count) const;
-  // Writes count * bytes_per_vector() bytes; parallel over row blocks outside OpenMP regions.
+  // Writes count * bytes_per_vector() bytes; uses the native thread pool for row blocks.
   // Optional output receives the stored, rounded centroid correction for each row.
   // Metadata uses round-to-nearest-even binary16 and rejects overflow/nonfinite values.
   void encode(const float* rows, size_t count, uint8_t* out, float* corrections = nullptr) const;
@@ -242,7 +241,7 @@ class TieredQ {
   // query_weights of a query block through two BLAS sgemms (projection and centroid scores, FMA): equal to
   // query_weights up to float rounding, several times faster on wide models (e.g. 257 -> ~60 us per query at 1536
   // dimensions). Builds a cached fp32 basis (model_dimensions() x coded ranks, counted in memory_bytes() once built) on
-  // first use; BLAS runs on at most the caller's OpenMP threads (one inside a parallel region). Models with a learned
+  // first use; projection uses the native thread pool. Models with a learned
   // query decoder fall back to query_weights.
   std::vector<TieredQQuery> query_weights_gemm(const float* vectors, size_t rows) const;
   void score(const uint8_t* payload, size_t count, const TieredQQuery& query,
@@ -251,8 +250,8 @@ class TieredQ {
   // and call the model_* variants, which take model_dimensions() floats per vector.
   size_t model_dimensions() const;
   void lift_queries(const float* queries, size_t count, float* out) const;
-  // Maps count model-space scores of one input-space query (config().dimensions floats), as score() and
-  // TieredQFastBlocks scanners return them, in place to the metric's scores, exactly as TieredQIndex search does:
+  // Maps count model-space scores returned by score() for one input-space query (config().dimensions floats)
+  // in place to the metric's scores, exactly as TieredQIndex search does:
   // unchanged for inner product and cosine, negative squared distances for L2.
   void map_scores(const float* query, float* scores, size_t count) const;
   TieredQQuery model_query(const float* vector) const;
@@ -302,7 +301,6 @@ class TieredQ {
   friend class TieredQIndex;
   friend class TieredQIVFIndex;
   friend struct tieredq_detail::FastQueryBasis;
-  friend class TieredQFastBlocks;
   friend class TieredQNestedIVFIndex;
   friend struct tieredq_detail::TieredQAccess;
   TieredQ() = default;
@@ -425,7 +423,7 @@ class TieredQIndex {
   // Full scan using fast data, or exact fallback when an exact-mode cache is absent.
   std::vector<TieredQHit> search_fast(const float* query, size_t k) const;
   // Batched search over rows x dimensions queries. Results are rows x min(k, size()) in
-  // row-major order; the caller owns both output arrays. Runs OpenMP workers internally.
+  // row-major order; the caller owns both output arrays. Uses TieredQ's native thread pool.
   void search_batch(const float* queries, size_t rows, size_t k,
                     float* scores, uint32_t* ids) const;
   // Same contract as search_batch, using fast data. A portable scorer handles saved
@@ -455,7 +453,6 @@ class TieredQIndex {
   // Fills an empty fast-mode index from a serialized fast payload (tieredq_index_read.h).
   template<class Reader> void read_fast_payload(Reader& reader, size_t rows, bool allow_implicit_centroid = false);
   friend class TieredQIVFIndex;
-  friend class TieredQFastBlocks;
   std::shared_ptr<tieredq_detail::FastScanCache> make_fast_storage(
       const uint8_t* rows, size_t count, bool compact_meta = true) const;
   TieredQ codec_;
@@ -499,7 +496,7 @@ class TieredQIndex {
 // at no extra storage; otherwise build trains a separate k-means coarse quantizer with that many lists (seeded sample
 // of at least 32,768 or 64 rows per list, or the sample given to train_lists) and stores its centroids. Coarse lists
 // live in model space for inner product and cosine, and in input space for L2 (plain L2 k-means: the L2 lift's model
-// space is dominated by row norms; L2 indexes saved before payload version 4 keep their model-space lists). Lists are
+// space is dominated by row norms). Lists are
 // stored contiguously in one fast representation, so every list scan uses the flat index's kernels; each list starts
 // on a 32-document boundary (padded with copies of its last row, which are never returned). Search ranks lists by
 // distance to the query in the coarse quantizer's space and scans the nearest nprobe nonempty lists. Ids are input
@@ -629,7 +626,7 @@ class TieredQIVFIndex {
   void set_coarse_training(TieredQCoarseTraining training);
   // The training later builds use: the one set, else automatic(lists()) (coarse indexes only).
   TieredQCoarseTraining coarse_training() const;
-  // Floats per coarse centroid: the input dimensions, plus the lift's one for L2 indexes saved before version 4.
+  // Floats per coarse centroid in the routing space.
   size_t coarse_dimensions() const { return input_space_coarse_ ? codec().config().dimensions : codec().model_dimensions(); }
   void build(const float* rows, size_t count);
   // Fills out (count x config().dimensions floats, row-major) with the input rows ids[0..count), for builds whose rows
@@ -656,7 +653,7 @@ class TieredQIVFIndex {
   std::vector<TieredQHit> search(const float* query, size_t k, size_t nprobe, TieredQPruning pruning = {},
                                  TieredQRouting routing = {}) const;
   // Results are rows x min(k, size()) in row-major order; slots past the probed rows hold id UINT32_MAX and
-  // score -inf. Queries are split across OpenMP workers; a single query scans on the calling thread.
+  // score -inf. Queries are split across TieredQ's native thread pool; a single query scans on the calling thread.
   void search_batch(const float* queries, size_t rows, size_t k, size_t nprobe, float* scores, uint32_t* ids,
                     TieredQPruning pruning = {}, TieredQRouting routing = {}) const;
   // The same searches with the queries' codec().query_weights() prepared by the caller, which can reuse
@@ -752,8 +749,7 @@ class TieredQIVFIndex {
   std::optional<TieredQCoarseTraining> coarse_training_;  // unset: automatic(lists)
   TieredQBuildStats build_stats_;
   // Coarse centroids live in input space (new L2 indexes: plain L2 k-means, assignment and ranking on the input
-  // vectors) instead of the codec's model space (inner product, cosine, and L2 indexes saved before payload version 4,
-  // whose lifted space is dominated by row norms).
+  // vectors) instead of the codec's model space (inner product and cosine).
   bool input_space_coarse_ = false;
   // Rows [first, first + count) in the coarse quantizer's space.
   const float* coarse_rows(const float* rows, size_t first, size_t count, std::vector<float>& buffer) const;

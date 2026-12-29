@@ -26,16 +26,12 @@ struct FastLookupGroup { uint32_t count, bits; std::array<LookupSlot,lookup_code
 struct FastScanLookupCache {
   FastQueryProjection projection;
   std::vector<FastLookupGroup> groups;
-  BlockArray<uint8_t> codes;
+  std::vector<uint8_t> codes;
   std::vector<std::vector<float>> levels;
   std::vector<std::vector<float>> tier_levels; // optional per-tier prefix codebooks for narrow bit-splits
   AdditiveSplits splits; // per code width, present when that codebook is additive
   std::vector<uint32_t> section_ends; // exclusive last group of each section of groups sharing a table scale
   std::vector<float> code_probability; // per group and nibble code, for unit-Gaussian coordinates (pruning bounds)
-  // A view of one caller block (TieredQFastBlocks) may end on a shorter block: tail_block's pair rows are tail_docs
-  // apart (a multiple of lookup_vector_docs, with read slack after it); every other block keeps lookup_block_docs.
-  size_t tail_block = SIZE_MAX, tail_docs = lookup_block_docs;
-  size_t stride(size_t block) const { return block==tail_block ? tail_docs : lookup_block_docs; }
   size_t pairs() const { return lookup_group_bytes(groups.size()); }
   size_t allocated_bytes() const {
     size_t bytes=sizeof(*this)+projection.allocated_bytes()+groups.capacity()*sizeof(FastLookupGroup)+codes.capacity();
@@ -112,7 +108,7 @@ inline uint32_t lookup_group_code(const FastScanLookupCache& cache,const FastLoo
 }
 inline size_t fast_lookup_position(const FastScanLookupCache& cache,size_t doc,size_t group) {
   const size_t block=doc/lookup_block_docs;
-  return block*cache.pairs()*lookup_block_docs+group/lookup_pair_groups*cache.stride(block)+doc%lookup_block_docs;
+  return block*cache.pairs()*lookup_block_docs+group/lookup_pair_groups*lookup_block_docs+doc%lookup_block_docs;
 }
 // Hoists split-table pointers out of the per-document packing loop for one nibble group.
 struct FastGroupPacker {
@@ -168,7 +164,7 @@ inline void pack_lookup_rows(FastScanLookupCache& lookup, const uint8_t* rows, s
     const size_t i0 = lead + b * lookup_block_docs;
     const size_t n = std::min(lookup_block_docs, rest - b * lookup_block_docs);
     const size_t block_idx = (start_doc / lookup_block_docs) + b;
-    const size_t block_stride = lookup.stride(block_idx);
+    const size_t block_stride = lookup_block_docs;
     uint8_t* block_dst = lookup.codes.data() + block_idx * pairs * lookup_block_docs;
     for (size_t p = 0; p < pairs; ++p) {
       uint8_t* dst = block_dst + p * block_stride;

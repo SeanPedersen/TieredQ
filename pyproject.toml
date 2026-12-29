@@ -31,7 +31,7 @@ cmake.build-type = "Release"
 wheel.packages = ["python/tieredq"]
 build-dir = "build/{wheel_tag}"
 install.components = ["python"]
-sdist.exclude = ["benchmark/**", "ann-prototypes/**", ".codegraph/**", "dist/**", ".github/**", "uv.lock", "faiss-tieredq/**"]
+sdist.exclude = ["benchmark/**", ".codegraph/**", "dist/**", ".github/**", "uv.lock"]
 
 [tool.scikit-build.cmake.define]
 TIEREDQ_TESTS = "OFF"

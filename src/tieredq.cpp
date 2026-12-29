@@ -9,7 +9,6 @@
 #include "tieredq_encode_float.h"
 #include "tieredq_profile.h"
 #include "tieredq_scan_int8.h"
-#include "tieredq_blas_threads.h"
 #include "tieredq_train_linalg.h"
 #include "tieredq_train_emeans.h"
 #include "tieredq_train_kmeans.h"
@@ -131,7 +130,6 @@ void nearest_centroids(const tieredq_detail::TrainingRows& x, size_t rows, size_
   if (linalg.gemm && k >= 16 && rows >= 256 && d >= 64) {
     constexpr size_t block_rows = 128;
     const size_t blocks = (rows + block_rows - 1) / block_rows;
-    const tieredq_detail::BlasThreads single_blas(1);
     std::atomic<size_t> next{0};
     tieredq_detail::parallel_workers(tieredq_detail::choose_workers(blocks, blocks > 1 ? 0 : 1), [&](size_t) {
       std::vector<float> dots(std::min(rows, block_rows) * k), buffer;
@@ -536,7 +534,6 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
       for (int j=0;j<d;++j) mean_f32[j]=float(mean[j]);
       profile.mark("residual");
       const bool parallel_covariance=linalg.supports_worker_blas();
-      const tieredq_detail::BlasThreads blas_threads(parallel_covariance ? 1 : tieredq_detail::default_blas_threads());
       const auto fill=[&](size_t r0,size_t cn,float* out) {
         tieredq_detail::parallel_for(cn, [&](size_t i) {
           const float* cen=centroids.data()+size_t(ids[r0+i])*size_t(d);
@@ -568,7 +565,6 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
       }, rows*size_t(d)>=65536 ? 0 : 1);
       profile.mark("residual");
       const bool parallel_covariance=use_parallel_fp64_pca && linalg.supports_worker_dgemm();
-      const tieredq_detail::BlasThreads blas_threads(parallel_covariance ? 1 : tieredq_detail::query_blas_threads());
       auto fill=[&](size_t r0,size_t cn,double* out) {
         tieredq_detail::parallel_for(cn, [&](size_t i) {
           const float* cen=centroids.data()+size_t(ids[r0+i])*size_t(d);
@@ -618,7 +614,6 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   if (use_fp32_eigen) {
     std::vector<float> evals_f32(d);
     int lwork=-1,liwork=-1,info=0,iquery=0; float fquery=0;
-    const tieredq_detail::BlasThreads blas_threads;
     linalg.eigen_f32(&vectors,&lower,&d,cov_f32.data(),&d,evals_f32.data(),&fquery,&lwork,&iquery,&liwork,&info);
     if (info) bad("PCA workspace failed"); lwork=int(fquery); liwork=iquery;
     std::vector<float> fwork(lwork); std::vector<int> iwork(liwork);
@@ -628,7 +623,6 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   } else {
     tieredq_detail::dump_training_stage("covariance.f64",cov);
     int lwork=-1,liwork=-1,info,iquery; double query;
-    const tieredq_detail::BlasThreads blas_threads(tieredq_detail::query_blas_threads());
     linalg.eigen(&vectors,&lower,&d,cov.data(),&d,eigenvalues.data(),&query,&lwork,&iquery,&liwork,&info);
     if (info) bad("PCA workspace failed"); lwork=int(query); liwork=iquery;
     std::vector<double> work(lwork); std::vector<int> iwork(liwork);
@@ -713,7 +707,6 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   std::vector<float> basis=pca_basis;
   profile.mark("basis");
   {
-    const tieredq_detail::BlasThreads single_blas(1);
     tieredq_detail::parallel_for_dynamic(c.tiers_.size(), 1, [&](size_t ti) {
       const auto& t=c.tiers_[ti];
       const int width=int(t.dimensions);
@@ -1073,7 +1066,6 @@ void TieredQ::gemm_rows(const float* a,size_t rows,size_t inner,const float* b,s
   const int n_rows=int(rows),ki=int(inner),wi=int(width);
   const float one=1,zero=0;
   const char normal='N';
-  const tieredq_detail::BlasThreads threads(tieredq_detail::query_blas_threads());
   tieredq_detail::TrainingLinalg::get().gemm(&normal,&normal,&wi,&n_rows,&ki,&one,b,&wi,a,&ki,&zero,out,&wi);
 }
 const std::vector<float>& TieredQ::gemm_basis() const {

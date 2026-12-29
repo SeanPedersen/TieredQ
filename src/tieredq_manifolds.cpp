@@ -6,7 +6,6 @@
 #include "tieredq/tieredq_rows.h"
 #include "ivf_graph_state.h"
 #include "tieredq_basis_panels.h"
-#include "tieredq_blas_threads.h"
 #include "tieredq_decode.h"
 #include "tieredq_fast_fine.h"
 #include "tieredq_fast_scan.h"
@@ -392,8 +391,6 @@ uint32_t select_auto_manifolds(const float* sample, size_t rows, const TieredQCo
   // Global PCA & distortion curve computed once and shared across all candidate M.
   GateBasisResult global_res;
   {
-    const tieredq_detail::BlasThreads single_blas(1);
-    const tieredq_detail::BlasThreadCap cap(1);
     global_res = gate.fit_and_score(gate.moments(all_fit), all_held);
   }
   profile.mark("global_fit");
@@ -442,9 +439,7 @@ uint32_t select_auto_manifolds(const float* sample, size_t rows, const TieredQCo
 
     const size_t workers = std::max<size_t>(1, std::min<size_t>({size_t(M), tieredq_detail::max_threads(), ram_cap_workers}));
     {
-      const tieredq_detail::BlasThreads single_blas(1);
       tieredq_detail::parallel_for_dynamic(int(M), 1, [&](int mi) {
-        const tieredq_detail::BlasThreadCap cap(1);
         const auto& fit = fit_ids[size_t(mi)];
         const auto& held = held_ids[size_t(mi)];
         if (fit.size() < 2 || held.empty()) return;
@@ -706,10 +701,8 @@ TieredQ TieredQ::train_multi_manifold(TieredQConfig config, const float* sample,
   std::mutex failure_mutex;
 
   const size_t workers = std::max<size_t>(1, std::min<size_t>(active, tieredq_detail::max_threads()));
-  const tieredq_detail::BlasThreads single_blas(1);
   std::atomic<size_t> next{0};
   tieredq_detail::parallel_workers(tieredq_detail::choose_workers(active, workers), [&](size_t) {
-    const tieredq_detail::BlasThreadCap cap(1);
     while (true) {
       const size_t mi = next.fetch_add(1, std::memory_order_relaxed);
       if (mi >= active) break;
@@ -1059,16 +1052,14 @@ void TieredQIVFIndex::build_multi_manifold(const RowLoader& rows, size_t count,
     }
   }
 
-  // Build each manifold's contiguous fast-scan TieredQIndex in parallel (BlasThreads(1) outside thread pool).
+  // Build each manifold's contiguous fast-scan TieredQIndex in parallel.
   std::vector<std::unique_ptr<TieredQIndex>> built_docs(active);
   std::mutex loader_mutex, failure_mutex;
   std::exception_ptr failure;
   const size_t workers = std::max<size_t>(1, std::min<size_t>(active, tieredq_detail::max_threads()));
-  const tieredq_detail::BlasThreads single_blas(1);
 
   std::atomic<size_t> next{0};
   tieredq_detail::parallel_workers(tieredq_detail::choose_workers(active, workers), [&](size_t) {
-    const tieredq_detail::BlasThreadCap cap(1);
     while (true) {
       const size_t mi = next.fetch_add(1, std::memory_order_relaxed);
       if (mi >= active) break;

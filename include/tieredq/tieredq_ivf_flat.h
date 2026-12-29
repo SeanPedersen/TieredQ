@@ -6,8 +6,7 @@
 // knn_graph() is the self-join that dimensionality reduction (UMAP, t-SNE, NCVis) needs: every stored row's k nearest
 // other rows. On DBpedia 100K x 512 (8 threads, build plus all rows) it reached recall@15 0.940 in 2.4 s and 0.982 in
 // 4.4 s, against hnswlib's 0.942 in 5.9 s and 0.980 in 12.8 s. NN-descent (pynndescent) is still faster: 0.946 in
-// 2.0 s and 0.979 in 2.5 s at 100K, and about 7x faster at 1M, as IVF scores every row of the probed lists
-// (ann-prototypes/knn_graph/README.md).
+// 2.0 s and 0.979 in 2.5 s at 100K, and about 7x faster at 1M, as IVF scores every row of the probed lists.
 //
 // Lists are scored in L2-sized tiles of rows (1.7x faster joins than whole-list sgemms at 1M x 1024). Storage sq8
 // keeps the rows as int8 codes with per-dimension scales and offsets (a quarter of FP32's bytes) and decodes each tile
@@ -39,9 +38,6 @@ struct TieredQIVFFlatConfig {
   double epochs = 2.5;       // emeans: passes over the sample, may be fractional
   uint32_t sample_rows_per_list = 256;
   uint64_t seed = 42;
-  // Threads for BLAS calls made outside TieredQ's own OpenMP loops (OpenBLAS only). 0: TIEREDQ_BLAS_THREADS, then
-  // OPENBLAS_NUM_THREADS, then the OpenMP thread count. 1 suits callers that run their own OpenMP pool.
-  uint32_t blas_threads = 0;
   void validate() const;
 };
 
@@ -69,7 +65,7 @@ class TieredQIVFFlatIndex {
   void clear_centroids();
 
   // Results are rows x k, best first. Scores: inner product, cosine similarity, or -|q - x|^2; larger is better.
-  // Slots past the probed rows hold id UINT32_MAX and score -inf. Work runs on OpenMP workers.
+  // Slots past the probed rows hold id UINT32_MAX and score -inf. Work runs on TieredQ's native thread pool.
   void search(const float* queries, size_t rows, size_t k, size_t nprobe, float* scores, uint32_t* ids) const;
   // Every stored row's k nearest other rows (size() x k, row r answers stored row r), probing nprobe lists per row.
   void knn_graph(size_t k, size_t nprobe, float* scores, uint32_t* ids) const;

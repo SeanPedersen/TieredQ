@@ -12,7 +12,6 @@
 #include "tieredq_encode_float.h"
 #include "tieredq_ivf_bound.h"
 #include "tieredq_ivf_coarse.h"
-#include "tieredq_blas_threads.h"
 #include "tieredq_train_linalg.h"
 #include <limits>
 #include <numeric>
@@ -172,7 +171,7 @@ class RestrictedAssigner {
   void assign_bounded(const float* chunk,size_t n,ChunkState& state) const {
     const size_t d=coarse_.dimensions,dp=bound_->dimensions();
     state.projected.resize(product(n,dp)); state.projected_sq.resize(n); state.residual.resize(n); state.limit.resize(n);
-    { const BlasThreads threads; bound_->project(chunk,n,state.projected.data()); }
+    { bound_->project(chunk,n,state.projected.data()); }
     score_slots(chunk,n,state,0,1);
     tieredq_detail::parallel_for(n, [&](size_t row) {
       const float row_sq=ProjectionBound::squared_norm(chunk+row*d,d);

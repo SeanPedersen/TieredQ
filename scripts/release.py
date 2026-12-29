@@ -71,7 +71,7 @@ def macos_wheels(
         "MACOSX_DEPLOYMENT_TARGET": os.environ.get("MACOSX_DEPLOYMENT_TARGET", "14.0"),
         "CMAKE_BUILD_PARALLEL_LEVEL": "3",
     }
-    test_env = {**os.environ, "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "1"}
+    test_env = {**os.environ, "TIEREDQ_NUM_THREADS": "2"}
     tests = workspace / "source"
     tests.mkdir()
     with tarfile.open(source) as archive:
@@ -88,7 +88,6 @@ def macos_wheels(
             version,
             "--out-dir",
             str(raw),
-            "-Ccmake.define.BLA_VENDOR=Apple",
             "-Ccmake.define.TIEREDQ_URING=OFF",
             env=build_env,
         )

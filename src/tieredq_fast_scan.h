@@ -104,7 +104,7 @@ void with_fast_scan(const FastScanCache& cache,const TieredQ& codec,const float*
 #endif
 #ifdef TQ_X86
   if (backend==FastScanBackend::avx512 || backend==FastScanBackend::avx2) {
-    // Captures by value except the cache, so callers may keep the scanner while the cache lives (TieredQFastBlocks).
+    // Captures by value except the cache, so callers may keep the scanner while the cache lives.
     auto scan=[&cache,backend](const auto* prepared,size_t count,size_t first,size_t documents,float* scores,size_t stride,int fixed_cid=-1) {
       if (backend==FastScanBackend::avx512) scan_fast_avx512_tile_cid(cache,prepared,count,first,documents,scores,stride,fixed_cid);
       else scan_fast_avx2_tile_cid(cache,prepared,count,first,documents,scores,stride,fixed_cid);

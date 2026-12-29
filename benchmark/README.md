@@ -174,8 +174,7 @@ RSS deltas start from a high-water mark reset (`/proc/self/clear_refs`), so the
 Python runtime, the loaded queries and ground truth are excluded. Fixed costs such
 as thread stacks are divided by N like every other shared overhead. Each serve
 worker records Recall@10 per schedule as a reload check against the timed rows.
-`report_memory.py <output>` writes the per-cell table. Results, including the streamed
-loader before/after comparison: `results/issue4-memory-20261028/README.md`.
+`report_memory.py <output>` writes the per-cell table.
 
 ### Equal-memory head-to-head
 
@@ -194,11 +193,8 @@ steps down to smaller measured budgets, then below them in 8-bit steps. `matches
 `run.py --codec tieredq --code-bits N` times TieredQ at a matched budget. `--quick` (also on
 `measure_memory.py`) replaces the timed workload with one untimed pass per schedule; use it for
 both codecs or neither, since the timing harness adds about 160 bits/vector of peak RSS.
-Results before and after the RAM work (issue #18): `results/issue4-equal-memory-20261028/README.md`.
-Final issue #4 results against Qdrant TQ+ and RaBitQ on all four datasets, with speed at every matched
-budget: `results/issue4-final-20261029/README.md`.
-The final issue #4 report, including DBpedia OpenAI-1536 at 1M and speed at equal recall:
-[`docs/benchmark-report.md`](../docs/benchmark-report.md).
+See [`results/matched-recall-20261227/README.md`](results/matched-recall-20261227/README.md) for
+the latest matched-recall results against Qdrant TQ+ and RaBitQ across all six datasets.
 
 Each timing point uses three warmup queries and three complete repeats of all
 queries. All timings use seed 0; seeds 1 and 2 record recall with `NaN` timing fields.

@@ -1,7 +1,6 @@
 // IVFGraphIndex: batched search over thread pool workers, accessors and the versioned, checksummed byte format.
 #include "ivf_graph_engine.h"
 #include "ivf_graph_state.h"
-#include "tieredq_blas_threads.h"
 #include "tieredq_io.h"
 #include "tieredq_layout.h"
 #include <algorithm>
@@ -150,7 +149,6 @@ void IVFGraphIndex::search(const float* queries, size_t rows, size_t k, const IV
   const State& s = *state_;
   const size_t dims = s.dimensions(), block = ivf_graph::QueryEngine::block_queries;
   const size_t blocks = (rows + block - 1) / block;
-  const tqd::BlasThreads single_blas(1);  // projection GEMMs run per worker
   std::atomic<size_t> next{0};
   tieredq_detail::parallel_workers(tieredq_detail::choose_workers(blocks, blocks > 1 ? 0 : 1), [&](size_t) {
     ivf_graph::QueryEngine engine(s, params);

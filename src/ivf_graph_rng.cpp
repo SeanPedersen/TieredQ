@@ -5,7 +5,6 @@
 #include "ivf_graph_engine.h"
 #include "ivf_graph_kernels.h"
 #include "ivf_graph_projector.h"
-#include "tieredq_blas_threads.h"
 #include "tieredq_layout.h"
 #include <algorithm>
 #include <atomic>
@@ -149,7 +148,6 @@ void build_graph(IVFGraphIndex::State& state, const float* rows, const HeldProje
   std::vector<uint32_t> fwd_deg(n, 0);
   const Kernels& k = kernels(self.kernel);
   const size_t blocks = (n + block - 1) / block;
-  const tieredq_detail::BlasThreads single_blas(1);
   const float* graph_input_rows =
       (!state.has_nav() && state.config.final_stage == IVFGraphFinal::tieredq) ? rows : nullptr;
   std::atomic<size_t> next{0};

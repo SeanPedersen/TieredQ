@@ -23,7 +23,6 @@
 
 namespace tq {
 using tieredq_detail::BlasAssigner;
-using tieredq_detail::BlasThreads;
 using tieredq_detail::CoarseQuantizer;
 using tieredq_detail::SQ8Codec;
 using tieredq_detail::SQ8Range;
@@ -261,7 +260,6 @@ struct TieredQIVFFlatIndex::State {
     const size_t chunk=std::max<size_t>(1,std::min(count,route_budget_floats/L));
     std::vector<uint32_t> probes(product(count,nprobe));
     std::vector<float> closeness(product(chunk,L)),buffer;
-    const BlasThreads threads;
     for (size_t first=0;first<count;first+=chunk) {
       const size_t n=std::min(chunk,count-first);
       dots(centroids.data(),L,queries.read_parallel(first,n,buffer),n,d,closeness.data());
@@ -309,7 +307,6 @@ struct TieredQIVFFlatIndex::State {
     const RowReader rows=stored();
     const size_t list_tile_rows=std::max<size_t>(1,list_tile_floats/d);
     const int threads=int(tieredq_detail::max_threads());
-    const BlasThreads single(1);  // each worker's sgemm stays on its own thread
     std::atomic<size_t> next{0};
     tieredq_detail::parallel_workers(tieredq_detail::choose_workers(tasks.size(), threads), [&](size_t) {
       Workspace work;
@@ -398,7 +395,6 @@ TieredQIVFFlatIndex::TieredQIVFFlatIndex(TieredQIVFFlatIndex&&) noexcept=default
 TieredQIVFFlatIndex& TieredQIVFFlatIndex::operator=(TieredQIVFFlatIndex&&) noexcept=default;
 
 void TieredQIVFFlatIndex::build(const float* input,size_t count) {
-  const tieredq_detail::BlasThreadCap blas_cap(int(state_->config.blas_threads));
   if (!input && count) bad("null vector data");
   RowReader rows{state_->dimensions,input};
   rows.unit_rows=state_->config.metric==TieredQMetric::cosine;
@@ -406,7 +402,6 @@ void TieredQIVFFlatIndex::build(const float* input,size_t count) {
 }
 
 void TieredQIVFFlatIndex::build(const int8_t* codes,size_t count,const float* scales,const float* offsets) {
-  const tieredq_detail::BlasThreadCap blas_cap(int(state_->config.blas_threads));
   if (!codes && count) bad("null code data");
   if (!scales || !offsets) bad("SQ8 build needs scales and offsets");
   const size_t d=state_->dimensions;
@@ -424,7 +419,6 @@ void TieredQIVFFlatIndex::clear_centroids() { state_->given_centroids=std::vecto
 
 void TieredQIVFFlatIndex::search(const float* queries,size_t rows,size_t k,size_t nprobe,float* scores,
                                  uint32_t* ids) const {
-  const tieredq_detail::BlasThreadCap blas_cap(int(state_->config.blas_threads));
   if (!queries && rows) bad("null query data");
   const size_t d=state_->dimensions;
   if (state_->config.metric!=TieredQMetric::cosine) {
@@ -437,7 +431,6 @@ void TieredQIVFFlatIndex::search(const float* queries,size_t rows,size_t k,size_
 }
 
 void TieredQIVFFlatIndex::knn_graph(size_t k,size_t nprobe,float* scores,uint32_t* ids) const {
-  const tieredq_detail::BlasThreadCap blas_cap(int(state_->config.blas_threads));
   // Stored rows are the queries; each excludes itself and answers its own row number.
   state_->join(state_->stored(true),state_->size(),k,nprobe,state_->ids.data(),scores,ids);
 }

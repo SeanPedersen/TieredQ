@@ -3,7 +3,6 @@
 #pragma once
 #include <algorithm>
 #include <vector>
-#include "tieredq_blas_threads.h"
 #include "tieredq_linalg_native.h"
 #include "tieredq_parallel.h"
 #include "tieredq_profile.h"
