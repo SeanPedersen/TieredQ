@@ -50,6 +50,31 @@ QueryEngine::QueryEngine(const IVFGraphIndex::State& state, const IVFGraphSearch
       nav_bytes_(state.nav_bytes()), tq_stride_(state.tq_plan.row_bytes), pos_score_(state.fines()),
       pos_epoch_(state.fines(), 0), seen_((state.rows + 63) / 64, 0) {}
 
+void QueryEngine::configure(const IVFGraphSearch& params) {
+  params_ = params;
+  kernels_ = kernels(params.kernel);
+}
+
+std::unique_ptr<EnginePool::Entry> EnginePool::acquire(const IVFGraphIndex::State& state,
+                                                       const IVFGraphSearch& params) {
+  std::unique_ptr<Entry> entry;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (!idle_.empty()) {
+      entry = std::move(idle_.back());
+      idle_.pop_back();
+    }
+  }
+  if (!entry) return std::make_unique<Entry>(Entry{QueryEngine(state, params), {}});
+  entry->engine.configure(params);
+  return entry;
+}
+
+void EnginePool::release(std::unique_ptr<Entry> entry) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  idle_.push_back(std::move(entry));
+}
+
 void QueryEngine::route(const float* queries, size_t count) {
   const size_t dims = state_.dimensions(), pca = state_.pca_dims;
   z_.resize(count * pca);

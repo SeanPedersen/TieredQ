@@ -44,6 +44,7 @@ constexpr size_t plane_dims = 128;   // dims of the MSB pass
 constexpr size_t plane_bytes = 32;   // 2 bits x 128 dims
 constexpr size_t block_dims = 64;    // 4-bit block width of the suffix tail
 constexpr uint32_t no_row = UINT32_MAX;
+class EnginePool;  // ivf_graph_engine.h
 
 // Flat serving plan for single-row TieredQ scoring: tiers + contiguous L1-resident codebooks (padded for AVX2 loads).
 struct TqTierPlan {
@@ -121,6 +122,7 @@ struct IVFGraphIndex::State {
   std::vector<uint32_t> graph_offsets, graph;
   uint32_t graph_k = 0;
   IVFGraphBuildStats stats;
+  std::shared_ptr<ivf_graph::EnginePool> engines;  // reusable query scratch, set once the index is complete
 
   size_t fines() const { return lists * fine_per_coarse; }
   size_t dimensions() const { return config.dimensions; }

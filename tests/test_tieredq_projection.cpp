@@ -1,6 +1,7 @@
 // Compare regenerated lookup projections with the previous materialized coefficients, including SIMD tails.
 // Weights stay bit-identical; centroid outputs are folded dot products checked within FP32 tolerance.
 #include "tieredq_query_projection_x86.h"
+#include "tieredq_centroid_dots.h"
 #include <cmath>
 #include <stdexcept>
 
@@ -38,8 +39,30 @@ void check_basis_panels(size_t dimensions,size_t weights,const std::vector<float
   if (decoded!=rounded) throw std::runtime_error("binary16 row decode differs");
 }
 
+// Every batch height returns the bits of the plain ascending-dimension sum, including centroid and dimension tails.
+void check_centroid_dots() {
+  constexpr size_t tallest=tq::tieredq_detail::centroid_query_lanes;
+  for (size_t dimensions:{1u,3u,4u,37u,64u}) for (size_t centroids:{1u,15u,16u,19u,48u}) {
+    std::vector<float> centers(centroids*dimensions),queries(tallest*dimensions);
+    for (size_t i=0;i<centers.size();++i) centers[i]=std::sin(float(7*i+1));
+    for (size_t i=0;i<queries.size();++i) queries[i]=std::cos(float(3*i+1));
+    for (size_t rows=1;rows<=tallest;++rows) {
+      size_t emitted=0;
+      tq::tieredq_detail::for_each_centroid_dot(queries.data(),rows,centers.data(),centroids,dimensions,
+          [&](size_t id,size_t row,float dot) {
+        float expected=0;
+        for (size_t i=0;i<dimensions;++i) expected+=queries[row*dimensions+i]*centers[id*dimensions+i];
+        if (dot!=expected) throw std::runtime_error("centroid dot depends on the query batch");
+        ++emitted;
+      });
+      if (emitted!=rows*centroids) throw std::runtime_error("centroid dots are incomplete");
+    }
+  }
+}
+
 void tieredq_projection_tests() {
   using namespace tq::tieredq_detail;
+  check_centroid_dots();
   constexpr size_t dimensions=37,centroids=19;
   for (size_t weights:{1u,7u,8u,15u,16u,17u,40u,918u}) {
     std::vector<float> basis(dimensions*weights),sigma(weights),mean(weights),centers(dimensions*centroids),norms(centroids),query(dimensions);

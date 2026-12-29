@@ -8,12 +8,14 @@
 #include "tieredq/ivf_graph.h"
 #include "../src/ivf_graph_kernels.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <iostream>
 #include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -544,6 +546,37 @@ void tieredq_kernels_parity_and_validation() {
   require(rejects([&] { IVFGraphIndex::build(small_cfg, small_data.data(), 1); }),
           "tieredq needs at least 2 rows");
 }
+
+// Searches reuse pooled engines: results must not depend on which searches ran before or run at the same time.
+void pooled_engines_keep_results() {
+  constexpr size_t dims = 160, count = 4000, queries = 64;
+  const auto data = clustered_rows(count, dims, 51);
+  const auto query = clustered_rows(queries, dims, 52);
+  for (const auto stage : {IVFGraphFinal::sq8, IVFGraphFinal::fp16, IVFGraphFinal::tieredq}) {
+    IVFGraphConfig config;
+    config.dimensions = dims;
+    config.final_stage = stage;
+    const auto index = IVFGraphIndex::build(config, data.data(), count);
+    const auto blob = index.serialize();
+    const std::vector<double> efforts{4.0, 0.5, 2.0, 1.0};
+    std::vector<decltype(run(index, query, index.search_params(1.0)))> fresh;
+    for (const double effort : efforts)
+      fresh.push_back(run(IVFGraphIndex::deserialize(blob), query, index.search_params(effort)));
+    constexpr size_t callers = 6, rounds = 5;
+    std::atomic<size_t> mismatches{0};
+    std::vector<std::thread> threads;
+    for (size_t caller = 0; caller < callers; ++caller)
+      threads.emplace_back([&, caller] {
+        for (size_t round = 0; round < rounds * efforts.size(); ++round) {
+          const size_t pick = (caller + round) % efforts.size();
+          const auto result = run(index, query, index.search_params(efforts[pick]));
+          mismatches += result.ids != fresh[pick].ids || result.scores != fresh[pick].scores;
+        }
+      });
+    for (auto& thread : threads) thread.join();
+    require(mismatches == 0, "a reused engine changed search results");
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -560,6 +593,7 @@ int main(int argc, char** argv) {
     high_dims_nav_walk();
     serialization_and_determinism();
     padding_and_validation();
+    pooled_engines_keep_results();
     tieredq_low_dim();
     tieredq_high_dim_and_serialization();
     tieredq_kernels_parity_and_validation();

@@ -87,7 +87,9 @@ void check_search(const IVFGraphSearch& p) {
 }
 }  // namespace
 
-IVFGraphIndex::IVFGraphIndex(std::unique_ptr<State> state) : state_(std::move(state)) {}
+IVFGraphIndex::IVFGraphIndex(std::unique_ptr<State> state) : state_(std::move(state)) {
+  state_->engines = std::make_shared<ivf_graph::EnginePool>();
+}
 IVFGraphIndex::IVFGraphIndex(IVFGraphIndex&&) noexcept = default;
 IVFGraphIndex& IVFGraphIndex::operator=(IVFGraphIndex&&) noexcept = default;
 IVFGraphIndex::~IVFGraphIndex() = default;
@@ -151,8 +153,8 @@ void IVFGraphIndex::search(const float* queries, size_t rows, size_t k, const IV
   const size_t blocks = (rows + block - 1) / block;
   std::atomic<size_t> next{0};
   tieredq_detail::parallel_workers(tieredq_detail::choose_workers(blocks, blocks > 1 ? 0 : 1), [&](size_t) {
-    ivf_graph::QueryEngine engine(s, params);
-    std::vector<ivf_graph::Scored> best;
+    auto lease = s.engines->acquire(s, params);
+    auto& [engine, best] = *lease;
     while (true) {
       const size_t b = next.fetch_add(1, std::memory_order_relaxed);
       if (b >= blocks) break;
@@ -166,8 +168,9 @@ void IVFGraphIndex::search(const float* queries, size_t rows, size_t k, const IV
           scores[i * k + t] = found ? -best[t].first : -std::numeric_limits<float>::infinity();
           ids[i * k + t] = found ? s.ids[best[t].second] : ivf_graph::no_row;
         }
+      }
     }
-    }
+    s.engines->release(std::move(lease));
   });
 }
 

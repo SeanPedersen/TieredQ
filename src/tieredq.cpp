@@ -2,6 +2,7 @@
 #include "tieredq/tieredq.h"
 #include "tieredq_layout.h"
 #include "tieredq_basis_panels.h"
+#include "tieredq_centroid_dots.h"
 #include "tieredq_query_decoder.h"
 #include "tieredq_search.h"
 #include "tieredq_io.h"
@@ -951,21 +952,9 @@ TieredQQuery TieredQ::model_query(const float* vector) const {
   return q;
 }
 namespace {
-// Queries per projection tile and interleaved centroid reductions; tiles share each basis row and run
-// centroid dots across query lanes. Every output keeps its per-query summation order (input dimensions
-// ascending), so batching never changes a weight or score.
-constexpr size_t query_weight_tile=8,query_centroid_chains=4;
-template<size_t Chains>
-void centroid_dot_tile(const float* lanes,const float* centroids,size_t d,size_t first,float (&dots)[Chains][query_weight_tile]) {
-  for (auto& chain:dots) std::fill(std::begin(chain),std::end(chain),0.0f);
-  for (size_t i=0;i<d;++i) {
-    const float* lane=lanes+i*query_weight_tile;
-    for (size_t chain=0;chain<Chains;++chain) {
-      const float value=centroids[(first+chain)*d+i];
-      for (size_t row=0;row<query_weight_tile;++row) dots[chain][row]+=lane[row]*value;
-    }
-  }
-}
+// Queries per projection tile; tiles share each basis row and run centroid dots across query lanes. Every output keeps
+// its per-query summation order (input dimensions ascending), so batching never changes a weight or score.
+constexpr size_t query_weight_tile=tieredq_detail::centroid_query_lanes;
 } // namespace
 void TieredQ::set_query_decoder(QueryDecoder decoder) const {
   if (manifolds()>1) bad("query decoder is not supported for multi-manifold models");
@@ -1000,26 +989,11 @@ void TieredQ::project_query_tile(const float* vectors,size_t rows,TieredQQuery* 
   for (size_t row=0;row<rows;++row) {
     out[row].centroid_scores.assign(centroids,0); out[row].correction_weights.assign(centroids,0);
   }
-  std::vector<float> lanes(d*query_weight_tile,0); // input dimension major, zero padded query lanes
-  for (size_t row=0;row<rows;++row) for (size_t i=0;i<d;++i) lanes[i*query_weight_tile+row]=vectors[row*d+i];
-  auto finish=[&](size_t id,const float* dots) {
+  tieredq_detail::for_each_centroid_dot(vectors,rows,centroids_.data(),centroids,d,[&](size_t id,size_t row,float dot) {
     const float norm=2*centroid_half_norms_[id];
-    for (size_t row=0;row<rows;++row) {
-      out[row].centroid_scores[id]=dots[row]+correction[row];
-      out[row].correction_weights[id]=norm>0 ? dots[row]/norm : 0;
-    }
-  };
-  size_t id=0;
-  for (;id+query_centroid_chains<=centroids;id+=query_centroid_chains) {
-    float dots[query_centroid_chains][query_weight_tile];
-    centroid_dot_tile(lanes.data(),centroids_.data(),d,id,dots);
-    for (size_t chain=0;chain<query_centroid_chains;++chain) finish(id+chain,dots[chain]);
-  }
-  for (;id<centroids;++id) {
-    float dots[1][query_weight_tile];
-    centroid_dot_tile(lanes.data(),centroids_.data(),d,id,dots);
-    finish(id,dots[0]);
-  }
+    out[row].centroid_scores[id]=dot+correction[row];
+    out[row].correction_weights[id]=norm>0 ? dot/norm : 0;
+  });
 }
 TieredQQuery TieredQ::query_weights(const float* vector) const {
   finite_rows(vector,config_.dimensions);

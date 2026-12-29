@@ -1,10 +1,13 @@
 // IVFGraphIndex query engine: routes blocks of queries (projection and coarse scores as two sgemms) and finishes
 // each query through the fine-cell, sketch/direct-seed, best-first graph walk (on SQ8 for low-dim or contiguous
 // 128-B 4-bit PCA nav_q4 for high-dim) and final-store rerank stages (ivf_graph.h). One engine per thread.
+// Engines carry index-sized scratch (visited bits, cell scores), so searches lease them from the index's EnginePool.
 #pragma once
 #include "ivf_graph_kernels.h"
 #include "ivf_graph_select.h"
 #include "ivf_graph_state.h"
+#include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -18,6 +21,8 @@ class QueryEngine {
   // final candidates with nav_q4 (for fast high-dim graph self-search); skip_exact skips exact l2_sq8 rescore.
   QueryEngine(const IVFGraphIndex::State& state, const IVFGraphSearch& params,
               const float* input_rows = nullptr, bool nav_only = false, bool skip_exact = false);
+  // Switches a reused engine to other search widths.
+  void configure(const IVFGraphSearch& params);
   // Projects count <= block_queries queries and scores every coarse list for them.
   void route(const float* queries, size_t count);
   // Same from projected rows z (count x pca_dims) and their energy outside the PCA subspace.
@@ -45,8 +50,8 @@ class QueryEngine {
   void walk_graph(const float* query, uint32_t ef, bool use_nav);
 
   const IVFGraphIndex::State& state_;
-  const IVFGraphSearch& params_;
-  const Kernels& kernels_;
+  IVFGraphSearch params_;
+  Kernels kernels_;
   const float* input_rows_;
   bool nav_only_, skip_exact_;
   size_t tail_blocks_, suffix_bytes_, nav_blocks_, nav_bytes_, tq_stride_;
@@ -77,6 +82,22 @@ class QueryEngine {
   std::vector<uint64_t> seen_;
   std::vector<uint32_t> touched_words_;
   SelectScratch select_;
+};
+
+// Idle engines of one index, most recently used first. At most one engine exists per concurrent search worker.
+class EnginePool {
+ public:
+  struct Entry {
+    QueryEngine engine;
+    std::vector<Scored> best;
+  };
+  std::unique_ptr<Entry> acquire(const IVFGraphIndex::State& state, const IVFGraphSearch& params);
+  // Only for engines whose last query completed: an interrupted graph walk leaves visited bits set.
+  void release(std::unique_ptr<Entry> entry);
+
+ private:
+  std::mutex mutex_;
+  std::vector<std::unique_ptr<Entry>> idle_;
 };
 
 class HeldProjections;
