@@ -2,6 +2,7 @@
 // Follows the BLIS 5-loop structure (L3/L2/L1 blocking with 64-byte aligned packed micro-panels), SIMD transpose
 // packing, 4x-unrolled micro-kernels with zero vector spills (32x6 FP32 / 16x6 FP64 AVX-512, 16x6 FP32 / 8x6 FP64
 // AVX2+FMA, 8x8 FP32 / 8x4 FP64 NEON on AArch64), and portable scalar fallback.
+#include "tieredq_linalg_isa.h"
 #include "tieredq_linalg_native.h"
 #include "tieredq_parallel.h"
 #include <algorithm>
@@ -58,15 +59,8 @@ class AlignedScratch {
 };
 
 #ifdef TQ_LINALG_X86
-inline bool has_avx512f() {
-  static const bool supported =
-      __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-  return supported;
-}
-inline bool has_avx2_fma() {
-  static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-  return supported;
-}
+inline bool has_avx512f() { return linalg_isa_enabled(LinalgIsa::avx512); }
+inline bool has_avx2_fma() { return linalg_isa_enabled(LinalgIsa::avx2); }
 
 __attribute__((target("avx2"), always_inline)) inline float hsum256_ps_avx2(__m256 v) {
   const __m128 lo = _mm256_castps256_ps128(v);
@@ -2794,18 +2788,20 @@ void native_sgemm(const char* transa, const char* transb, const int* m, const in
     return;
   }
 #elif defined(TQ_LINALG_NEON)
-  if (N == 1 && M > 0 && K > 0 && *alpha != 0.0f) {
-    sgemv_neon(ta, M, K, *alpha, a, size_t(*lda), b, tb ? size_t(*ldb) : 1, *beta, c);
+  if (linalg_isa_enabled(LinalgIsa::neon)) {
+    if (N == 1 && M > 0 && K > 0 && *alpha != 0.0f) {
+      sgemv_neon(ta, M, K, *alpha, a, size_t(*lda), b, tb ? size_t(*ldb) : 1, *beta, c);
+      return;
+    }
+    if (ta && !tb && N >= 2 && N <= 8 && M > 0 && K > 0 && *alpha != 0.0f) {
+      sgemm_tn_small_n_neon(M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c, size_t(*ldc));
+      return;
+    }
+    gemm_driver<float, 8, 8, 128, 256, 512>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
+                                            size_t(*ldc), pack_a_f32_mr8_neon, pack_b_f32_nr8_neon,
+                                            sgemm_ukernel_8x8_neon);
     return;
   }
-  if (ta && !tb && N >= 2 && N <= 8 && M > 0 && K > 0 && *alpha != 0.0f) {
-    sgemm_tn_small_n_neon(M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c, size_t(*ldc));
-    return;
-  }
-  gemm_driver<float, 8, 8, 128, 256, 512>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
-                                          size_t(*ldc), pack_a_f32_mr8_neon, pack_b_f32_nr8_neon,
-                                          sgemm_ukernel_8x8_neon);
-  return;
 #endif
   gemm_driver<float, 8, 4, 128, 256, 512>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
                                           size_t(*ldc), pack_a_generic<float, 8>, pack_b_generic<float, 4>,
@@ -2839,14 +2835,16 @@ void native_dgemm(const char* transa, const char* transb, const int* m, const in
     return;
   }
 #elif defined(TQ_LINALG_NEON)
-  if (N == 1 && M > 0 && K > 0 && *alpha != 0.0) {
-    dgemv_neon(ta, M, K, *alpha, a, size_t(*lda), b, tb ? size_t(*ldb) : 1, *beta, c);
+  if (linalg_isa_enabled(LinalgIsa::neon)) {
+    if (N == 1 && M > 0 && K > 0 && *alpha != 0.0) {
+      dgemv_neon(ta, M, K, *alpha, a, size_t(*lda), b, tb ? size_t(*ldb) : 1, *beta, c);
+      return;
+    }
+    gemm_driver<double, 8, 4, 96, 192, 256>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
+                                            size_t(*ldc), pack_a_f64_mr8_neon, pack_b_f64_nr4_neon,
+                                            dgemm_ukernel_8x4_neon);
     return;
   }
-  gemm_driver<double, 8, 4, 96, 192, 256>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
-                                          size_t(*ldc), pack_a_f64_mr8_neon, pack_b_f64_nr4_neon,
-                                          dgemm_ukernel_8x4_neon);
-  return;
 #endif
   gemm_driver<double, 4, 4, 96, 192, 256>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
                                           size_t(*ldc), pack_a_generic<double, 4>, pack_b_generic<double, 4>,
@@ -3003,14 +3001,16 @@ void native_sgemm_sq8_tn(size_t m, size_t n, size_t k, const int8_t* codes, size
     return;
   }
 #elif defined(TQ_LINALG_NEON)
-  if (n <= 8) {
-    sgemm_sq8_tn_small_n_neon(m, n, k, codes, lda, scales, offsets, b, ldb, out, ldc);
+  if (linalg_isa_enabled(LinalgIsa::neon)) {
+    if (n <= 8) {
+      sgemm_sq8_tn_small_n_neon(m, n, k, codes, lda, scales, offsets, b, ldb, out, ldc);
+      return;
+    }
+    sgemm_sq8_tn_blocked_driver<8, 8, 128, 256, 512>(
+        m, n, k, codes, lda, scales, offsets, b, ldb, out, ldc, pack_a_sq8_f32_mr8_neon, pack_b_f32_nr8_neon,
+        sgemm_ukernel_8x8_neon_mode<0>, sgemm_ukernel_8x8_neon_mode<1>);
     return;
   }
-  sgemm_sq8_tn_blocked_driver<8, 8, 128, 256, 512>(
-      m, n, k, codes, lda, scales, offsets, b, ldb, out, ldc, pack_a_sq8_f32_mr8_neon, pack_b_f32_nr8_neon,
-      sgemm_ukernel_8x8_neon_mode<0>, sgemm_ukernel_8x8_neon_mode<1>);
-  return;
 #endif
   // Portable fallback: decode in small row tiles and delegate to native_sgemm.
   constexpr size_t fallback_tile = 128;

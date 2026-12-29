@@ -1,7 +1,8 @@
 // Lightweight C++20 thread pool and parallel loop primitives replacing OpenMP.
 // Each worker owns a dedicated cache-line-aligned slot so shrinking/growing active worker counts never races with
 // idle workers. Workers spin briefly before parking to keep wake-up latency low, nested regions run inline to prevent
-// deadlocks and oversubscription, and worker exceptions propagate back to the caller.
+// deadlocks and oversubscription, and worker exceptions propagate back to the caller. Forked children start with a
+// fresh pool, because worker threads do not survive fork().
 #pragma once
 #include <algorithm>
 #include <atomic>
@@ -16,6 +17,10 @@
 #include <vector>
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
+#endif
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#define TQ_HAVE_ATFORK 1
 #endif
 
 namespace tq::tieredq_detail {
@@ -88,10 +93,7 @@ class ScopedNumThreads {
 
 class ThreadPool {
  public:
-  static ThreadPool& instance() {
-    static ThreadPool pool;
-    return pool;
-  }
+  static ThreadPool& instance() { return *owner(); }
 
   ~ThreadPool() {
     std::lock_guard<std::mutex> lock(dispatch_mutex_);
@@ -175,6 +177,22 @@ class ThreadPool {
     std::mutex wake_mutex;
     std::condition_variable wake_cv;
   };
+
+  static std::unique_ptr<ThreadPool>& owner() {
+    static std::unique_ptr<ThreadPool> pool = [] {
+#ifdef TQ_HAVE_ATFORK
+      pthread_atfork(nullptr, nullptr, &replace_after_fork);
+#endif
+      return std::unique_ptr<ThreadPool>(new ThreadPool);
+    }();
+    return pool;
+  }
+
+  // The parent's pool is leaked in the child: its threads are gone and its mutexes may be held.
+  static void replace_after_fork() {
+    static_cast<void>(owner().release());
+    owner().reset(new ThreadPool);
+  }
 
   ThreadPool() = default;
   ThreadPool(const ThreadPool&) = delete;
@@ -263,7 +281,8 @@ inline size_t choose_workers(size_t items, size_t max_workers = 0) {
   return std::max<size_t>(1, std::min(items, limit));
 }
 
-// Run fn(worker_id) on `workers` threads (worker_id in [0, actual_workers)).
+// Run fn(worker_id) on up to `workers` threads. Only worker 0 is guaranteed to run (nested regions and a busy pool run
+// inline), so fn must claim work from a shared counter. To split work by index, use parallel_for or its variants.
 template <class Fn>
 void parallel_workers(size_t workers, Fn&& fn) {
   const size_t actual = choose_workers(workers, workers);

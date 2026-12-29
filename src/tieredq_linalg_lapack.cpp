@@ -3,6 +3,7 @@
 // - Householder QR (dgeqrf, dorgqr) with AVX-512 / AVX2 / NEON inner loops
 // - Blocked Householder tridiagonalization + Cuppen divide-and-conquer (Gu-Eisenstat orthogonal eigenvectors) +
 //   blocked WY back-transform (dsyevd, ssyevd, dsyevr), pushing >95% of flops into native SIMD GEMM.
+#include "tieredq_linalg_isa.h"
 #include "tieredq_linalg_native.h"
 #include "tieredq_parallel.h"
 #include <algorithm>
@@ -40,16 +41,8 @@ inline void call_gemm(char ta, char tb, int m, int n, int k, double alpha, const
 }
 
 #ifdef TQ_LAPACK_X86
-inline bool lapack_has_avx512() {
-  static const bool supported =
-      __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-  return supported;
-}
-
-inline bool lapack_has_avx2() {
-  static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-  return supported;
-}
+inline bool lapack_has_avx512() { return linalg_isa_enabled(LinalgIsa::avx512); }
+inline bool lapack_has_avx2() { return linalg_isa_enabled(LinalgIsa::avx2); }
 
 __attribute__((target("avx512f,avx2,fma"))) double dot_f64_avx512(const double* a, const double* b, size_t n) {
   __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
@@ -415,7 +408,7 @@ inline void symv_lower_range_f64(size_t m, size_t c0, size_t c1, const double* a
     return;
   }
 #elif defined(TQ_LAPACK_NEON)
-  if (m >= 4) {
+  if (linalg_isa_enabled(LinalgIsa::neon) && m >= 4) {
     for (size_t c = c0; c < c1; ++c) symv_lower_col_f64_neon(m, c, a, lda, x, y);
     return;
   }
@@ -435,15 +428,16 @@ inline void symv_lower_range_f64(size_t m, size_t c0, size_t c1, const double* a
 
 inline void symv_lower(size_t m, double alpha, const double* a, size_t lda, const double* x, double* y) {
   if (!in_parallel() && m >= 192 && max_threads() > 1) {
-    const size_t workers = choose_workers(m / 32);
-    std::vector<double> partials(workers * m, 0.0);
-    // Cyclic column striping balances triangular column lengths across workers.
-    parallel_workers(workers, [&](size_t wid) {
-      double* yl = partials.data() + wid * m;
-      for (size_t c = wid; c < m; c += workers) symv_lower_range_f64(m, c, c + 1, a, lda, x, yl);
+    const size_t stripes = choose_workers(m / 32);
+    std::vector<double> partials(stripes * m, 0.0);
+    // Cyclic column striping balances triangular column lengths. Stripes are loop items, not worker ids: a pool held
+    // by another caller runs the whole loop inline and must still cover every column.
+    parallel_for(stripes, [&](size_t stripe) {
+      double* yl = partials.data() + stripe * m;
+      for (size_t c = stripe; c < m; c += stripes) symv_lower_range_f64(m, c, c + 1, a, lda, x, yl);
     });
     std::memset(y, 0, m * sizeof(double));
-    for (size_t w = 0; w < workers; ++w) {
+    for (size_t w = 0; w < stripes; ++w) {
       const double* yl = partials.data() + w * m;
       for (size_t i = 0; i < m; ++i) y[i] += yl[i];
     }
@@ -460,7 +454,7 @@ inline void symv_lower(size_t m, double alpha, const double* a, size_t lda, cons
     return;
   }
 #elif defined(TQ_LAPACK_NEON)
-  if (m >= 4) {
+  if (linalg_isa_enabled(LinalgIsa::neon) && m >= 4) {
     symv_lower_f64_neon(m, alpha, a, lda, x, y);
     return;
   }
@@ -507,11 +501,11 @@ __attribute__((target("avx2,fma"))) void symv_lower_col_f32_avx2(size_t m, size_
 
 inline void symv_lower(size_t m, float alpha, const float* a, size_t lda, const float* x, float* y) {
   if (!in_parallel() && m >= 256 && max_threads() > 1) {
-    const size_t workers = choose_workers(m / 32);
-    std::vector<float> partials(workers * m, 0.0f);
-    parallel_workers(workers, [&](size_t wid) {
-      float* yl = partials.data() + wid * m;
-      for (size_t c = wid; c < m; c += workers) {
+    const size_t stripes = choose_workers(m / 32);
+    std::vector<float> partials(stripes * m, 0.0f);
+    parallel_for(stripes, [&](size_t stripe) {
+      float* yl = partials.data() + stripe * m;
+      for (size_t c = stripe; c < m; c += stripes) {
 #ifdef TQ_LAPACK_X86
         if (lapack_has_avx512()) {
           symv_lower_col_f32_avx512(m, c, a, lda, x, yl);
@@ -522,8 +516,10 @@ inline void symv_lower(size_t m, float alpha, const float* a, size_t lda, const 
           continue;
         }
 #elif defined(TQ_LAPACK_NEON)
-        symv_lower_col_f32_neon(m, c, a, lda, x, yl);
-        continue;
+        if (linalg_isa_enabled(LinalgIsa::neon)) {
+          symv_lower_col_f32_neon(m, c, a, lda, x, yl);
+          continue;
+        }
 #endif
         const float* col = a + c * lda;
         const float xc = x[c];
@@ -537,7 +533,7 @@ inline void symv_lower(size_t m, float alpha, const float* a, size_t lda, const 
       }
     });
     std::memset(y, 0, m * sizeof(float));
-    for (size_t w = 0; w < workers; ++w) {
+    for (size_t w = 0; w < stripes; ++w) {
       const float* yl = partials.data() + w * m;
       for (size_t i = 0; i < m; ++i) y[i] += yl[i];
     }
@@ -554,7 +550,7 @@ inline void symv_lower(size_t m, float alpha, const float* a, size_t lda, const 
     return;
   }
 #elif defined(TQ_LAPACK_NEON)
-  if (m >= 8) {
+  if (linalg_isa_enabled(LinalgIsa::neon) && m >= 8) {
     symv_lower_f32_neon(m, alpha, a, lda, x, y);
     return;
   }
@@ -579,7 +575,7 @@ inline double dot_f64(const double* a, const double* b, size_t n) {
   if (lapack_has_avx512() && n >= 16) return dot_f64_avx512(a, b, n);
   if (lapack_has_avx2() && n >= 8) return dot_f64_avx2(a, b, n);
 #elif defined(TQ_LAPACK_NEON)
-  if (n >= 4) return dot_f64_neon(a, b, n);
+  if (linalg_isa_enabled(LinalgIsa::neon) && n >= 4) return dot_f64_neon(a, b, n);
 #endif
   double sum = 0.0;
   for (size_t i = 0; i < n; ++i) sum += a[i] * b[i];
@@ -597,7 +593,7 @@ inline void axpy_f64(double alpha, const double* x, double* y, size_t n) {
     return;
   }
 #elif defined(TQ_LAPACK_NEON)
-  if (n >= 4) {
+  if (linalg_isa_enabled(LinalgIsa::neon) && n >= 4) {
     axpy_f64_neon(alpha, x, y, n);
     return;
   }
@@ -846,9 +842,15 @@ int tql_tridiag(size_t n, double* d, double* e, bool compute_z, double* z, size_
 // Solve the secular equation: 1 + rho * sum_{j=0}^{k-1} w[j] / (delta[j] - lambda) = 0, with rho > 0, w[j] > 0,
 // and strictly increasing delta[0] < delta[1] < ... < delta[k-1]. Returns shifted root `tau` relative to `orig`
 // (either delta[idx] or delta[idx+1]), plus `lambda = orig + tau` and exact `(delta[j] - lambda)` differences.
+// Roots next to a pole need `tau` to full relative precision: z_hat scales with sqrt(tau), so an absolute tolerance
+// would leave sqrt(eps)-sized eigenvector residuals.
 double solve_secular_root(size_t k, size_t idx, double rho, const double* delta, const double* w, double w_sum,
                           double& origin_out) {
   const double eps = std::numeric_limits<double>::epsilon();
+  constexpr int max_iter = 128;
+  const auto bracket_converged = [eps](double lo, double hi) {
+    return hi - lo <= 4.0 * eps * std::min(std::abs(lo), std::abs(hi));
+  };
 
   if (idx + 1 == k) {
     // Uppermost root in (delta[k-1], delta[k-1] + rho * w_sum). Origin is delta[k-1], tau > 0.
@@ -858,7 +860,7 @@ double solve_secular_root(size_t k, size_t idx, double rho, const double* delta,
     // Tight initial guess from two-term upper bound.
     double tau = (k == 1) ? rho * w[0] : 0.5 * hi;
     if (k == 1) return tau;
-    for (int iter = 0; iter < 64; ++iter) {
+    for (int iter = 0; iter < max_iter; ++iter) {
       double f = 1.0, df = 0.0;
       for (size_t j = 0; j < k; ++j) {
         const double diff = (delta[j] - origin_out) - tau;
@@ -868,11 +870,10 @@ double solve_secular_root(size_t k, size_t idx, double rho, const double* delta,
       }
       if (f > 0.0) hi = tau;
       else lo = tau;
-      if (std::abs(f) <= 16.0 * eps * (1.0 + std::abs(f - 1.0)) || (hi - lo) <= 4.0 * eps * (std::abs(origin_out) + hi)) {
-        break;
-      }
-      // Rational step on the rightmost pole delta[k-1]: f(t) ~ a - b / t -> t_new = tau - f / df (safeguarded).
-      double next = (df > 0.0) ? (tau - f / df) : 0.5 * (lo + hi);
+      if (std::abs(f) <= 16.0 * eps * (1.0 + std::abs(f - 1.0)) || bracket_converged(lo, hi)) break;
+      // Rational step on the rightmost pole delta[k-1]: f(t) ~ a - b / t matched to f and df (safeguarded).
+      const double a = f + df * tau;
+      double next = (a > 0.0) ? (df * tau * tau / a) : 0.5 * (lo + hi);
       if (!(next > lo && next < hi)) next = 0.5 * (lo + hi);
       tau = next;
     }
@@ -892,12 +893,31 @@ double solve_secular_root(size_t k, size_t idx, double rho, const double* delta,
   origin_out = left_half ? delta[idx] : delta[idx + 1];
   double lo = left_half ? 0.0 : -mid_val;
   double hi = left_half ? mid_val : 0.0;
+
+  // Smaller root of c t^2 - a t + b = 0, written to avoid cancellation. Requires a real discriminant and c != 0.
+  const auto quadratic_root = [](double a, double b, double c, double disc) {
+    const double sq = std::sqrt(disc);
+    return (a <= 0.0) ? ((a - sq) / (2.0 * c)) : ((2.0 * b) / (a + sq));
+  };
+
+  // Start from the two enclosing poles with every other term frozen at the midpoint.
   double tau = 0.5 * (lo + hi);
+  {
+    const double p0 = rho * w[idx], p1 = rho * w[idx + 1];
+    const double c = f_mid + (p0 - p1) / mid_val;
+    const double a = (left_half ? c * gap : -c * gap) + p0 + p1;
+    const double b = left_half ? p0 * gap : -p1 * gap;
+    const double disc = a * a - 4.0 * b * c;
+    if (disc >= 0.0 && c != 0.0) {
+      const double guess = quadratic_root(a, b, c, disc);
+      if (guess > lo && guess < hi) tau = guess;
+    }
+  }
 
   const double d0 = delta[idx] - origin_out;
   const double d1 = delta[idx + 1] - origin_out;
 
-  for (int iter = 0; iter < 64; ++iter) {
+  for (int iter = 0; iter < max_iter; ++iter) {
     double psi = 0.0, dpsi = 0.0;  // j <= idx
     double phi = 0.0, dphi = 0.0;  // j > idx
     for (size_t j = 0; j <= idx; ++j) {
@@ -917,28 +937,23 @@ double solve_secular_root(size_t k, size_t idx, double rho, const double* delta,
     if (f > 0.0) hi = tau;
     else lo = tau;
     const double f_scale = 1.0 + std::abs(psi) + std::abs(phi);
-    if (std::abs(f) <= 16.0 * eps * f_scale || (hi - lo) <= 4.0 * eps * (std::abs(origin_out) + gap)) break;
+    if (std::abs(f) <= 16.0 * eps * f_scale || bracket_converged(lo, hi)) break;
 
     // Two-pole rational interpolation (Borges-Gragg / Li 1994): approximate f(t) = c1/(d0-t) + c2/(d1-t) + c3.
     const double t0 = d0 - tau;
     const double t1 = d1 - tau;
-    const double c1 = t0 * t0 * dpsi;
-    const double c2 = t1 * t1 * dphi;
     const double a = (t0 + t1) * f - t0 * t1 * df;
     const double b = t0 * t1 * f;
     const double c = f - t0 * dpsi - t1 * dphi;
     double step = 0.0;
     const double disc = a * a - 4.0 * b * c;
     if (disc >= 0.0 && c != 0.0) {
-      const double sq = std::sqrt(disc);
-      step = (a <= 0.0) ? ((a - sq) / (2.0 * c)) : ((2.0 * b) / (a + sq));
+      step = quadratic_root(a, b, c, disc);
     } else if (df > 0.0) {
       step = -f / df;
     } else {
       step = 0.5 * (lo + hi) - tau;
     }
-    (void)c1;
-    (void)c2;
     double next = tau + step;
     if (!(next > lo && next < hi)) next = 0.5 * (lo + hi);
     tau = next;
