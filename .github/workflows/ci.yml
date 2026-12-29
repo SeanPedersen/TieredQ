@@ -1,4 +1,4 @@
-# Build and test the C++ library and Python bindings on Linux and macOS.
+# Build and test the C++ library, Python bindings, and Rust bindings on Linux (x86-64 + ARM64) and macOS.
 name: C++ and Python
 on:
   push:
@@ -19,12 +19,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-latest uses ARM runners, which repeatedly fail allocation under capacity constraints.
-        # macos-15-intel also experiences queue timeouts, so run it only on schedule/workflow_dispatch.
-        os: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && fromJSON('["ubuntu-latest", "macos-15-intel"]') || fromJSON('["ubuntu-latest"]') }}
+        # macos-15-intel experiences queue timeouts, so run it on schedule/workflow_dispatch.
+        # ubuntu-24.04-arm exercises ARM64/NEON kernels on every push/PR.
+        os: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && fromJSON('["ubuntu-latest", "ubuntu-24.04-arm", "macos-15-intel"]') || fromJSON('["ubuntu-latest", "ubuntu-24.04-arm"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y liburing-dev pkg-config
       - run: cmake -S . -B build -DTIEREDQ_TESTS=ON -DTIEREDQ_EXAMPLES=ON
       - run: cmake --build build -j 3
       - run: ctest --test-dir build --output-on-failure
@@ -33,10 +35,32 @@ jobs:
       - run: ./build/tieredq_example
         env:
           TIEREDQ_NUM_THREADS: 2
+      - name: Verify CMake install & find_package(TieredQ)
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: |
+          cmake --install build --prefix "$PWD/build/install-prefix"
+          mkdir -p build/consumer && cat << 'EOF' > build/consumer/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.18)
+          project(consumer LANGUAGES CXX)
+          find_package(TieredQ REQUIRED)
+          add_executable(app main.cpp)
+          target_link_libraries(app PRIVATE TieredQ::TieredQ)
+          EOF
+          printf '#include <tieredq/tieredq.h>\nint main(){ return int(tq::TieredQConfig::target_code_bits(16,32).dimensions!=16); }\n' > build/consumer/main.cpp
+          cmake -S build/consumer -B build/consumer/b -DCMAKE_PREFIX_PATH="$PWD/build/install-prefix"
+          cmake --build build/consumer/b && ./build/consumer/b/app
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: '3.12'
       - run: uv sync --dev
       - run: uv run --no-sync pytest -q
+        env:
+          TIEREDQ_NUM_THREADS: 2
+      - name: Smoke-test wheel build
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: uv build --wheel
+      - name: Test Rust bindings
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: cargo test --manifest-path bindings/rust/Cargo.toml
         env:
           TIEREDQ_NUM_THREADS: 2

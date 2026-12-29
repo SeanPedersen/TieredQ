@@ -1,4 +1,4 @@
-// Exact/fast index persistence: legacy packed rows or a self-contained fast representation.
+// Index persistence: self-contained fast storage (with optional FastFine tiers) or full bit-plane payloads.
 #include "tieredq/tieredq.h"
 #include "tieredq_heap.h"
 #include "tieredq_index_read.h"

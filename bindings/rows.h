@@ -59,12 +59,18 @@ inline RowInput row_input(const OptionalMatrix& rows, const OptionalCodes& codes
                           size_t width) {
   const int sources = int(rows.has_value()) + int(codes.has_value()) + int(loader.has_value());
   if (sources != 1) throw std::invalid_argument("pass exactly one of rows, codes= (with scales=, offsets=) or loader=");
-  if (rows) return float_rows(*rows, width);
+  if (rows) {
+    if (scales || offsets || count)
+      throw std::invalid_argument("rows does not accept scales=, offsets= or count=");
+    return float_rows(*rows, width);
+  }
   if (codes) {
     if (!scales || !offsets) throw std::invalid_argument("codes= needs scales= and offsets=");
+    if (count) throw std::invalid_argument("codes= does not accept count=");
     return sq8_rows(*codes, *scales, *offsets, width);
   }
   if (!count) throw std::invalid_argument("loader= needs count=");
+  if (scales || offsets) throw std::invalid_argument("loader= does not accept scales= or offsets=");
   return callable_rows(*loader, *count, width);
 }
 }  // namespace tieredq_python

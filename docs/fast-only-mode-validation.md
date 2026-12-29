@@ -1,5 +1,8 @@
 # Fast-only mode validation
 
+> [!NOTE]
+> **Historical document:** Captures the original fast-only validation run before the format/API unification (#88), which retired legacy exact-row payloads and superseded packed-code scanners with `FastFine`.
+
 The constructor API and storage semantics are documented in [README.md](../README.md#exact-or-fast-only-indexes).
 
 Validated on Apple M1 (ARM64) and hartmut Intel i9-7980XE (x86-64):

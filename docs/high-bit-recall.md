@@ -1,5 +1,8 @@
 # High-bit recall investigation (#12)
 
+> [!NOTE]
+> **Historical document:** This investigation describes the superseded packed-code / legacy-payload serving architecture. Current TieredQ unifies all >4-bit tiers under `FastFine` (≤4-bit nibble prefix + exact Pass-2 fine rescoring) and removed legacy packed-code scanners and legacy payload compatibility in #88.
+
 The main recall loss was in TieredQ's approximate serving representation, rather than an inability of its trained high-bit codec to represent good rankings. A second, independent problem affected the benchmark's SIFT L2-to-inner-product adapter.
 
 ## Controlled scorer comparison

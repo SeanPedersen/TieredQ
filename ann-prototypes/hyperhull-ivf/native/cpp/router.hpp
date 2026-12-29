@@ -22,7 +22,7 @@
 #include <new>
 #include <vector>
 
-namespace tq { class TieredQ; class TieredQFastBlocks; class TieredQRefinement; }
+namespace tq { class TieredQ; class TieredQFastBlocks; }
 
 namespace hh {
 
@@ -129,14 +129,11 @@ class Router {
     // Candidates are scored with the fast-scan kernels of `blocks` (codec's format), written into a scratch block.
     void set_tieredq(const tq::TieredQ* codec, const tq::TieredQFastBlocks* blocks, const uint8_t* codes,
                      size_t bytes_per_vector);
-    // Suffix codes (n_vectors × suffix_bytes, stored row order) of `refinement`, whose prefix is the set_tieredq codec;
-    // borrowed, nullptr detaches. Scores SearchParams::tq_refine candidates per query.
-    void set_refinement(const tq::TieredQRefinement* refinement, const uint8_t* suffix_rows, size_t suffix_bytes);
     // Final scoring from SQ8 codes instead (n_vectors × dim uint8, stored row order; value = lo + step * code per
     // dimension); borrowed, nullptr restores exact scoring. Ignored while TieredQ codes are set.
     void set_sq8(const uint8_t* codes, const float* lo, const float* step);
     // TieredQ as stage 1 (nested IVF style): `block` holds the set_tieredq codec's codes of every row packed in sketch
-    // record order (TieredQFastBlocks::pack of n_vectors rows), suffix_rows the set_refinement suffix in record order.
+    // record order (TieredQFastBlocks::pack of n_vectors rows).
     // Searches then scan the selected fine cells' record ranges in place and skip the sketches and graph; borrowed,
     // nullptr detaches.
     void set_tieredq_stage1(const uint8_t* block, const uint8_t* suffix_rows);
@@ -163,9 +160,7 @@ class Router {
                 float resid_weight, QueryStats& stats) const;
     // Final distances of `rows` appended to s.best: exact, or -TieredQ score (≈ squared L2) when a codec is set
     void append_final(const float* q, const uint32_t* rows, size_t count, Scratch& s) const;
-    // Rescores the best p.tq_refine of s.best with the refinement codes and keeps only those
-    void refine_final(const float* q, size_t slot, const SearchParams& p, Scratch& s) const;
-    // Stage-1 TieredQ: scans the selected fine cells' records, refines the best p.tq_refine, writes the top k
+    // Stage-1 TieredQ: scans the selected fine cells' records and writes the top k
     void finish_tieredq_stage1(const float* q, size_t slot, const SearchParams& p, Scratch& s, float* out_dist,
                                int64_t* out_ids, QueryStats& stats) const;
 
@@ -175,13 +170,9 @@ class Router {
     const uint8_t* tq_codes_ = nullptr;  // TieredQFastBlocks slot rows in stored order
     size_t tq_bytes_ = 0;
     const uint8_t* tq_stage1_block_ = nullptr;
-    const uint8_t* tq_stage1_suffix_ = nullptr;
     const uint8_t* sq8_codes_ = nullptr;
     const float* sq8_lo_ = nullptr;
     const float* sq8_step_ = nullptr;
-    const tq::TieredQRefinement* tq_refinement_ = nullptr;
-    const uint8_t* tq_suffix_ = nullptr;
-    size_t tq_suffix_bytes_ = 0;
 
     IndexView ix_;
     size_t fine_used_, fine_bytes_, fine_blocks_, sketch_bytes_, coarse_padded_;

@@ -66,41 +66,105 @@ void read_planned(int fd,const RowRead& row,size_t got) {
 struct ThreadRing {
   io_uring ring{};
   unsigned entries=0;
-  ~ThreadRing() { if (entries) io_uring_queue_exit(&ring); }
+  ~ThreadRing() { reset(); }
+  void reset() {
+    if (entries) { io_uring_queue_exit(&ring); entries=0; }
+  }
   io_uring& at_least(unsigned depth) {
     if (entries>=depth) return ring;
-    if (entries) { io_uring_queue_exit(&ring); entries=0; }
+    reset();
     if (const int error=io_uring_queue_init(depth,&ring,0)) bad(std::string("io_uring setup failed: ")+std::strerror(-error));
     entries=depth;
     return ring;
   }
 };
 // Keeps up to depth reads in flight, refilling as each completes; short reads finish with pread.
+// On any error (submit, wait, CQE failure, or read_planned failure), cancels and drains every in-flight
+// read before returning so no kernel write can race with caller/reused buffers and no stale CQE remains.
 void read_concurrent(int fd,const std::vector<RowRead>& plan,size_t depth) {
+  constexpr uint64_t cancel_tag=std::numeric_limits<uint64_t>::max();
   thread_local ThreadRing thread_ring;
   const unsigned window=unsigned(std::min(depth,plan.size()));
   io_uring& ring=thread_ring.at_least(window);
-  size_t queued=0,done=0;
-  while (done<plan.size()) {
-    unsigned prepared=0;
-    for (;queued<plan.size() && queued-done<window;++queued,++prepared) {
-      io_uring_sqe* sqe=io_uring_get_sqe(&ring);
-      if (!sqe) break;
-      const auto& row=plan[queued];
-      io_uring_prep_read(sqe,fd,row.into,unsigned(row.bytes),row.offset);
-      io_uring_sqe_set_data64(sqe,queued);
+  std::vector<uint8_t> active(plan.size(),0);
+  size_t queued=0,done=0,inflight=0,pending_sq=0;
+
+  auto cancel_and_drain=[&]() noexcept {
+    if (inflight) {
+      size_t cancel_pending=0;
+      for (size_t i=0;i<queued;++i) {
+        if (!active[i]) continue;
+        io_uring_sqe* sqe=io_uring_get_sqe(&ring);
+        if (!sqe) break;
+        io_uring_prep_cancel64(sqe,uint64_t(i),0);
+        io_uring_sqe_set_data64(sqe,cancel_tag);
+        ++cancel_pending;
+      }
+      if (cancel_pending) {
+        int submitted=io_uring_submit(&ring);
+        while (submitted==-EINTR) submitted=io_uring_submit(&ring);
+        if (submitted>0) {
+          inflight+=size_t(submitted);
+          if (size_t(submitted)<cancel_pending) pending_sq+=cancel_pending-size_t(submitted);
+        } else {
+          pending_sq+=cancel_pending;
+        }
+      }
+      while (inflight) {
+        io_uring_cqe* cqe=nullptr;
+        int err=io_uring_wait_cqe(&ring,&cqe);
+        while (err==-EINTR) err=io_uring_wait_cqe(&ring,&cqe);
+        if (err) { thread_ring.reset(); return; }
+        io_uring_cqe_seen(&ring,cqe);
+        --inflight;
+      }
     }
-    if (prepared && io_uring_submit(&ring)<0) bad("io_uring submit failed");
-    io_uring_cqe* cqe=nullptr;
-    int error=io_uring_wait_cqe(&ring,&cqe);
-    while (error==-EINTR) error=io_uring_wait_cqe(&ring,&cqe);
-    if (error) bad(std::string("io_uring wait failed: ")+std::strerror(-error));
-    const auto& row=plan[size_t(io_uring_cqe_get_data64(cqe))];
-    const int result=cqe->res;
-    io_uring_cqe_seen(&ring,cqe);
-    if (result<0 && result!=-EINTR && result!=-EAGAIN) bad(std::string("row read failed: ")+std::strerror(-result));
-    read_planned(fd,row,result>0 ? size_t(result) : 0);
-    ++done;
+    // If any prepared SQEs were never submitted, discard the ring so the next read() starts clean.
+    if (pending_sq) thread_ring.reset();
+  };
+
+  try {
+    while (done<plan.size()) {
+      while (queued<plan.size() && inflight+pending_sq<window) {
+        io_uring_sqe* sqe=io_uring_get_sqe(&ring);
+        if (!sqe) break;
+        const auto& row=plan[queued];
+        io_uring_prep_read(sqe,fd,row.into,unsigned(row.bytes),row.offset);
+        io_uring_sqe_set_data64(sqe,queued);
+        active[queued]=1;
+        ++queued;
+        ++pending_sq;
+      }
+      while (pending_sq) {
+        const int submitted=io_uring_submit(&ring);
+        if (submitted==-EINTR) continue;
+        if (submitted<0) bad(std::string("io_uring submit failed: ")+std::strerror(-submitted));
+        if (submitted==0) {
+          if (inflight) break;
+          bad("io_uring submit made no progress");
+        }
+        const size_t n=std::min(pending_sq,size_t(submitted));
+        inflight+=n;
+        pending_sq-=n;
+      }
+      io_uring_cqe* cqe=nullptr;
+      int error=io_uring_wait_cqe(&ring,&cqe);
+      while (error==-EINTR) error=io_uring_wait_cqe(&ring,&cqe);
+      if (error) bad(std::string("io_uring wait failed: ")+std::strerror(-error));
+      const uint64_t tag=io_uring_cqe_get_data64(cqe);
+      const int result=cqe->res;
+      io_uring_cqe_seen(&ring,cqe);
+      --inflight;
+      if (tag>=plan.size()) bad("io_uring returned unexpected completion tag");
+      active[size_t(tag)]=0;
+      const auto& row=plan[size_t(tag)];
+      if (result<0 && result!=-EINTR && result!=-EAGAIN) bad(std::string("row read failed: ")+std::strerror(-result));
+      read_planned(fd,row,result>0 ? size_t(result) : 0);
+      ++done;
+    }
+  } catch (...) {
+    cancel_and_drain();
+    throw;
   }
 }
 #endif

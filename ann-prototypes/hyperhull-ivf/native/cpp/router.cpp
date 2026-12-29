@@ -3,7 +3,6 @@
 
 #include <tieredq/tieredq.h>
 #include <tieredq/tieredq_blocks.h>
-#include <tieredq/tieredq_refinement.h>
 
 #include "tieredq_ivf_assign.h"
 
@@ -55,10 +54,8 @@ struct Scratch {
     uint64_t tq_scanner_generation = 0;
     std::vector<uint8_t> tq_block;
     std::vector<float> tq_scores;
-    std::vector<uint8_t> tq_prefix_rows, tq_suffix_rows;  // refinement: the rescored candidates' codes
-    std::vector<tq::TieredQRefinementQuery> tq_refine_queries;
     std::vector<float> sq8_centered;  // SQ8 final scoring: query - lo
-    std::vector<std::pair<int64_t, int64_t>> tq_ranges;  // stage-1 TieredQ: selected record ranges  // refinement: the query block's suffix queries
+    std::vector<std::pair<int64_t, int64_t>> tq_ranges;  // stage-1 TieredQ: selected record ranges
     std::vector<uint32_t> tq_docs;
     std::vector<uint32_t> touched, expand_rows, expand_recs, expand_sel;
     std::vector<float> expand_score;
@@ -744,45 +741,8 @@ void Router::set_tieredq(const tq::TieredQ* codec, const tq::TieredQFastBlocks* 
     tq_bytes_ = codec != nullptr ? bytes_per_vector : 0;
 }
 
-void Router::set_refinement(const tq::TieredQRefinement* refinement, const uint8_t* suffix_rows, size_t suffix_bytes) {
-    tq_refinement_ = refinement;
-    tq_suffix_ = refinement != nullptr ? suffix_rows : nullptr;
-    tq_suffix_bytes_ = refinement != nullptr ? suffix_bytes : 0;
-}
-
-void Router::refine_final(const float* q, size_t slot, const SearchParams& p, Scratch& s) const {
-    const size_t count = std::min(p.tq_refine, s.best.size());
-    if (count == 0) return;
-    std::partial_sort(s.best.begin(), s.best.begin() + count, s.best.end());
-    s.best.resize(count);
-    // prefix rows: the candidates' slot rows written into the scratch block and unpacked as encode() rows
-    constexpr size_t kSlotRound = 16;
-    const size_t capacity = (count + kSlotRound - 1) / kSlotRound * kSlotRound;
-    const size_t bytes = tq_blocks_->block_bytes(capacity);
-    if (s.tq_block.size() < bytes + tq::TieredQFastBlocks::alignment) s.tq_block.assign(bytes + tq::TieredQFastBlocks::alignment, 0);
-    auto* block = reinterpret_cast<uint8_t*>(
-        (reinterpret_cast<uintptr_t>(s.tq_block.data()) + tq::TieredQFastBlocks::alignment - 1) &
-        ~(uintptr_t{tq::TieredQFastBlocks::alignment} - 1));
-    const size_t prefix_bytes = tq_->bytes_per_vector();
-    s.tq_suffix_rows.resize(count * tq_suffix_bytes_);
-    for (size_t i = 0; i < count; ++i) {
-        const size_t row = s.best[i].second & kRowMask;
-        tq_blocks_->write_slot_row(block, capacity, i, tq_codes_ + row * tq_bytes_);
-        std::memcpy(s.tq_suffix_rows.data() + i * tq_suffix_bytes_, tq_suffix_ + row * tq_suffix_bytes_, tq_suffix_bytes_);
-    }
-    s.tq_docs.resize(count);
-    std::iota(s.tq_docs.begin(), s.tq_docs.end(), 0u);
-    s.tq_prefix_rows.resize(count * prefix_bytes);
-    tq_blocks_->rows(block, capacity, s.tq_docs.data(), count, s.tq_prefix_rows.data());
-    s.tq_scores.resize(count);
-    tq_refinement_->score(s.tq_prefix_rows.data(), s.tq_suffix_rows.data(), count, s.tq_refine_queries[slot], s.tq_scores.data());
-    tq_->map_scores(q, s.tq_scores.data(), count);
-    for (size_t i = 0; i < count; ++i) s.best[i].first = -s.tq_scores[i];
-}
-
-void Router::set_tieredq_stage1(const uint8_t* block, const uint8_t* suffix_rows) {
+void Router::set_tieredq_stage1(const uint8_t* block, const uint8_t*) {
     tq_stage1_block_ = block;
-    tq_stage1_suffix_ = block != nullptr ? suffix_rows : nullptr;
 }
 
 void Router::finish_tieredq_stage1(const float* q, size_t slot, const SearchParams& p, Scratch& s, float* out_dist,
@@ -826,26 +786,6 @@ void Router::finish_tieredq_stage1(const float* q, size_t slot, const SearchPara
     const size_t ranges = spans;
     stats.sketched = static_cast<uint32_t>(scanned);
     stats.stage_ns[kSketch] = 0;
-    // best records by prefix score; with a refinement, the best tq_refine are rescored by prefix + suffix
-    const bool refine = tq_refinement_ != nullptr && p.tq_refine > 0 && slot < s.tq_refine_queries.size();
-    const size_t keep = std::min(s.best.size(), refine ? std::max(p.tq_refine, p.k) : p.k);
-    std::partial_sort(s.best.begin(), s.best.begin() + keep, s.best.end());
-    s.best.resize(keep);
-    if (refine) {
-        const size_t prefix_bytes = tq_->bytes_per_vector();
-        s.tq_docs.resize(keep);
-        s.tq_prefix_rows.resize(keep * prefix_bytes);
-        s.tq_suffix_rows.resize(keep * tq_suffix_bytes_);
-        for (size_t i = 0; i < keep; ++i) {
-            s.tq_docs[i] = s.best[i].second;
-            std::memcpy(s.tq_suffix_rows.data() + i * tq_suffix_bytes_, tq_stage1_suffix_ + size_t{s.best[i].second} * tq_suffix_bytes_,
-                        tq_suffix_bytes_);
-        }
-        tq_blocks_->rows(tq_stage1_block_, n, s.tq_docs.data(), keep, s.tq_prefix_rows.data());
-        s.tq_scores.resize(keep);
-        tq_refinement_->score(s.tq_prefix_rows.data(), s.tq_suffix_rows.data(), keep, s.tq_refine_queries[slot], s.tq_scores.data());
-        for (size_t i = 0; i < keep; ++i) s.best[i].first = -s.tq_scores[i];
-    }
     const size_t n_out = std::min(p.k, s.best.size());
     std::partial_sort(s.best.begin(), s.best.begin() + n_out, s.best.end());
     s.tq_scores.resize(n_out);
@@ -1344,7 +1284,6 @@ void Router::finish_query(const float* q, size_t slot, const SearchParams& p, Sc
         expand(q, p, s, -2.0f * sw.offset, score_scale, 2.0f * x.gamma * resid_q, stats);
         lap(kExpand);
     }
-    if (tq_refinement_ != nullptr && p.tq_refine > 0 && slot < s.tq_refine_queries.size()) refine_final(q, slot, p, s);
     const size_t n_out = std::min(p.k, s.best.size());
     std::partial_sort(s.best.begin(), s.best.begin() + n_out, s.best.end());
     for (size_t i = 0; i < p.k; ++i) {
@@ -1769,7 +1708,6 @@ void Router::search_range(const float* queries, size_t n_queries, const SearchPa
         if (tq_ != nullptr) {
             const auto t0 = Clock::now();
             s.tq_weights = tq_->query_weights_gemm(block, count);
-            if (tq_refinement_ != nullptr && p.tq_refine > 0) s.tq_refine_queries = tq_refinement_->query_gemm(block, count, s.tq_weights);  // one fused GEMM per query block
             const uint64_t per_query = elapsed_ns(t0, Clock::now()) / count;
             for (size_t j = 0; j < count; ++j) stats[first + j].stage_ns[kProject] += per_query;
         }
@@ -1779,7 +1717,6 @@ void Router::search_range(const float* queries, size_t n_queries, const SearchPa
         }
     }
     s.tq_weights.clear();
-    s.tq_refine_queries.clear();
 }
 
 void Router::search_batch(const float* queries, size_t n_queries, const SearchParams& p, size_t n_threads,

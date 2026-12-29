@@ -76,11 +76,12 @@ only builds and validates unless `--publish` is supplied.
    uv uses the maintainer's local authentication configuration; for a token it
    supports `UV_PUBLISH_TOKEN`. Keep credentials out of source files and command
    arguments. For a rehearsal, add `--dry-run` to the printed command.
-4. Confirm the upload and install the published version in a fresh environment:
+4. Confirm the upload and install the published version (matching `pyproject.toml`, e.g. `0.3.0`) in a fresh environment:
 
    ```sh
+   VERSION=0.3.0
    uv venv --python 3.12 /tmp/tieredq-release-check
-   uv pip install --python /tmp/tieredq-release-check/bin/python --only-binary :all: tieredq==0.1.0
+   uv pip install --python /tmp/tieredq-release-check/bin/python --only-binary :all: "tieredq==${VERSION}"
    /tmp/tieredq-release-check/bin/python -c 'from tieredq import TieredQIndex; print(TieredQIndex)'
    ```
 

@@ -269,6 +269,10 @@ class TieredQ {
     std::vector<float> centroids;  // num_centroids x model_dimensions()
     std::vector<float> corr_dirs;  // num_centroids x model_dimensions()
     std::vector<float> scale, offset;  // coded_dimensions()
+    // Optional explicit 2-D matrix axes (when non-zero, validated against expected row/col dimensions).
+    size_t basis_rows = 0, basis_cols = 0;
+    size_t centroids_rows = 0, centroids_cols = 0;
+    size_t corr_dirs_rows = 0, corr_dirs_cols = 0;
   };
   void set_query_decoder(QueryDecoder decoder) const;
   void clear_query_decoder() const { query_decoder_.reset(); }

@@ -58,6 +58,12 @@ inline tq::TieredQ::QueryDecoder make_query_decoder(const Matrix& basis, const M
   decoder.corr_dirs.assign(corr_dirs.data(), corr_dirs.data() + corr_dirs.size());
   decoder.scale.assign(scale.data(), scale.data() + scale.size());
   decoder.offset.assign(offset.data(), offset.data() + offset.size());
+  decoder.basis_rows = basis.shape(0);
+  decoder.basis_cols = basis.shape(1);
+  decoder.centroids_rows = centroids.shape(0);
+  decoder.centroids_cols = centroids.shape(1);
+  decoder.corr_dirs_rows = corr_dirs.shape(0);
+  decoder.corr_dirs_cols = corr_dirs.shape(1);
   return decoder;
 }
 inline constexpr char query_decoder_doc[] =

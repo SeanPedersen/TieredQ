@@ -198,6 +198,32 @@ void serving_test(TieredQMetric metric,TieredQTierRows layout,uint32_t manifolds
     require(same(answers(loaded,probes),expected),"restored file tier differs");
   }
   if (manifolds==1) {
+    // Error-path hygiene for concurrent (io_uring) file reads: a truncated file failing mid-batch must cancel/drain
+    // every in-flight read cleanly so subsequent concurrent reads on the same thread see no stale CQEs.
+    const std::string bad_path=path+".trunc";
+    std::filesystem::copy_file(path,bad_path,std::filesystem::copy_options::overwrite_existing);
+    TieredQFileRows bad_rows(bad_path,TieredQFileReads::cached,8);
+    std::filesystem::resize_file(bad_path,TieredQFileRows::data_alignment+bad_rows.row_bytes());
+    std::vector<uint32_t> batch_ids(std::min<size_t>(rows,16));
+    std::iota(batch_ids.begin(),batch_ids.end(),0u);
+    std::vector<uint8_t> scratch(batch_ids.size()*bad_rows.row_bytes());
+    bool threw=false;
+    try {
+      bad_rows.read(batch_ids.data(),batch_ids.size(),scratch.data());
+    } catch (const std::runtime_error&) {
+      threw=true;
+    }
+    std::filesystem::remove(bad_path);
+    require(threw,"truncated concurrent file read did not throw");
+    // Immediately reuse the same thread's io_uring ring on the valid file and confirm exact bytes.
+    TieredQFileRows good_rows(path,TieredQFileReads::cached,8);
+    std::vector<uint8_t> expected_bytes(batch_ids.size()*good_rows.row_bytes());
+    TieredQFileRows serial_rows(path,TieredQFileReads::cached,1);
+    serial_rows.read(batch_ids.data(),batch_ids.size(),expected_bytes.data());
+    good_rows.read(batch_ids.data(),batch_ids.size(),scratch.data());
+    require(scratch==expected_bytes,"stale CQE or corrupted bytes after concurrent read failure");
+  }
+  if (manifolds==1) {
     config.tier_path=path+".single";
     auto streamed=TieredQNestedIVFIndex::build(config,loader,rows);
     require(file_bytes(path)==file_bytes(config.tier_path),"single-pass tier bytes differ");

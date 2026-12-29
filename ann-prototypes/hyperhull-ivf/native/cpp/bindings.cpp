@@ -25,7 +25,6 @@
 
 #include <tieredq/tieredq.h>
 #include <tieredq/tieredq_blocks.h>
-#include <tieredq/tieredq_refinement.h>
 #include <numeric>
 #include <random>
 
@@ -114,8 +113,7 @@ class PyRouter {
         for (size_t i = 0; i < m; ++i) std::memcpy(sample.data() + i * dim_, rows.data() + size_t{order[i]} * dim_, dim_ * sizeof(float));
         tq_codec_ = std::make_unique<tq::TieredQ>(tq::TieredQ::train(config, sample.data(), m, seed));
         if (refine_bits > 0)
-            tq_refinement_ = std::make_unique<tq::TieredQRefinement>(
-                tq::TieredQRefinement::train(*tq_codec_, code_bits + refine_bits, sample.data(), m, seed));
+            throw std::runtime_error("HullRouter: refine_bits requires retired TieredQRefinement (removed in #88)");
         sample = {};
         tq_blocks_ = std::make_unique<tq::TieredQFastBlocks>(*tq_codec_);
         if (stage1) return attach_stage1(rows.data(), n);
@@ -128,31 +126,16 @@ class PyRouter {
             const size_t count = std::min(kEncodeChunk, n - first);
             tq_codec_->encode(rows.data() + first * dim_, count, encoded.data());
             tq_blocks_->encode_slot_rows(encoded.data(), count, tq_codes_.data() + first * slot_bytes);
-            if (tq_refinement_) {
-                if (first == 0) tq_suffix_.assign(n * tq_refinement_->bytes_per_vector(), 0);
-                tq_refinement_->encode(rows.data() + first * dim_, count, encoded.data(),
-                                       tq_suffix_.data() + first * tq_refinement_->bytes_per_vector());
-            }
         }
         router_.set_tieredq(tq_codec_.get(), tq_blocks_.get(), tq_codes_.data(), slot_bytes);
-        if (tq_refinement_) router_.set_refinement(tq_refinement_.get(), tq_suffix_.data(), tq_refinement_->bytes_per_vector());
-        return slot_bytes + (tq_refinement_ ? tq_refinement_->bytes_per_vector() : 0);
+        return slot_bytes;
     }
-    // Stage-1 TieredQ: every row's prefix packed in sketch record order (one scan block), the suffix in record order.
+    // Stage-1 TieredQ: every row's prefix packed in sketch record order (one scan block).
     size_t attach_stage1(const float* rows, size_t n) {
         const auto& record_row = router_.record_rows();
         const size_t bpv = tq_codec_->bytes_per_vector();
         std::vector<uint8_t> encoded(n * bpv);
         tq_codec_->encode(rows, n, encoded.data());
-        size_t suffix_bytes = 0;
-        if (tq_refinement_) {
-            suffix_bytes = tq_refinement_->bytes_per_vector();
-            std::vector<uint8_t> suffix(n * suffix_bytes);
-            tq_refinement_->encode(rows, n, encoded.data(), suffix.data());
-            tq_suffix_.resize(n * suffix_bytes);
-            for (size_t rec = 0; rec < n; ++rec)
-                std::memcpy(tq_suffix_.data() + rec * suffix_bytes, suffix.data() + size_t{record_row[rec]} * suffix_bytes, suffix_bytes);
-        }
         std::vector<uint8_t> by_record(n * bpv);
         for (size_t rec = 0; rec < n; ++rec)
             std::memcpy(by_record.data() + rec * bpv, encoded.data() + size_t{record_row[rec]} * bpv, bpv);
@@ -162,9 +145,8 @@ class PyRouter {
                                                  ~(uintptr_t{tq::TieredQFastBlocks::alignment} - 1));
         tq_blocks_->pack(by_record.data(), n, block);
         router_.set_tieredq(tq_codec_.get(), tq_blocks_.get(), nullptr, 0);
-        if (tq_refinement_) router_.set_refinement(tq_refinement_.get(), nullptr, suffix_bytes);
-        router_.set_tieredq_stage1(block, tq_refinement_ ? tq_suffix_.data() : nullptr);
-        return bpv + suffix_bytes;
+        router_.set_tieredq_stage1(block, nullptr);
+        return bpv;
     }
     // SQ8 final scoring: per-dimension min/max of the stored rows (stored order, fp32), uniform 8-bit codes.
     size_t attach_sq8(F2 rows) {
@@ -197,10 +179,7 @@ class PyRouter {
     }
     void detach_tieredq() {
         router_.set_tieredq_stage1(nullptr, nullptr);
-        router_.set_refinement(nullptr, nullptr, 0);
         router_.set_tieredq(nullptr, nullptr, nullptr, 0);
-        tq_refinement_.reset();
-        tq_suffix_ = {};
         tq_blocks_.reset();
         tq_codec_.reset();
         tq_codes_ = {};
@@ -387,8 +366,6 @@ class PyRouter {
     std::unique_ptr<tq::TieredQ> tq_codec_;
     std::unique_ptr<tq::TieredQFastBlocks> tq_blocks_;
     std::vector<uint8_t> tq_codes_;
-    std::unique_ptr<tq::TieredQRefinement> tq_refinement_;
-    std::vector<uint8_t> tq_suffix_;
     std::vector<uint8_t> sq8_codes_;
     std::vector<float> sq8_lo_, sq8_step_;
 };

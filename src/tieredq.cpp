@@ -975,10 +975,14 @@ void centroid_dot_tile(const float* lanes,const float* centroids,size_t d,size_t
 }
 } // namespace
 void TieredQ::set_query_decoder(QueryDecoder decoder) const {
+  if (manifolds()>1) bad("query decoder is not supported for multi-manifold models");
   if (fast_prefix_bits_)
     bad("query decoder applies to the code the index scans; this model scans a fine-tier prefix");
   const size_t m=coded_dimensions(),d=model_dimensions(),c=config_.num_centroids;
-  if (decoder.basis.size()!=d*m || decoder.centroids.size()!=c*d || decoder.corr_dirs.size()!=c*d ||
+  const bool bad_axes=(decoder.basis_rows && (decoder.basis_rows!=d || decoder.basis_cols!=m)) ||
+                      (decoder.centroids_rows && (decoder.centroids_rows!=c || decoder.centroids_cols!=d)) ||
+                      (decoder.corr_dirs_rows && (decoder.corr_dirs_rows!=c || decoder.corr_dirs_cols!=d));
+  if (bad_axes || decoder.basis.size()!=d*m || decoder.centroids.size()!=c*d || decoder.corr_dirs.size()!=c*d ||
       decoder.scale.size()!=m || decoder.offset.size()!=m)
     bad("query decoder shape mismatch: expected basis ("+std::to_string(d)+", "+std::to_string(m)+
         "), centroids ("+std::to_string(c)+", "+std::to_string(d)+"), corr_dirs ("+std::to_string(c)+", "+

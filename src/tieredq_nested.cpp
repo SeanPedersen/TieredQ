@@ -160,17 +160,36 @@ size_t TieredQNestedIVFIndex::rescore_exact(const float* query,const uint32_t* c
   staged_ids.resize(staged); rows.resize(staged*d); exact.resize(staged);
   for (size_t i=0;i<staged;++i) staged_ids[i]=candidates[order[i]];
   exact_->decode(staged_ids.data(),staged,rows.data());
-  double query_square=0;
-  for (size_t j=0;j<d;++j) query_square+=double(query[j])*query[j];
-  for (size_t i=0;i<staged;++i) {
-    const float* row=rows.data()+i*d;
-    double dot=0,row_norm=0,distance=0;
-    for (size_t j=0;j<d;++j) {
-      dot+=double(query[j])*row[j]; row_norm+=double(row[j])*row[j];
-      const double gap=double(query[j])-row[j]; distance+=gap*gap;
+  if (metric==TieredQMetric::l2) {
+    for (size_t i=0;i<staged;++i) {
+      const float* row=rows.data()+i*d;
+      double distance=0;
+      for (size_t j=0;j<d;++j) {
+        const double gap=double(query[j])-row[j];
+        distance+=gap*gap;
+      }
+      exact[i]=float(-distance);
     }
-    const double norms=std::sqrt(query_square*row_norm);
-    exact[i]=float(metric==TieredQMetric::l2 ? -distance : metric==TieredQMetric::cosine ? (norms>0 ? dot/norms : 0) : dot);
+  } else if (metric==TieredQMetric::cosine) {
+    double query_square=0;
+    for (size_t j=0;j<d;++j) query_square+=double(query[j])*query[j];
+    for (size_t i=0;i<staged;++i) {
+      const float* row=rows.data()+i*d;
+      double dot=0,row_norm=0;
+      for (size_t j=0;j<d;++j) {
+        dot+=double(query[j])*row[j];
+        row_norm+=double(row[j])*row[j];
+      }
+      const double norms=std::sqrt(query_square*row_norm);
+      exact[i]=float(norms>0 ? dot/norms : 0);
+    }
+  } else {
+    for (size_t i=0;i<staged;++i) {
+      const float* row=rows.data()+i*d;
+      double dot=0;
+      for (size_t j=0;j<d;++j) dot+=double(query[j])*row[j];
+      exact[i]=float(dot);
+    }
   }
   thread_local std::vector<uint32_t> slots;
   slots.resize(staged);
