@@ -52,8 +52,8 @@ uv add tieredq
 
 | Index | Best for | Serving RAM (vs raw SQ8) | Relative speed |
 | --- | --- | --- | --- |
-| `IVFGraphIndex(final="sq8")` | Highest in-RAM QPS (`graph_k=0` for faster builds) | ~1.2–1.3× | ~57–78k QPS, 0.09–0.12 ms 1T on 760k × 768 |
-| `IVFGraphIndex(final="tieredq")` | High-QPS in-RAM search at **1.6–4× less RAM** than SQ8/FP16 | ~0.55–0.8× | ~39–53k QPS, 0.29–0.33 ms 1T on 760k × 768 |
+| `IVFGraphIndex(final="sq8")` | Highest in-RAM QPS (`graph_k=0` for faster builds) | ~1.2–1.3× | ~57–78k QPS, 0.06–0.07 ms 1T on 760k × 768 |
+| `IVFGraphIndex(final="tieredq")` | High-QPS in-RAM search at **1.6–4× less RAM** than SQ8/FP16 | ~0.55–0.8× | ~39–53k QPS, 0.12–0.14 ms 1T on 760k × 768 |
 | `TieredQNestedIVFIndex` | **Lowest RAM** (1-bit prefix IVF in RAM + 4/8-bit suffix tier on NVMe SSD) | ~0.16× in RAM *(w/ SSD)* | 3–11k QPS (in-RAM tier) / 1–3 ms (NVMe) |
 | `TieredQIVFIndex` | Simple pure-IVF compressed scan (no graph overhead, optional 2-level router) | ~0.3–0.4× | 1–6k QPS |
 | `TieredQIndex` | Exhaustive flat scan / small datasets / codec-only use | Compressed rows | Exact over quantized codes |
@@ -66,11 +66,11 @@ Recall@10 uses all 1,000 queries and the supplied exact neighbors. Batch QPS is 
 | Index | Index size | B/vec | Build | R@10 | 8T Batch QPS | 1T Single-Query |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `IVFGraph` (`fp16`, `eff=1.0`) | 1,277 MiB | 1,761 | 21.8s | 98.17% | 46.0k | 0.15 ms |
-| `IVFGraph` (`sq8`, `eff=0.85 / 1.0 / 2.0`) | 723 MiB | 997 | 20.6s | 97.12% / 97.70% / 98.85% | 78.3k / 74.1k / 56.7k | 0.09 / 0.09 / 0.12 ms |
+| `IVFGraph` (`sq8`, `eff=0.85 / 1.0 / 2.0`) | 723 MiB | 997 | 20.6s | 97.12% / 97.70% / 98.85% | 78.3k / 74.1k / 56.7k | 0.06 / 0.06 / 0.07 ms |
 | `IVFGraph` (`sq8, graph_k=0`, `eff=0.9 / 1.7`) | 670 MiB | 923 | 12.5s | 97.54% / 98.80% | 37.6k / 28.7k | 0.16 / 0.23 ms |
-| `IVFGraph` (`tq-4b-cos`, `eff=1.0 / 2.0`) | 450 MiB | 620 | 29.7s | 97.10% / 98.11% | 48.2k / 39.4k | 0.29 / 0.31 ms |
-| `IVFGraph` (`tq-3b-cos`, `eff=2.0`) | 380 MiB | 524 | 29.5s | 97.28% | 41.0k | 0.33 ms |
-| `IVFGraph` (`tq-2b-cos`, `eff=1.0`) | 308 MiB | 425 | 28.5s | 94.32% | 52.6k | 0.29 ms |
+| `IVFGraph` (`tq-4b-cos`, `eff=1.0 / 2.0`) | 450 MiB | 620 | 29.7s | 97.10% / 98.11% | 48.2k / 39.4k | 0.12 / 0.14 ms |
+| `IVFGraph` (`tq-3b-cos`, `eff=2.0`) | 380 MiB | 524 | 29.5s | 97.28% | 41.0k | 0.14 ms |
+| `IVFGraph` (`tq-2b-cos`, `eff=1.0`) | 308 MiB | 425 | 28.5s | 94.32% | 52.6k | 0.12 ms |
 | `TieredQNestedIVF` (`1b→4b-cos`, `np=32`) | 295 MiB *(83 MiB w/ SSD)* | 406 | 43.5s | 98.40% | 5.4k | 0.93 ms |
 | `TieredQNestedIVF` (`1b→8b-cos`, `np=32`) | 573 MiB *(83 MiB w/ SSD)* | 790 | 57.3s | 99.39% | 5.6k | 0.84 ms |
 | `TieredQIVF` (`3b-cos`, `np=64`) | 222 MiB | 305 | 27.2s | 96.08% | 1.4k | 2.32 ms |
@@ -80,7 +80,7 @@ Recall@10 uses all 1,000 queries and the supplied exact neighbors. Batch QPS is 
 | [ScaNN](https://github.com/google-research/google-research/tree/master/scann) (autopilot, BF16 rerank, `leaves=32 / 48`) | 1,418 MiB | 1,955 | 560.1s | 97.13% / 98.02% | 10.8k / 9.3k | 0.77 / 0.86 ms |
 | [ScaNN](https://github.com/google-research/google-research/tree/master/scann) (tuned AH + BF16 rerank, `leaves=16 / 24`) | 1,263 MiB | 1,740 | 56.9s | 97.23% / 98.13% | 15.9k / 10.4k | 0.42 / 0.54 ms |
 
-The `IVFGraph` SQ8 and TieredQ rows (with a graph) and the `TieredQNestedIVF` rows were re-measured on 2026-12-29 (best batch of five runs, median single-query latency); the other rows and the ratios below are from the 2026-12-15 session.
+The `IVFGraph` SQ8 and TieredQ rows (with a graph) and the `TieredQNestedIVF` rows were re-measured on 2026-12-29 (best batch of five runs, median single-query latency). Their `IVFGraph` single-query latencies were measured again later that day through the C++ API after faster query preparation, as the median of three runs pinned to one core. The other rows and the ratios below are from the 2026-12-15 session.
 
 At ~97.1% recall in that session, `IVFGraph` SQ8 delivered **2.3×** PiPNN UINT8's batch QPS, **3.6×** tuned ScaNN's batch QPS, and lower single-query latency (**0.14 ms** vs PiPNN's **0.19 ms**), with an **18.1s** build (**6.1×** faster than PiPNN, **3.1×** faster than tuned ScaNN). With `graph_k=0`, build drops to **12.5s** at **37.6k QPS** (`0.16 ms` 1T, 97.54% recall, **670 MiB**).
 
