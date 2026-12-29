@@ -99,10 +99,16 @@ void QueryEngine::route(const float* queries, size_t count) {
     }
   }
   coarse_scores(count);
+  tq_deferred_ = false;
   if (!input_rows_ && !nav_only_ && state_.config.final_stage == IVFGraphFinal::tieredq &&
       state_.tq_codec->manifolds() == 1) {
     // Small cosine/ip batches are memory-bandwidth bound on the FP32 GEMM basis; FP16 panels cut traffic 2x.
-    if (count <= 4 && state_.config.final_metric != TieredQMetric::l2)
+    const bool small = count <= 4 && state_.config.final_metric != TieredQMetric::l2;
+    tq_deferred_ = small && tieredq_detail::TieredQAccess::defers_centroids(*state_.tq_codec);
+    if (tq_deferred_)
+      tieredq_detail::TieredQAccess::project_ranks(*state_.tq_codec, queries, count, tq_lifted_, tq_correction_,
+                                                   tq_queries_);
+    else if (small)
       tq_queries_ = state_.tq_codec->query_weights(queries, count);
     else
       tq_queries_ = state_.tq_codec->query_weights_gemm(queries, count);
@@ -509,6 +515,8 @@ void QueryEngine::prepare_final(size_t slot, const float* query) {
     }
     if (slot < tq_queries_.size()) {
       tq_query_ = &tq_queries_[slot];
+      tq_slot_ = slot;
+      if (tq_deferred_) tq_centroid_ready_.assign(s.tq_codec->config().num_centroids, 0);
     } else {
       tq_single_ = s.tq_codec->query_weights(query);
       tq_query_ = &tq_single_;
@@ -560,6 +568,35 @@ void QueryEngine::prepare_final(size_t slot, const float* query) {
   query_norm2_ = norm2 + 256.0f * sq8_w_scale_ * float(w_sum);
 }
 
+void QueryEngine::fill_centroids_of(const uint32_t* records, size_t count) {
+  const auto& s = state_;
+  constexpr size_t cid_values = 256;
+  uint8_t ids[cid_values];
+  size_t missing = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t cid = s.tq_codes[size_t(records[i]) * tq_stride_ + s.tq_plan.code_bytes];
+    if (tq_centroid_ready_[cid]) continue;
+    tq_centroid_ready_[cid] = 1;
+    ids[missing++] = cid;
+  }
+  tieredq_detail::TieredQAccess::fill_centroids(*s.tq_codec, tq_lifted_.data() + tq_slot_ * s.tq_codec->model_dimensions(),
+                                                tq_correction_[tq_slot_], ids, missing, tq_queries_[tq_slot_]);
+}
+
+void QueryEngine::fill_centroid_tile(uint8_t cid) const {
+  const auto& codec = *state_.tq_codec;
+  constexpr size_t tile = tieredq_detail::centroid_fill_tile;
+  const size_t first = cid / tile * tile;
+  uint8_t ids[tile];
+  size_t count = 0;
+  for (; count < tile && first + count < codec.config().num_centroids; ++count) {
+    ids[count] = uint8_t(first + count);
+    tq_centroid_ready_[first + count] = 1;
+  }
+  tieredq_detail::TieredQAccess::fill_centroids(codec, tq_lifted_.data() + tq_slot_ * codec.model_dimensions(),
+                                                tq_correction_[tq_slot_], ids, count, tq_queries_[tq_slot_]);
+}
+
 float QueryEngine::score_final_fast(const float* query, uint32_t rec) const {
   const auto& s = state_;
   const size_t dims = s.dimensions();
@@ -581,6 +618,7 @@ float QueryEngine::score_final_fast(const float* query, uint32_t rec) const {
       const float raw = kernels_.tq_score(s.tq_plans[m], doc, tq_m_queries_[m]);
       return tq_m_offset_[m] - tq_m_scale_[m] * raw;
     }
+    if (tq_deferred_ && !tq_centroid_ready_[doc[s.tq_plan.code_bytes]]) fill_centroid_tile(doc[s.tq_plan.code_bytes]);
     const float raw = kernels_.tq_score(s.tq_plan, doc, *tq_query_);
     return tq_dist_offset_ - tq_dist_scale_ * raw;
   }
@@ -611,6 +649,7 @@ float QueryEngine::score_final_exact(const float* query, uint32_t rec) const {
       const float raw = kernels_.tq_score(s.tq_plans[m], doc, tq_m_queries_[m]);
       return tq_m_offset_[m] - tq_m_scale_[m] * raw;
     }
+    if (tq_deferred_ && !tq_centroid_ready_[doc[s.tq_plan.code_bytes]]) fill_centroid_tile(doc[s.tq_plan.code_bytes]);
     const float raw = kernels_.tq_score(s.tq_plan, doc, *tq_query_);
     return tq_dist_offset_ - tq_dist_scale_ * raw;
   }
@@ -670,6 +709,7 @@ void QueryEngine::append_final(const float* query, const uint32_t* records, size
   }
   if (s.config.final_stage == IVFGraphFinal::tieredq) {
     const uint8_t* base = s.tq_codes.data();
+    if (tq_deferred_) fill_centroids_of(records, count);
     for (size_t i = 0; i < count; ++i) {
       if (i + final_ahead < count)
         kernel_detail::prefetch_bytes(base + size_t(records[i + final_ahead]) * tq_stride_, tq_stride_);

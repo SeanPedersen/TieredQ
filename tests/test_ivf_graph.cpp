@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -577,6 +578,60 @@ void pooled_engines_keep_results() {
     require(mismatches == 0, "a reused engine changed search results");
   }
 }
+
+// Centroid terms filled on demand equal those query_weights() prepares for every centroid, in any order and grouping.
+void deferred_centroids_match_query_weights() {
+  using Access = tieredq_detail::TieredQAccess;
+  constexpr size_t dims = 77, count = 3000, rows = 4;
+  const auto data = clustered_rows(count, dims, 61);
+  const auto query = clustered_rows(rows, dims, 62);
+  TieredQConfig config;
+  config.dimensions = dims;
+  config.code_bits = 4 * dims;
+  config.num_centroids = 37;
+  config.fine_tiers = false;
+  config.metric = TieredQMetric::cosine;
+  const auto codec = TieredQ::train(config, data.data(), count);
+  if (!Access::defers_centroids(codec)) return;
+  const auto expected = codec.query_weights(query.data(), rows);
+  std::vector<uint8_t> ids(config.num_centroids);
+  for (size_t i = 0; i < ids.size(); ++i) ids[i] = uint8_t(i * 5 % ids.size());
+  for (const size_t group : {size_t(1), size_t(3), size_t(16), size_t(20), ids.size()}) {
+    std::vector<float> lifted, correction;
+    std::vector<TieredQQuery> actual;
+    Access::project_ranks(codec, query.data(), rows, lifted, correction, actual);
+    for (size_t row = 0; row < rows; ++row) {
+      for (size_t first = 0; first < ids.size(); first += group)
+        Access::fill_centroids(codec, lifted.data() + row * dims, correction[row], ids.data() + first,
+                               std::min(group, ids.size() - first), actual[row]);
+      require(actual[row].weights == expected[row].weights, "deferred rank weights differ");
+      require(actual[row].centroid_scores == expected[row].centroid_scores, "deferred centroid scores differ");
+      require(actual[row].correction_weights == expected[row].correction_weights, "deferred corrections differ");
+    }
+  }
+}
+
+void tieredq_rejects_non_finite_queries() {
+  constexpr size_t dims = 160, count = 2000, k = 5;
+  const auto data = clustered_rows(count, dims, 63);
+  IVFGraphConfig config;
+  config.dimensions = dims;
+  config.final_stage = IVFGraphFinal::tieredq;
+  const auto index = IVFGraphIndex::build(config, data.data(), count);
+  std::vector<float> scores(k);
+  std::vector<uint32_t> ids(k);
+  for (const float value : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+    std::vector<float> query(data.begin(), data.begin() + dims);
+    query[dims / 2] = value;
+    bool rejected = false;
+    try {
+      index.search(query.data(), 1, k, 1.0, scores.data(), ids.data());
+    } catch (const std::exception&) {
+      rejected = true;
+    }
+    require(rejected, "a non-finite query was accepted");
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -594,6 +649,8 @@ int main(int argc, char** argv) {
     serialization_and_determinism();
     padding_and_validation();
     pooled_engines_keep_results();
+    deferred_centroids_match_query_weights();
+    tieredq_rejects_non_finite_queries();
     tieredq_low_dim();
     tieredq_high_dim_and_serialization();
     tieredq_kernels_parity_and_validation();

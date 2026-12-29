@@ -45,6 +45,10 @@ class QueryEngine {
   void prepare_final(size_t slot, const float* query);
   float score_final_fast(const float* query, uint32_t rec) const;
   float score_final_exact(const float* query, uint32_t rec) const;
+  // Deferred centroid terms (tieredq final): the listed ones, or on first use a tile of neighbours, so that a query
+  // that meets every centroid costs no more than preparing them all.
+  void fill_centroids_of(const uint32_t* records, size_t count);
+  void fill_centroid_tile(uint8_t cid) const;
   void append_final(const float* query, const uint32_t* records, size_t count, bool use_nav);
   void expand(const float* query);
   void walk_graph(const float* query, uint32_t ef, bool use_nav);
@@ -57,7 +61,11 @@ class QueryEngine {
   size_t tail_blocks_, suffix_bytes_, nav_blocks_, nav_bytes_, tq_stride_;
   // Routed block.
   std::vector<float> z_, resid_, coarse_;
-  std::vector<TieredQQuery> tq_queries_;
+  mutable std::vector<TieredQQuery> tq_queries_;
+  std::vector<float> tq_lifted_, tq_correction_;
+  bool tq_deferred_ = false;  // tq_queries_ still miss their centroid terms
+  size_t tq_slot_ = 0;
+  mutable std::vector<uint8_t> tq_centroid_ready_;
   TieredQQuery tq_single_;
   const TieredQQuery* tq_query_ = nullptr;
   float tq_dist_offset_ = 0, tq_dist_scale_ = 1;

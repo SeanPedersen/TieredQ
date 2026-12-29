@@ -361,6 +361,9 @@ class TieredQ {
   void encode_rows(const float* rows, size_t count, uint8_t* out, float* corrections) const;
   // Up to eight validated rows; shares basis traffic and vectorizes centroid dots across rows.
   void project_query_tile(const float* vectors, size_t rows, TieredQQuery* out) const;
+  // Rank weights only; correction[row] is the score offset every centroid score of the row adds to its dot.
+  void project_query_ranks(const float* vectors, size_t rows, TieredQQuery* out, float* correction) const;
+  void set_centroid_terms(size_t id, float dot, float correction, TieredQQuery& query) const;
   void validate_model() const;
   // Writes count model-space vectors of model_dimensions() floats.
   void lift(const float* vectors, size_t count, bool queries, float* out) const;

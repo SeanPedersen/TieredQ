@@ -974,10 +974,21 @@ void TieredQ::set_query_decoder(QueryDecoder decoder) const {
 }
 void TieredQ::project_query_tile(const float* vectors,size_t rows,TieredQQuery* out) const {
   if (const auto decoder=query_decoder_) { tieredq_detail::project_learned_queries(*decoder,vectors,rows,out); return; }
+  std::array<float,query_weight_tile> correction;
+  project_query_ranks(vectors,rows,out,correction.data());
+  tieredq_detail::for_each_centroid_dot(vectors,rows,centroids_.data(),config_.num_centroids,model_dimensions(),
+      [&](size_t id,size_t row,float dot) { set_centroid_terms(id,dot,correction[row],out[row]); });
+}
+void TieredQ::set_centroid_terms(size_t id,float dot,float correction,TieredQQuery& query) const {
+  const float norm=2*centroid_half_norms_[id];
+  query.centroid_scores[id]=dot+correction;
+  query.correction_weights[id]=norm>0 ? dot/norm : 0;
+}
+void TieredQ::project_query_ranks(const float* vectors,size_t rows,TieredQQuery* out,float* correction) const {
   const size_t m=coded_dimensions(),d=model_dimensions(),centroids=config_.num_centroids;
   std::vector<float> transformed(rows*m,0);
   tieredq_detail::project_basis_panels({basis_half_.data(),d,m,nullptr,vectors,d,transformed.data(),m},rows);
-  std::array<float,query_weight_tile> correction{};
+  std::fill_n(correction,rows,0.0f);
   for (size_t row=0;row<rows;++row) {
     const float* projected=transformed.data()+row*m;
     auto& q=out[row];
@@ -989,11 +1000,6 @@ void TieredQ::project_query_tile(const float* vectors,size_t rows,TieredQQuery* 
   for (size_t row=0;row<rows;++row) {
     out[row].centroid_scores.assign(centroids,0); out[row].correction_weights.assign(centroids,0);
   }
-  tieredq_detail::for_each_centroid_dot(vectors,rows,centroids_.data(),centroids,d,[&](size_t id,size_t row,float dot) {
-    const float norm=2*centroid_half_norms_[id];
-    out[row].centroid_scores[id]=dot+correction[row];
-    out[row].correction_weights[id]=norm>0 ? dot/norm : 0;
-  });
 }
 TieredQQuery TieredQ::query_weights(const float* vector) const {
   finite_rows(vector,config_.dimensions);

@@ -10,6 +10,7 @@
 // A code is 4 * msb + lsb.
 #pragma once
 #include "tieredq/ivf_graph.h"
+#include "tieredq_centroid_dots.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +27,24 @@ struct TieredQAccess {
   static const std::vector<std::vector<float>>& levels(const TieredQ& c) { return c.levels_; }
   static std::pair<double, double> score_map(const TieredQ& c, const float* query) { return c.score_map(query); }
   static void warm_gemm_basis(const TieredQ& c) { (void)c.gemm_basis(); }
+  // query_weights() without its centroid terms, which fill_centroids() adds for the centroids a rerank meets. lifted
+  // receives the model queries (rows x model dimensions) those dots need.
+  static bool defers_centroids(const TieredQ& c) {
+    return !c.query_decoder_ && c.config_.metric == TieredQMetric::cosine && single_query_dots_supported();
+  }
+  static void project_ranks(const TieredQ& c, const float* queries, size_t rows, std::vector<float>& lifted,
+                            std::vector<float>& correction, std::vector<TieredQQuery>& out) {
+    lifted.resize(rows * c.model_dimensions());
+    correction.resize(rows);
+    out.resize(rows);
+    c.lift_queries(queries, rows, lifted.data());
+    c.project_query_ranks(lifted.data(), rows, out.data(), correction.data());
+  }
+  static void fill_centroids(const TieredQ& c, const float* lifted, float correction, const uint8_t* ids, size_t count,
+                             TieredQQuery& out) {
+    for_listed_centroid_dots(lifted, c.centroids_.data(), c.model_dimensions(), ids, count,
+                             [&](size_t id, float dot) { c.set_centroid_terms(id, dot, correction, out); });
+  }
   static void compact(TieredQ& c) {
     c.tiers_.shrink_to_fit();
     c.mean_.shrink_to_fit();
