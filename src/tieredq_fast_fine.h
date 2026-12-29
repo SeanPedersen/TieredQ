@@ -1,6 +1,9 @@
 // Fine tiers in fast indexes (#26, #86): splits one unified TieredQ code into a fast-scanned prefix stored in the
 // nibble-lookup cache and the remaining fine bits packed into a compact side row, with zero duplicate code or
 // metadata bytes. Each active prefix tier has its own conditional-expectation codebook.
+// External splits (the fine rows live outside the index) refit the prefix rows' factor and correction to the prefix
+// reconstruction, so the scan ranks as a model of the prefix's own width would; the full code's pair moves to the end
+// of each fine row, where rescoring reads it.
 #pragma once
 #include "tieredq/tieredq.h"
 #include "tieredq_fast_rows.h"
@@ -86,6 +89,21 @@ struct FastFine {
   // Per-prefix-tier conditional-expectation codebooks for narrow splits.
   std::vector<std::vector<float>> prefix_books;
   double prefix_residual = 0.0;
+  bool external = false;       // refitted prefix metadata; fine rows end with the full code's factor and correction
+
+  static constexpr size_t external_metadata_bytes=2*sizeof(uint16_t);
+  size_t fine_row_bytes() const { return fine_bytes+(external ? external_metadata_bytes : 0); }
+  // The full code's metadata at the end of an external fine row, laid out as in a payload row.
+  static float external_factor(const uint8_t* metadata) { return half_decode(uint16_t(metadata[0]|metadata[1]<<8)); }
+  static float external_correction(const uint8_t* metadata) { return half_decode(uint16_t(metadata[2]|metadata[3]<<8)); }
+
+  // Per-coordinate state for refitting: centroid projections (centroids x stride) and the ranks' scales.
+  struct PrefixRefit {
+    const std::vector<std::vector<float>>& levels;
+    const std::vector<float>& sigma;
+    const std::vector<double>& centroid_projections;
+    size_t stride;
+  };
 
   static size_t candidate_depth_for(size_t k,size_t documents,double residual) {
     size_t depth=std::max(split_min_candidates,k*split_candidates_per_k_multiplier);
@@ -382,10 +400,38 @@ struct FastFine {
     }
   }
 
-  // Full-width payload rows -> prefix payload rows (same metadata) and fine rows.
-  void split(const TieredQ& model,const uint8_t* rows,size_t count,uint8_t* prefix_rows,uint8_t* fine_rows,size_t fine_stride=0) const {
-    if (!fine_stride) fine_stride=fine_bytes;
-    if (fine_stride<fine_bytes) bad("short fine stride");
+  // Replaces a prefix row's copied metadata by the pair that fits its own reconstruction. The full code stands in for
+  // the row: factor' = |v|^2 / <v, v'>, and correction' keeps the score error along the centroid zero.
+  void refit_metadata(const PrefixRefit& refit,const Layout& full,const uint8_t* row,const Layout& narrow,
+                      uint8_t* prefix_row) const {
+    const double* centroid=refit.centroid_projections.data()+size_t(row[full.centroid_offset()])*refit.stride;
+    double energy=0,overlap=0,full_along=0,prefix_along=0;
+    size_t book_index=0;
+    for (const auto& t:tiers) {
+      const float* book=refit.levels[t.bits].data();
+      const float* prefix_book=t.prefix_bits ? prefix_books[book_index++].data() : nullptr;
+      for (uint32_t j=0;j<t.dimensions;++j) {
+        const uint32_t code=read_wide_code(row,t.source_offset+j*t.bits,t.bits);
+        const double sigma=refit.sigma[t.start+j],shift=centroid[t.start+j];
+        const double value=sigma*book[code],coarse=prefix_book ? sigma*prefix_book[code>>t.fine_bits] : 0.0;
+        energy+=value*value; overlap+=value*coarse;
+        full_along+=shift*value; prefix_along+=shift*coarse;
+      }
+    }
+    if (overlap<=0) return;  // a degenerate row keeps the full code's metadata
+    const double factor=full.factor(row);
+    narrow.store_half(prefix_row,narrow.factor_offset(),factor*energy/overlap);
+    narrow.store_half(prefix_row,narrow.correction_offset(),
+                      full.correction(row)+factor*full_along-narrow.factor(prefix_row)*prefix_along);
+  }
+
+  // Full-width payload rows -> prefix payload rows (same metadata unless refit is given) and fine rows.
+  void split(const TieredQ& model,const uint8_t* rows,size_t count,uint8_t* prefix_rows,uint8_t* fine_rows,
+             size_t fine_stride=0,const PrefixRefit* refit=nullptr) const {
+    if (!fine_stride) fine_stride=fine_row_bytes();
+    if (fine_stride<fine_row_bytes()) bad("short fine stride");
+    if (external && prefix_rows && !refit) bad("external prefix rows need refitted metadata");
+    const Layout full_layout{model.code_bytes()},prefix_layout{prefix.code_bytes()};
     const size_t model_stride=model.bytes_per_vector(),model_code=model.code_bytes();
     const size_t prefix_stride=prefix.bytes_per_vector(),prefix_code=prefix.code_bytes();
     const size_t metadata_bytes=model_stride-model_code;
@@ -429,6 +475,8 @@ struct FastFine {
         }
         if (out && contiguous_nonfine && nonfine_bits) copy_bit_range(row,nonfine_src_bit,out,nonfine_dst_bit,nonfine_bits);
         if (out) std::memcpy(out+prefix_code,row+model_code,metadata_bytes);
+        if (out && refit) refit_metadata(*refit,full_layout,row,prefix_layout,out);
+        if (fine && external) std::memcpy(fine+fine_bytes,row+full_layout.factor_offset(),external_metadata_bytes);
       }
     }, count>=256 ? 0 : 1);
   }

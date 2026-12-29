@@ -89,6 +89,42 @@ bool same(const std::vector<std::vector<TieredQHit>>& a,const std::vector<std::v
   return true;
 }
 
+// The shared model's prefix has to shortlist about as well as a model trained at the prefix width: its row metadata must
+// fit the prefix reconstruction, not the full code (which lost up to 6 points of coverage at the default depth).
+void prefix_coverage_test(TieredQMetric metric,uint32_t manifolds) {
+  constexpr size_t probes_count=200,shortlist=15;
+  constexpr double max_loss=0.02;
+  const auto data=clustered_rows(rows,seed),probes=clustered_rows(probes_count,seed+1);
+  TieredQNestedConfig config;
+  config.dimensions=dimensions; config.metric=metric; config.manifolds=manifolds; config.lists=0; config.seed=seed;
+  config.prefix_bits=prefix_bits; config.total_bits=8*dimensions;
+  const auto nested=TieredQNestedIVFIndex::build(config,
+      [&](const uint32_t* ids,size_t count,float* out) {
+        for (size_t i=0;i<count;++i) std::copy_n(data.data()+size_t(ids[i])*dimensions,dimensions,out+i*dimensions);
+      },rows);
+  const auto narrow=built(train(data,prefix_bits,metric),data);
+  std::vector<float> scores(probes_count*shortlist);
+  std::vector<uint32_t> ids(probes_count*shortlist);
+  auto coverage=[&] {
+    size_t hits=0;
+    for (size_t q=0;q<probes_count;++q) {
+      std::vector<float> truth(rows);
+      for (size_t i=0;i<rows;++i) truth[i]=exact(metric,probes.data()+q*dimensions,data.data()+i*dimensions);
+      std::vector<uint32_t> order(rows); std::iota(order.begin(),order.end(),0u);
+      std::partial_sort(order.begin(),order.begin()+k,order.end(),[&](uint32_t a,uint32_t b) { return truth[a]>truth[b]; });
+      const auto* found=ids.data()+q*shortlist;
+      for (size_t i=0;i<k;++i) hits+=std::find(found,found+shortlist,order[i])!=found+shortlist;
+    }
+    return double(hits)/double(probes_count*k);
+  };
+  nested.candidates_batch(probes.data(),probes_count,shortlist,nprobe,scores.data(),ids.data());
+  const double shared=coverage();
+  narrow.search_batch(probes.data(),probes_count,shortlist,nprobe,scores.data(),ids.data());
+  const double standalone=coverage();
+  std::cout<<"  prefix coverage, "<<manifolds<<" manifolds: shared "<<shared<<", standalone "<<standalone<<'\n';
+  require(shared>=standalone-max_loss,"nested prefix shortlists worse than a standalone model of its width");
+}
+
 // SQ8 codes of data (per-dimension min/max, 255 steps) with their scales and offsets: decoded = code * scale + offset.
 struct SQ8 { std::vector<uint8_t> codes; std::vector<float> scales,offsets; };
 SQ8 sq8(const std::vector<float>& data) {
@@ -183,15 +219,19 @@ void serving_test(TieredQMetric metric,TieredQTierRows layout,uint32_t manifolds
           "stored tier search allocated a document map");
 
   auto payload=index.serialize();
-  require(payload.size()>=4 && payload[0]==3,"expected nested version 3");
+  require(payload.size()>=4 && payload[0]==4,"expected nested version 4");
   auto loaded=TieredQNestedIVFIndex::deserialize(payload);
   require(loaded.serialize()==payload && !loaded.has_tier(),"nested round trip failed");
-  payload[0]=2;
-  try {
-    TieredQNestedIVFIndex::deserialize(payload);
-    throw std::logic_error("accepted nested version 2");
-  } catch (const std::runtime_error& error) {
-    require(std::string(error.what()).find("version 2")!=std::string::npos,"missing version 2 diagnostic");
+  for (const char version:{2,3}) {
+    payload[0]=uint8_t(version);
+    const std::string label="version "+std::to_string(int(version));
+    try {
+      TieredQNestedIVFIndex::deserialize(payload);
+    } catch (const std::runtime_error& error) {
+      require(std::string(error.what()).find(label)!=std::string::npos,"missing retired version diagnostic");
+      continue;
+    }
+    throw std::logic_error("accepted nested "+label);
   }
   for (auto reads:{TieredQFileReads::cached,TieredQFileReads::direct}) for (size_t depth:{1,8}) {
     loaded.attach_tier(std::make_shared<TieredQFileRows>(path,reads,depth));
@@ -295,5 +335,7 @@ void tieredq_nested_tests() {
       serving_test(metric,layout,1,16);
     for (uint32_t lists:{0u,32u}) serving_test(metric,TieredQTierRows::suffix,2,lists);
   }
+  for (auto metric:{TieredQMetric::inner_product,TieredQMetric::cosine,TieredQMetric::l2})
+    for (uint32_t manifolds:{1u,2u}) prefix_coverage_test(metric,manifolds);
   std::cout<<"nested IVF tests passed\n";
 }

@@ -1,11 +1,13 @@
 // Unit tests for unified multi-manifold TieredQ VQ across TieredQ, TieredQIndex, TieredQIVFIndex, and IVFGraphIndex.
 #include "tieredq/ivf_graph.h"
 #include "tieredq/tieredq.h"
+#include "ivf_graph_build.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <numeric>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -223,6 +225,29 @@ void test_auto_selector_and_ivf_graph() {
   require(id1 == id2, "IVFGraphIndex compact 2B tieredq serialize/deserialize mismatch");
 }
 
+// IVFGraph keeps one manifold, which its batched query projection needs, even where the automatic selector splits.
+void test_ivf_graph_single_manifold() {
+  constexpr size_t n = 32768, d = 32;  // the selector's minimum row count
+  const auto data = make_manifold_data(n, d, 4, 31);
+  tq::TieredQConfig automatic;
+  automatic.dimensions = uint32_t(d);
+  automatic.code_bits = uint32_t(d * 2);
+  automatic.metric = tq::TieredQMetric::l2;
+  automatic.manifolds = 0;
+  require(tq::TieredQ::train(automatic, data.data(), n, 42).manifolds() > 1, "test data must activate the selector");
+
+  tq::IVFGraphIndex::State state;
+  state.config.dimensions = uint32_t(d);
+  state.config.final_stage = tq::IVFGraphFinal::tieredq;
+  state.config.final_code_bits = automatic.code_bits;
+  state.config.final_metric = automatic.metric;
+  state.rows = n;
+  state.ids.resize(n);
+  std::iota(state.ids.begin(), state.ids.end(), 0u);
+  tq::ivf_graph::encode_final(state, data.data());
+  require(state.tq_codec->manifolds() == 1, "IVFGraph final codec must use one manifold");
+}
+
 #if defined(__linux__)
 size_t read_rss_anon_bytes() {
   std::ifstream in("/proc/self/status");
@@ -288,6 +313,7 @@ void tieredq_manifolds_tests() {
   test_metric_end_to_end(tq::TieredQMetric::cosine);
   test_metric_end_to_end(tq::TieredQMetric::l2);
   test_auto_selector_and_ivf_graph();
+  test_ivf_graph_single_manifold();
 #if defined(__linux__)
   test_load_rss_trimmed();
 #endif

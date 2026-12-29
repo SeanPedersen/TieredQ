@@ -19,6 +19,7 @@ template<class Reader> void TieredQIndex::read_fast_payload(Reader& reader,size_
   if ((flags&~known) || (!has_fine && (flags&(fast_flag_external_fine|fast_flag_custom_split))))
     bad("invalid fast payload flags");
   if (implicit_centroid && (!allow_implicit_centroid || has_fine)) bad("unexpected implicit-centroid fast payload");
+  external_fine_=(flags&fast_flag_external_fine)!=0;  // the split's layout depends on it
   if (flags&fast_flag_custom_split) {
     const auto n=reader.u32();
     if (!n || n>codec_.coded_dimensions()) bad("invalid split piece count");
@@ -32,7 +33,6 @@ template<class Reader> void TieredQIndex::read_fast_payload(Reader& reader,size_
   } else if (has_fine!=bool(fine_tiers_)) {
     bad("fast payload fine-tier mismatch");
   }
-  external_fine_=(flags&fast_flag_external_fine)!=0;
   const TieredQ& codec=scan_codec();
   if (!fast_lookup_supported(codec.tiers_)) bad("invalid fast lookup configuration");
   auto storage=make_fast_storage(nullptr,0,false);

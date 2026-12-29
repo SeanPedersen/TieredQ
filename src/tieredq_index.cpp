@@ -6,6 +6,7 @@
 #include "tieredq_layout.h"
 #include "tieredq_search.h"
 #include "tieredq_search_fast.h"
+#include "tieredq_encode.h"
 #include "tieredq_fast_fine.h"
 #include "tieredq_fast_storage.h"
 #include "tieredq_fast_scan.h"
@@ -153,7 +154,12 @@ void TieredQIndex::add_encoded(const uint8_t* encoded,size_t count,const FineSin
         chunk.resize(product(count,fine_bytes()));
         dst=chunk.data();
       }
-      fine_tiers_->split(codec_,encoded,count,prefix_rows.data(),dst);
+      if (external_fine_) {
+        const auto& encoder=codec_.encoder_->get([&] { return codec_.build_encoder(); });
+        const tieredq_detail::FastFine::PrefixRefit refit{codec_.levels_,codec_.sigma_,encoder.centroid_projections,
+                                                          encoder.projection_stride()};
+        fine_tiers_->split(codec_,encoded,count,prefix_rows.data(),dst,0,&refit);
+      } else fine_tiers_->split(codec_,encoded,count,prefix_rows.data(),dst);
       if (sink) sink(dst,count);
       encoded=prefix_rows.data();
     }
@@ -269,7 +275,7 @@ void TieredQIndex::configure_split_pieces(const std::vector<std::pair<uint32_t,u
   auto prefix_books=FastFine::build_prefix_books(tiers,codec_.levels_);
   auto prefix=codec_.prefix_view(FastFine::prefix_tiers(tiers));
   auto fine=std::make_shared<FastFine>(
-        FastFine{std::move(prefix),std::move(tiers),fine_bytes,nullptr,std::move(prefix_books),prefix_residual});
+        FastFine{std::move(prefix),std::move(tiers),fine_bytes,nullptr,std::move(prefix_books),prefix_residual,external_fine_});
   fine_tiers_=fine;
   const auto geometry=make_fast_storage(nullptr,0);
   const TieredQ& view=fine->prefix;
@@ -292,7 +298,7 @@ TieredQIndex TieredQIndex::make_external_fine(TieredQ codec,uint32_t target,uint
   return result;
 }
 
-size_t TieredQIndex::fine_bytes() const { return fine_tiers_ ? fine_tiers_->fine_bytes : 0; }
+size_t TieredQIndex::fine_bytes() const { return fine_tiers_ ? fine_tiers_->fine_row_bytes() : 0; }
 uint32_t TieredQIndex::prefix_code_bits() const { return scan_codec().config().code_bits; }
 
 void TieredQIndex::extract_fine(const uint8_t* rows,size_t count,uint8_t* out,size_t stride) const {
@@ -307,14 +313,16 @@ void TieredQIndex::score_fine_external(const TieredQQuery& weights,const uint32_
   const size_t bytes=prefix.bytes_per_vector();
   thread_local std::vector<uint8_t> decoded;
   decoded.resize(product(count,bytes)+fine_read_slack);
-  const Layout layout{prefix.code_bytes()};
   for (size_t first=0;first<count;first+=fine_decode_docs)
     fine_tiers_->reader->read(*fast_,docs+first,std::min(fine_decode_docs,count-first),decoded.data()+first*bytes);
   for (size_t i=0;i<count;++i) {
     const auto* row=decoded.data()+i*bytes;
     const auto cid=row[prefix.code_bytes()];
-    const float dot=fine_tiers_->dot(codec_.levels_,row,rows+i*stride,weights.weights.data());
-    scores[i]=weights.centroid_scores[cid]+weights.correction_weights[cid]*layout.correction(row)+layout.factor(row)*dot;
+    const uint8_t* fine=rows+i*stride;
+    const uint8_t* metadata=fine+fine_tiers_->fine_bytes;
+    const float dot=fine_tiers_->dot(codec_.levels_,row,fine,weights.weights.data());
+    scores[i]=weights.centroid_scores[cid]+weights.correction_weights[cid]*FastFine::external_correction(metadata)+
+        FastFine::external_factor(metadata)*dot;
   }
 }
 

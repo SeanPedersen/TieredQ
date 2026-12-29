@@ -333,9 +333,10 @@ def test_nested_multi_manifold_metrics(data, tmp_path, metric, manifolds):
     assert_same(restored.search(queries, **options), index.search(queries, **options))
 
 
-def test_nested_rejects_v2_payload():
-    with pytest.raises(RuntimeError, match="version 2"):
-        TieredQNestedIVFIndex.deserialize((2).to_bytes(4, "little"))
+@pytest.mark.parametrize("version", [2, 3])
+def test_nested_rejects_retired_payloads(version):
+    with pytest.raises(RuntimeError, match=f"version {version}"):
+        TieredQNestedIVFIndex.deserialize(version.to_bytes(4, "little"))
 
 
 def test_nested_rejects_bad_inputs(data, tmp_path):

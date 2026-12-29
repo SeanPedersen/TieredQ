@@ -17,7 +17,7 @@ using tieredq_detail::bad;
 using tieredq_detail::product;
 namespace {
 constexpr uint32_t padding_id=UINT32_MAX;
-constexpr uint32_t nested_payload_version=3;
+constexpr uint32_t nested_payload_version=4;
 
 // Propagate file and decoder failures on the calling thread.
 template<class Work>
@@ -310,6 +310,7 @@ TieredQNestedIVFIndex TieredQNestedIVFIndex::deserialize(const std::vector<uint8
   tieredq_detail::Reader reader{bytes};
   const auto version=reader.u32();
   if (version==2) bad("unsupported nested index version 2 (legacy TieredQRefinement removed in #88)");
+  if (version==3) bad("unsupported nested index version 3 (its prefix metadata lowered recall); rebuild the index and tier");
   if (version!=nested_payload_version) bad("unsupported nested index version");
   const auto layout=TieredQTierRows(reader.u32());
   const auto length=reader.u64();

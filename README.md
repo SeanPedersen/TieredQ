@@ -52,9 +52,9 @@ uv add tieredq
 
 | Index | Best for | Serving RAM (vs raw SQ8) | Relative speed |
 | --- | --- | --- | --- |
-| `IVFGraphIndex(final="sq8")` | Highest in-RAM QPS (`graph_k=0` for faster builds) | ~1.2–1.3× | ~45–58k QPS, 0.14–0.16 ms 1T on 760k × 768 |
-| `IVFGraphIndex(final="tieredq")` | High-QPS in-RAM search at **1.6–4× less RAM** than SQ8/FP16 | ~0.55–0.8× | ~34–37k QPS, 0.38–0.42 ms 1T on 760k × 768 |
-| `TieredQNestedIVFIndex` | **Lowest RAM** (1-bit prefix IVF in RAM + 4/8-bit suffix tier on NVMe SSD) | ~0.16× in RAM *(w/ SSD)* | 1–6k QPS (in-RAM tier) / 1–3 ms (NVMe) |
+| `IVFGraphIndex(final="sq8")` | Highest in-RAM QPS (`graph_k=0` for faster builds) | ~1.2–1.3× | ~57–78k QPS, 0.09–0.12 ms 1T on 760k × 768 |
+| `IVFGraphIndex(final="tieredq")` | High-QPS in-RAM search at **1.6–4× less RAM** than SQ8/FP16 | ~0.55–0.8× | ~39–53k QPS, 0.29–0.33 ms 1T on 760k × 768 |
+| `TieredQNestedIVFIndex` | **Lowest RAM** (1-bit prefix IVF in RAM + 4/8-bit suffix tier on NVMe SSD) | ~0.16× in RAM *(w/ SSD)* | 3–11k QPS (in-RAM tier) / 1–3 ms (NVMe) |
 | `TieredQIVFIndex` | Simple pure-IVF compressed scan (no graph overhead, optional 2-level router) | ~0.3–0.4× | 1–6k QPS |
 | `TieredQIndex` | Exhaustive flat scan / small datasets / codec-only use | Compressed rows | Exact over quantized codes |
 | `TieredQIVFFlatIndex` | Exact FP32/SQ8 IVF search and all-rows `knn_graph()` (UMAP / t-SNE) | 1× SQ8 or FP32 | Batch GEMM |
@@ -66,13 +66,13 @@ Recall@10 uses all 1,000 queries and the supplied exact neighbors. Batch QPS is 
 | Index | Index size | B/vec | Build | R@10 | 8T Batch QPS | 1T Single-Query |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `IVFGraph` (`fp16`, `eff=1.0`) | 1,277 MiB | 1,761 | 21.8s | 98.17% | 46.0k | 0.15 ms |
-| `IVFGraph` (`sq8`, `eff=0.85 / 1.0 / 2.0`) | 723 MiB | 997 | 18.1s | 97.05% / 97.61% / 98.73% | 57.8k / 45.2k / 45.1k | 0.14 / 0.16 / 0.18 ms |
+| `IVFGraph` (`sq8`, `eff=0.85 / 1.0 / 2.0`) | 723 MiB | 997 | 20.6s | 97.12% / 97.70% / 98.85% | 78.3k / 74.1k / 56.7k | 0.09 / 0.09 / 0.12 ms |
 | `IVFGraph` (`sq8, graph_k=0`, `eff=0.9 / 1.7`) | 670 MiB | 923 | 12.5s | 97.54% / 98.80% | 37.6k / 28.7k | 0.16 / 0.23 ms |
-| `IVFGraph` (`tq-4b-cos`, `eff=1.0 / 2.0`) | 450 MiB | 620 | 29.5s | 97.03% / 98.09% | 37.3k / 33.8k | 0.38 / 0.41 ms |
-| `IVFGraph` (`tq-3b-cos`, `eff=2.0`) | 380 MiB | 524 | 28.0s | 97.33% | 34.4k | 0.42 ms |
-| `IVFGraph` (`tq-2b-cos`, `eff=1.0`) | 308 MiB | 425 | 27.1s | 94.15% | 34.2k | 0.38 ms |
-| `TieredQNestedIVF` (`1b→4b-cos`, `np=32`) | 292 MiB *(89 MiB w/ SSD)* | 402 | 40.9s | 97.41% | 4.4k | 1.64 ms |
-| `TieredQNestedIVF` (`1b→8b-cos`, `np=32`) | 583 MiB *(89 MiB w/ SSD)* | 803 | 44.8s | 99.18% | 4.3k | 1.71 ms |
+| `IVFGraph` (`tq-4b-cos`, `eff=1.0 / 2.0`) | 450 MiB | 620 | 29.7s | 97.10% / 98.11% | 48.2k / 39.4k | 0.29 / 0.31 ms |
+| `IVFGraph` (`tq-3b-cos`, `eff=2.0`) | 380 MiB | 524 | 29.5s | 97.28% | 41.0k | 0.33 ms |
+| `IVFGraph` (`tq-2b-cos`, `eff=1.0`) | 308 MiB | 425 | 28.5s | 94.32% | 52.6k | 0.29 ms |
+| `TieredQNestedIVF` (`1b→4b-cos`, `np=32`) | 295 MiB *(83 MiB w/ SSD)* | 406 | 43.5s | 98.40% | 5.4k | 0.93 ms |
+| `TieredQNestedIVF` (`1b→8b-cos`, `np=32`) | 573 MiB *(83 MiB w/ SSD)* | 790 | 57.3s | 99.39% | 5.6k | 0.84 ms |
 | `TieredQIVF` (`3b-cos`, `np=64`) | 222 MiB | 305 | 27.2s | 96.08% | 1.4k | 2.32 ms |
 | [FAISS](https://github.com/facebookresearch/faiss) `IVF1024,PQ96x4fs,Refine(SQ8)` (`np=32,kf=32` / `np=64,kf=64`) | 602 MiB | 829 | 33.0s | 97.8% / 98.7% | 12.7k / 7.9k | 0.40 / 0.62 ms |
 | [PiPNN](https://github.com/ParAlg/PiPNN) (UINT8, `(degree, beam)=(48, 32) / (24, 48)`) | 753 MiB | 1,038 | 110.2s | 97.15% / 97.55% | 25.3k / 21.8k | 0.19 / 0.24 ms |
@@ -80,7 +80,9 @@ Recall@10 uses all 1,000 queries and the supplied exact neighbors. Batch QPS is 
 | [ScaNN](https://github.com/google-research/google-research/tree/master/scann) (autopilot, BF16 rerank, `leaves=32 / 48`) | 1,418 MiB | 1,955 | 560.1s | 97.13% / 98.02% | 10.8k / 9.3k | 0.77 / 0.86 ms |
 | [ScaNN](https://github.com/google-research/google-research/tree/master/scann) (tuned AH + BF16 rerank, `leaves=16 / 24`) | 1,263 MiB | 1,740 | 56.9s | 97.23% / 98.13% | 15.9k / 10.4k | 0.42 / 0.54 ms |
 
-At ~97.1% recall, `IVFGraph` SQ8 delivers **2.3×** PiPNN UINT8's batch QPS, **3.6×** tuned ScaNN's batch QPS, and lower single-query latency (**0.14 ms** vs PiPNN's **0.19 ms**), with an **18.1s** build (**6.1×** faster than PiPNN, **3.1×** faster than tuned ScaNN). With `graph_k=0`, build drops to **12.5s** at **37.6k QPS** (`0.16 ms` 1T, 97.54% recall, **670 MiB**).
+The `IVFGraph` SQ8 and TieredQ rows (with a graph) and the `TieredQNestedIVF` rows were re-measured on 2026-12-29 (best batch of five runs, median single-query latency); the other rows and the ratios below are from the 2026-12-15 session.
+
+At ~97.1% recall in that session, `IVFGraph` SQ8 delivered **2.3×** PiPNN UINT8's batch QPS, **3.6×** tuned ScaNN's batch QPS, and lower single-query latency (**0.14 ms** vs PiPNN's **0.19 ms**), with an **18.1s** build (**6.1×** faster than PiPNN, **3.1×** faster than tuned ScaNN). With `graph_k=0`, build drops to **12.5s** at **37.6k QPS** (`0.16 ms` 1T, 97.54% recall, **670 MiB**).
 
 All methods ran on the same 8-thread i7-8550U host ([benchmark scripts](benchmark/experiments/landmark_ann), [baseline run logs](benchmark/results/landmark-ann-20261215)).
 
@@ -130,11 +132,13 @@ Key `IVFGraphIndex.build` options (keyword-only after `rows`):
 | `coarse_lists` | `None` | Coarse IVF list count (`None` → power of two nearest `sqrt(N)`). |
 | `projections` | `None` | Build projection cache: `"fp32"`, `"fp16"`, or `"stream"` (`None` picks `"stream"` when `d <= 2 * pca_dims`, else `"fp16"`). |
 
+The TieredQ final store always uses one manifold, which keeps query projection batched.
+
 Search takes `effort=1.0` (scales beam `ef`, seeding cells, and `rerank` automatically; inspect with `index.search_params(effort)` or override any width explicitly).
 
 ### `TieredQNestedIVFIndex` (Lowest RAM / SSD Refinement)
 
-Trains one FastFine model at the total budget with automatic or explicit local manifolds (`manifolds=0` or `2..16`, respectively). It keeps a compact 1-bit-per-dimension prefix IVF in RAM and rescores the top candidates (`max(40, 2k)`) from a nested refinement tier stored in RAM or on NVMe SSD (`io_uring` direct reads on Linux). Accepts float32 arrays, memory-mapped SQ8 stores (`codes=`, `scales=`, `offsets=`), or a chunk `loader=`.
+Trains one FastFine model at the total budget with automatic or explicit local manifolds (`manifolds=0` or `2..16`, respectively). It keeps a compact 1-bit-per-dimension prefix IVF in RAM and rescores the top candidates (`max(40, 2k)`) from a nested refinement tier (fine bits plus the full code's 4-byte metadata) stored in RAM or on NVMe SSD (`io_uring` direct reads on Linux). Accepts float32 arrays, memory-mapped SQ8 stores (`codes=`, `scales=`, `offsets=`), or a chunk `loader=`.
 
 ```python
 from tieredq import TieredQNestedIVFIndex
