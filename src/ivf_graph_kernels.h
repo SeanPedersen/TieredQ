@@ -225,8 +225,8 @@ TQ_IVF_GRAPH_AVX2 inline int32_t hsum_i32(__m256i v) {
 }
 TQ_IVF_GRAPH_AVX2 inline float hsum_f32(__m256 v) {
   __m128 x = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
-  x = _mm_hadd_ps(x, x);
-  return _mm_cvtss_f32(_mm_hadd_ps(x, x));
+  x = _mm_add_ps(x, _mm_movehl_ps(x, x));
+  return _mm_cvtss_f32(_mm_add_ss(x, _mm_shuffle_ps(x, x, 0x55)));
 }
 // Sums of four rows' int32 lanes, as [a, b, c, d].
 TQ_IVF_GRAPH_AVX2 inline __m128i hsum4_i32(__m256i a, __m256i b, __m256i c, __m256i d) {
@@ -592,7 +592,24 @@ TQ_IVF_GRAPH_AVX2 inline void gemv_abt_avx2(const float* a, size_t inner, const 
   for (; o + 4 <= outputs; o += 4) {
     const float* b0 = b + o * inner, *b1 = b0 + inner, *b2 = b1 + inner, *b3 = b2 + inner;
     __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps(), s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+    __m256 t0 = _mm256_setzero_ps(), t1 = _mm256_setzero_ps(), t2 = _mm256_setzero_ps(), t3 = _mm256_setzero_ps();
     size_t k = 0;
+    for (; k + 16 <= inner; k += 16) {
+      const __m256 va0 = _mm256_loadu_ps(a + k);
+      const __m256 va1 = _mm256_loadu_ps(a + k + 8);
+      s0 = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b0 + k), s0);
+      t0 = _mm256_fmadd_ps(va1, _mm256_loadu_ps(b0 + k + 8), t0);
+      s1 = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b1 + k), s1);
+      t1 = _mm256_fmadd_ps(va1, _mm256_loadu_ps(b1 + k + 8), t1);
+      s2 = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b2 + k), s2);
+      t2 = _mm256_fmadd_ps(va1, _mm256_loadu_ps(b2 + k + 8), t2);
+      s3 = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b3 + k), s3);
+      t3 = _mm256_fmadd_ps(va1, _mm256_loadu_ps(b3 + k + 8), t3);
+    }
+    s0 = _mm256_add_ps(s0, t0);
+    s1 = _mm256_add_ps(s1, t1);
+    s2 = _mm256_add_ps(s2, t2);
+    s3 = _mm256_add_ps(s3, t3);
     for (; k + 8 <= inner; k += 8) {
       const __m256 va = _mm256_loadu_ps(a + k);
       s0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b0 + k), s0);
@@ -615,10 +632,15 @@ TQ_IVF_GRAPH_AVX2 inline void gemv_abt_avx2(const float* a, size_t inner, const 
   }
   for (; o < outputs; ++o) {
     const float* row = b + o * inner;
-    __m256 s = _mm256_setzero_ps();
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
     size_t k = 0;
-    for (; k + 8 <= inner; k += 8) s = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(row + k), s);
-    float r = hsum_f32(s);
+    for (; k + 16 <= inner; k += 16) {
+      s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(row + k), s0);
+      s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k + 8), _mm256_loadu_ps(row + k + 8), s1);
+    }
+    s0 = _mm256_add_ps(s0, s1);
+    for (; k + 8 <= inner; k += 8) s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(row + k), s0);
+    float r = hsum_f32(s0);
     for (; k < inner; ++k) r += a[k] * row[k];
     out[o] = r;
   }

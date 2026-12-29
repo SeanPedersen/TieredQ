@@ -148,7 +148,7 @@ class ThreadPool {
       }
     }
 
-    constexpr unsigned wait_spins = 2048;
+    constexpr unsigned wait_spins = 512;
     for (unsigned spin = 0; spin < wait_spins && remaining_.load(std::memory_order_acquire) > 0; ++spin) {
       cpu_relax();
     }
@@ -196,7 +196,8 @@ class ThreadPool {
   }
 
   void worker_loop(size_t worker_id, WorkerSlot& slot) {
-    constexpr unsigned spin_limit = 4096;
+    // Skylake+ PAUSE is ~140 cycles: 1024 spins (~60 us) keeps tight batches hot without prolonged 1q burn.
+    constexpr unsigned spin_limit = 1024;
     uint64_t seen_epoch = 0;
     while (true) {
       uint64_t current = slot.epoch.load(std::memory_order_acquire);

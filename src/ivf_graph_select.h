@@ -73,6 +73,16 @@ __attribute__((target("avx2"))) inline size_t positions_at_most_avx2(const float
   }
   return kept;
 }
+__attribute__((target("avx2"))) inline void float_keys_avx2(const float* scores, size_t count, int32_t* out) {
+  const __m256i mask = _mm256_set1_epi32(0x7FFFFFFF);
+  size_t i = 0;
+  for (; i + lanes <= count; i += lanes) {
+    const __m256i bits = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scores + i));
+    const __m256i keys = _mm256_xor_si256(bits, _mm256_and_si256(_mm256_srai_epi32(bits, 31), mask));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), keys);
+  }
+  for (; i < count; ++i) out[i] = float_key(scores[i]);
+}
 #endif
 // Positions i with scores[i] <= threshold, ascending (out needs count + lanes capacity); returns how many.
 inline size_t positions_at_most(const float* scores, size_t count, float threshold, uint32_t* out) {
@@ -107,19 +117,28 @@ inline int32_t kth_key(const int32_t* keys, size_t count, size_t rank, std::vect
     const unsigned top = 31u - unsigned(std::countl_zero(low ^ high));
     const unsigned shift = top >= 7u ? top - 7u : 0u;
     uint32_t histogram[256]{};
-    for (size_t i = 0; i < count; ++i) ++histogram[(data[i] >> shift) & 0xFFu];
+    size_t i = 0;
+    for (; i + 2 <= count; i += 2) {
+      ++histogram[(data[i] >> shift) & 0xFFu];
+      ++histogram[(data[i + 1] >> shift) & 0xFFu];
+    }
+    if (i < count) ++histogram[(data[i] >> shift) & 0xFFu];
     size_t below = 0;
     unsigned digit = 0;
     for (; digit < 256 && below + histogram[digit] <= rank; ++digit) below += histogram[digit];
     rank -= below;
     size_t next = 0;
-    low = ~uint32_t{0}, high = 0;
-    for (size_t i = 0; i < count; ++i)
-      if (((data[i] >> shift) & 0xFFu) == digit) {
-        data[next++] = data[i];
-        low = std::min(low, data[i]);
-        high = std::max(high, data[i]);
-      }
+    for (size_t j = 0; j < count; ++j) {
+      const uint32_t v = data[j];
+      data[next] = v;
+      next += (((v >> shift) & 0xFFu) == digit);
+    }
+    low = ~uint32_t{0};
+    high = 0;
+    for (size_t j = 0; j < next; ++j) {
+      low = std::min(low, data[j]);
+      high = std::max(high, data[j]);
+    }
     count = next;
   }
   if (low == high) return int32_t(low ^ sign_flip);
@@ -149,14 +168,46 @@ inline void select_smallest(const float* scores, size_t count, size_t n, std::ve
   }
   if (n == 0) return;
   auto pick = [&](const uint32_t* positions, size_t m) {
-    auto at = [positions](size_t j) { return positions ? positions[j] : uint32_t(j); };
     s.keys.resize(m);
-    for (size_t j = 0; j < m; ++j) s.keys[j] = float_key(scores[at(j)]);
-    const int32_t cut = kth_key(s.keys.data(), m, n - 1, s.bucket);
-    for (size_t j = 0; j < m; ++j)
-      if (s.keys[j] < cut) out.push_back(at(j));
-    for (size_t j = 0; j < m && out.size() < n; ++j)
-      if (s.keys[j] == cut) out.push_back(at(j));
+    int32_t* const keys_ptr = s.keys.data();
+    if (!positions) {
+#if defined(__x86_64__) || defined(__i386__)
+      static const bool avx2 = __builtin_cpu_supports("avx2");
+      if (avx2 && m >= lanes) {
+        float_keys_avx2(scores, m, keys_ptr);
+      } else {
+        for (size_t j = 0; j < m; ++j) keys_ptr[j] = float_key(scores[j]);
+      }
+#else
+      for (size_t j = 0; j < m; ++j) keys_ptr[j] = float_key(scores[j]);
+#endif
+    } else {
+      for (size_t j = 0; j < m; ++j) keys_ptr[j] = float_key(scores[positions[j]]);
+    }
+    const int32_t cut = kth_key(keys_ptr, m, n - 1, s.bucket);
+    out.resize(m);
+    uint32_t* const dst = out.data();
+    size_t kept = 0;
+    if (!positions) {
+      for (size_t j = 0; j < m; ++j) {
+        dst[kept] = uint32_t(j);
+        kept += (keys_ptr[j] < cut);
+      }
+      for (size_t j = 0; j < m && kept < n; ++j) {
+        dst[kept] = uint32_t(j);
+        kept += (keys_ptr[j] == cut);
+      }
+    } else {
+      for (size_t j = 0; j < m; ++j) {
+        dst[kept] = positions[j];
+        kept += (keys_ptr[j] < cut);
+      }
+      for (size_t j = 0; j < m && kept < n; ++j) {
+        dst[kept] = positions[j];
+        kept += (keys_ptr[j] == cut);
+      }
+    }
+    out.resize(kept);
   };
   if (count >= min_sampled) {
     const float threshold = sampled_threshold(scores, count, n, slack, slack_rows, s);

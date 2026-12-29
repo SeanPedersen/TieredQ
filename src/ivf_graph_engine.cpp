@@ -10,8 +10,16 @@
 #include "tieredq_train_linalg.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numeric>
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define TQ_IVFG_ENG_X86 1
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#define TQ_IVFG_ENG_NEON 1
+#endif
 
 namespace tq::ivf_graph {
 namespace {
@@ -97,28 +105,238 @@ void QueryEngine::coarse_scores(size_t count) {
     for (size_t c = 0; c < lists; ++c) coarse_[j * lists + c] = state_.coarse_norm[c] - 2.0f * coarse_[j * lists + c];
 }
 
+namespace {
+#ifdef TQ_IVFG_ENG_X86
+inline bool eng_has_avx2_fma() {
+  static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  return supported;
+}
+
+__attribute__((target("avx2,fma"), always_inline)) inline float hsum256_eng(__m256 v) {
+  __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+  s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+  s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
+  return _mm_cvtss_f32(s);
+}
+
+__attribute__((target("avx2,fma"), always_inline)) inline float hmax256_eng(__m256 v) {
+  __m128 m = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+  m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+  m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 0x55));
+  return _mm_cvtss_f32(m);
+}
+
+__attribute__((target("avx2,fma"))) void quantize_stats_avx2(const float* z, const float* lo, const float* step,
+                                                             size_t pca, float& max_abs, float& offset) {
+  const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+  __m256 vmax = _mm256_setzero_ps(), voff = _mm256_setzero_ps();
+  size_t d = 0;
+  for (; d + 8 <= pca; d += 8) {
+    const __m256 zv = _mm256_loadu_ps(z + d);
+    vmax = _mm256_max_ps(vmax, _mm256_and_ps(_mm256_mul_ps(zv, _mm256_loadu_ps(step + d)), abs_mask));
+    voff = _mm256_fmadd_ps(zv, _mm256_loadu_ps(lo + d), voff);
+  }
+  max_abs = hmax256_eng(vmax);
+  offset = hsum256_eng(voff);
+  for (; d < pca; ++d) {
+    max_abs = std::max(max_abs, std::abs(z[d] * step[d]));
+    offset += z[d] * lo[d];
+  }
+}
+
+__attribute__((target("avx2,fma"))) void quantized_weights_avx2(const float* z, const float* step, size_t dims,
+                                                                float inv_scale, int8_t* out) {
+  const __m256 vinv = _mm256_set1_ps(inv_scale);
+  size_t d = 0;
+  for (; d + 16 <= dims; d += 16) {
+    const __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(z + d), _mm256_loadu_ps(step + d)), vinv));
+    const __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(z + d + 8), _mm256_loadu_ps(step + d + 8)), vinv));
+    const __m128i p0 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1));
+    const __m128i p1 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + d), _mm_packs_epi16(p0, p1));
+  }
+  for (; d < dims; ++d) out[d] = int8_t(std::lrintf(z[d] * step[d] * inv_scale));
+}
+
+__attribute__((target("avx2,fma"))) float msb_offset_avx2(const float* z, const float* lo, const float* step) {
+  const __m256 vc = _mm256_set1_ps(msb_center);
+  __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+  size_t d = 0;
+  for (; d + 16 <= plane_dims; d += 16) {
+    const __m256 t0 = _mm256_fmadd_ps(vc, _mm256_loadu_ps(step + d), _mm256_loadu_ps(lo + d));
+    const __m256 t1 = _mm256_fmadd_ps(vc, _mm256_loadu_ps(step + d + 8), _mm256_loadu_ps(lo + d + 8));
+    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(z + d), t0, acc0);
+    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(z + d + 8), t1, acc1);
+  }
+  float offset = hsum256_eng(_mm256_add_ps(acc0, acc1));
+  for (; d < plane_dims; ++d) offset += z[d] * (lo[d] + msb_center * step[d]);
+  return offset;
+}
+
+__attribute__((target("avx2,fma"))) void prepare_sq8_avx2(const float* query, const float* sq8_lo,
+                                                          const float* sq8_step, size_t dims, float* centered,
+                                                          int16_t* sq8_w, float& sq8_w_scale, float& query_norm2) {
+  const __m256 v128 = _mm256_set1_ps(128.0f);
+  const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+  __m256 vnorm = _mm256_setzero_ps(), vmax = _mm256_setzero_ps();
+  size_t d = 0;
+  for (; d + 8 <= dims; d += 8) {
+    const __m256 st = _mm256_loadu_ps(sq8_step + d);
+    const __m256 u = _mm256_sub_ps(_mm256_loadu_ps(query + d), _mm256_loadu_ps(sq8_lo + d));
+    _mm256_storeu_ps(centered + d, u);
+    const __m256 uc = _mm256_fnmadd_ps(v128, st, u);
+    vnorm = _mm256_fmadd_ps(uc, uc, vnorm);
+    vmax = _mm256_max_ps(vmax, _mm256_and_ps(_mm256_mul_ps(uc, st), abs_mask));
+  }
+  float norm2 = hsum256_eng(vnorm), max_w = hmax256_eng(vmax);
+  for (; d < dims; ++d) {
+    const float u = query[d] - sq8_lo[d];
+    centered[d] = u;
+    const float uc = u - 128.0f * sq8_step[d];
+    norm2 += uc * uc;
+    max_w = std::max(max_w, std::abs(uc * sq8_step[d]));
+  }
+  const float limit = std::min(i16_max_weight, i16_dot_budget / (255.0f * float(std::max<size_t>(dims, 1))));
+  sq8_w_scale = max_w > 0 ? max_w / limit : 1.0f;
+  const float inv = 1.0f / sq8_w_scale;
+  const __m256 vinv = _mm256_set1_ps(inv);
+  __m256i vsum = _mm256_setzero_si256();
+  d = 0;
+  for (; d + 8 <= dims; d += 8) {
+    const __m256 st = _mm256_loadu_ps(sq8_step + d);
+    const __m256 uc = _mm256_fnmadd_ps(v128, st, _mm256_loadu_ps(centered + d));
+    const __m256i wi = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_mul_ps(uc, st), vinv));
+    vsum = _mm256_add_epi32(vsum, wi);
+    const __m128i packed = _mm_packs_epi32(_mm256_castsi256_si128(wi), _mm256_extracti128_si256(wi, 1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(sq8_w + d), packed);
+  }
+  alignas(32) int32_t tmp[8];
+  _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), vsum);
+  int64_t w_sum = int64_t(tmp[0]) + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+  for (; d < dims; ++d) {
+    const float uc = centered[d] - 128.0f * sq8_step[d];
+    const int16_t w = int16_t(std::lrintf(uc * sq8_step[d] * inv));
+    sq8_w[d] = w;
+    w_sum += w;
+  }
+  query_norm2 = norm2 + 256.0f * sq8_w_scale * float(w_sum);
+}
+#elif defined(TQ_IVFG_ENG_NEON)
+void quantize_stats_neon(const float* z, const float* lo, const float* step, size_t pca, float& max_abs,
+                         float& offset) {
+  float32x4_t vmax = vdupq_n_f32(0), voff = vdupq_n_f32(0);
+  size_t d = 0;
+  for (; d + 4 <= pca; d += 4) {
+    const float32x4_t zv = vld1q_f32(z + d);
+    vmax = vmaxq_f32(vmax, vabsq_f32(vmulq_f32(zv, vld1q_f32(step + d))));
+    voff = vfmaq_f32(voff, zv, vld1q_f32(lo + d));
+  }
+  max_abs = vmaxvq_f32(vmax);
+  offset = vaddvq_f32(voff);
+  for (; d < pca; ++d) {
+    max_abs = std::max(max_abs, std::abs(z[d] * step[d]));
+    offset += z[d] * lo[d];
+  }
+}
+
+void quantized_weights_neon(const float* z, const float* step, size_t dims, float inv_scale, int8_t* out) {
+  size_t d = 0;
+  for (; d + 8 <= dims; d += 8) {
+    const int32x4_t i0 = vcvtnq_s32_f32(vmulq_n_f32(vmulq_f32(vld1q_f32(z + d), vld1q_f32(step + d)), inv_scale));
+    const int32x4_t i1 = vcvtnq_s32_f32(vmulq_n_f32(vmulq_f32(vld1q_f32(z + d + 4), vld1q_f32(step + d + 4)), inv_scale));
+    const int16x8_t p16 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+    vst1_s8(out + d, vqmovn_s16(p16));
+  }
+  for (; d < dims; ++d) out[d] = int8_t(std::lrintf(z[d] * step[d] * inv_scale));
+}
+
+void prepare_sq8_neon(const float* query, const float* sq8_lo, const float* sq8_step, size_t dims, float* centered,
+                      int16_t* sq8_w, float& sq8_w_scale, float& query_norm2) {
+  const float32x4_t v128 = vdupq_n_f32(128.0f);
+  float32x4_t vnorm = vdupq_n_f32(0), vmax = vdupq_n_f32(0);
+  size_t d = 0;
+  for (; d + 4 <= dims; d += 4) {
+    const float32x4_t st = vld1q_f32(sq8_step + d);
+    const float32x4_t u = vsubq_f32(vld1q_f32(query + d), vld1q_f32(sq8_lo + d));
+    vst1q_f32(centered + d, u);
+    const float32x4_t uc = vfmsq_f32(u, v128, st);
+    vnorm = vfmaq_f32(vnorm, uc, uc);
+    vmax = vmaxq_f32(vmax, vabsq_f32(vmulq_f32(uc, st)));
+  }
+  float norm2 = vaddvq_f32(vnorm), max_w = vmaxvq_f32(vmax);
+  for (; d < dims; ++d) {
+    const float u = query[d] - sq8_lo[d];
+    centered[d] = u;
+    const float uc = u - 128.0f * sq8_step[d];
+    norm2 += uc * uc;
+    max_w = std::max(max_w, std::abs(uc * sq8_step[d]));
+  }
+  const float limit = std::min(i16_max_weight, i16_dot_budget / (255.0f * float(std::max<size_t>(dims, 1))));
+  sq8_w_scale = max_w > 0 ? max_w / limit : 1.0f;
+  const float inv = 1.0f / sq8_w_scale;
+  int32x4_t vsum = vdupq_n_s32(0);
+  d = 0;
+  for (; d + 4 <= dims; d += 4) {
+    const float32x4_t st = vld1q_f32(sq8_step + d);
+    const float32x4_t uc = vfmsq_f32(vld1q_f32(centered + d), v128, st);
+    const int32x4_t wi = vcvtnq_s32_f32(vmulq_n_f32(vmulq_f32(uc, st), inv));
+    vsum = vaddq_s32(vsum, wi);
+    vst1_s16(sq8_w + d, vqmovn_s32(wi));
+  }
+  int64_t w_sum = int64_t(vaddvq_s32(vsum));
+  for (; d < dims; ++d) {
+    const float uc = centered[d] - 128.0f * sq8_step[d];
+    const int16_t w = int16_t(std::lrintf(uc * sq8_step[d] * inv));
+    sq8_w[d] = w;
+    w_sum += w;
+  }
+  query_norm2 = norm2 + 256.0f * sq8_w_scale * float(w_sum);
+}
+#endif
+
+void quantized_weights(const float* z, const float* step, size_t dims, float scale, std::vector<int8_t>& out) {
+  out.resize(dims);
+  const float inv = 1.0f / scale;
+#ifdef TQ_IVFG_ENG_X86
+  if (eng_has_avx2_fma()) {
+    quantized_weights_avx2(z, step, dims, inv, out.data());
+    return;
+  }
+#elif defined(TQ_IVFG_ENG_NEON)
+  quantized_weights_neon(z, step, dims, inv, out.data());
+  return;
+#endif
+  for (size_t d = 0; d < dims; ++d) out[d] = int8_t(std::lrintf(z[d] * step[d] * inv));
+}
+// sum_{d < plane_dims} z_d (lo_d + 1.5 step_d): the offset of the MSB pass
+float msb_offset(const float* z, const float* lo, const float* step) {
+#ifdef TQ_IVFG_ENG_X86
+  if (eng_has_avx2_fma()) return msb_offset_avx2(z, lo, step);
+#endif
+  float offset = 0;
+  for (size_t d = 0; d < plane_dims; ++d) offset += z[d] * (lo[d] + msb_center * step[d]);
+  return offset;
+}
+}  // namespace
+
 QueryEngine::Weights QueryEngine::quantize(const float* z, const float* lo, const float* step) {
   const size_t pca = state_.pca_dims;
   float max_abs = 0, offset = 0;
+#ifdef TQ_IVFG_ENG_X86
+  if (eng_has_avx2_fma()) {
+    quantize_stats_avx2(z, lo, step, pca, max_abs, offset);
+    return {max_abs > 0 ? max_abs / int8_max : 1.0f, offset};
+  }
+#elif defined(TQ_IVFG_ENG_NEON)
+  quantize_stats_neon(z, lo, step, pca, max_abs, offset);
+  return {max_abs > 0 ? max_abs / int8_max : 1.0f, offset};
+#endif
   for (size_t d = 0; d < pca; ++d) {
     max_abs = std::max(max_abs, std::abs(z[d] * step[d]));
     offset += z[d] * lo[d];
   }
   return {max_abs > 0 ? max_abs / int8_max : 1.0f, offset};
 }
-
-namespace {
-void quantized_weights(const float* z, const float* step, size_t dims, float scale, std::vector<int8_t>& out) {
-  out.resize(dims);
-  for (size_t d = 0; d < dims; ++d) out[d] = int8_t(std::lrintf(z[d] * step[d] / scale));
-}
-// sum_{d < plane_dims} z_d (lo_d + 1.5 step_d): the offset of the MSB pass
-float msb_offset(const float* z, const float* lo, const float* step) {
-  float offset = 0;
-  for (size_t d = 0; d < plane_dims; ++d) offset += z[d] * (lo[d] + msb_center * step[d]);
-  return offset;
-}
-}  // namespace
 
 void QueryEngine::rank_fine_cells(const float* z) {
   const auto& s = state_;
@@ -285,6 +503,17 @@ void QueryEngine::prepare_final(size_t slot, const float* query) {
   centered_.resize(dims);
   sq8_w_.resize(dims);
   // Center the dot product around code 128 so |u|^2 and sq8_norm2 stay near the true vector energy (no cancellation).
+#ifdef TQ_IVFG_ENG_X86
+  if (eng_has_avx2_fma()) {
+    prepare_sq8_avx2(query, s.sq8_lo.data(), s.sq8_step.data(), dims, centered_.data(), sq8_w_.data(), sq8_w_scale_,
+                     query_norm2_);
+    return;
+  }
+#elif defined(TQ_IVFG_ENG_NEON)
+  prepare_sq8_neon(query, s.sq8_lo.data(), s.sq8_step.data(), dims, centered_.data(), sq8_w_.data(), sq8_w_scale_,
+                   query_norm2_);
+  return;
+#endif
   float norm2 = 0, max_w = 0;
   for (size_t d = 0; d < dims; ++d) {
     const float u = query[d] - s.sq8_lo[d];
@@ -506,9 +735,10 @@ void QueryEngine::walk_graph(const float* query, uint32_t ef, bool use_nav) {
   const size_t beam = std::max<size_t>(ef, 1);
 
   touched_words_.clear();
+  uint64_t* const seen_ptr = seen_.data();
   auto first_visit = [&](uint32_t rec) {
     const uint32_t w = rec >> 6;
-    uint64_t& word = seen_[w];
+    uint64_t& word = seen_ptr[w];
     const uint64_t bit = uint64_t{1} << (rec & 63);
     if (word & bit) return false;
     if (word == 0) touched_words_.push_back(w);
@@ -529,7 +759,10 @@ void QueryEngine::walk_graph(const float* query, uint32_t ef, bool use_nav) {
   } else {
     std::sort(best_.begin(), best_.end());
   }
-  best_.reserve(beam + 1);
+  size_t sz = best_.size();
+  best_.resize(beam);
+  Scored* const beam_data = best_.data();
+  float worst = (sz == beam) ? beam_data[beam - 1].first : std::numeric_limits<float>::infinity();
 
   const uint32_t* offsets = s.graph_offsets.data();
   const uint32_t* edges = s.graph.data();
@@ -541,10 +774,10 @@ void QueryEngine::walk_graph(const float* query, uint32_t ef, bool use_nav) {
   const uint16_t* nav_terms = s.nav_terms.data();
 
   size_t cur = 0;
-  while (cur < best_.size()) {
-    const uint32_t node = best_[cur].second;
-    best_[cur].second = node | expanded_bit;
-    while (cur < best_.size() && (best_[cur].second & expanded_bit)) ++cur;
+  while (cur < sz) {
+    const uint32_t node = beam_data[cur].second;
+    beam_data[cur].second = node | expanded_bit;
+    while (cur < sz && (beam_data[cur].second & expanded_bit)) ++cur;
 
     const uint32_t begin = offsets[node], end = offsets[node + 1];
     positions_.clear();
@@ -564,8 +797,8 @@ void QueryEngine::walk_graph(const float* query, uint32_t ef, bool use_nav) {
         kernel_detail::prefetch_bytes(tq_data + size_t(nb) * tq_stride_, tq_stride_);
       }
     }
-    if (cur < best_.size()) {
-      const uint32_t next_node = best_[cur].second;
+    if (cur < sz) {
+      const uint32_t next_node = beam_data[cur].second;
       __builtin_prefetch(offsets + next_node);
       __builtin_prefetch(edges + offsets[next_node]);
     }
@@ -582,32 +815,32 @@ void QueryEngine::walk_graph(const float* query, uint32_t ef, bool use_nav) {
                                   -2.0f * sq8_w_scale_, scores_.data());
       }
     }
+    const uint32_t* const pos_ptr = positions_.data();
+    const float* const sc_ptr = scores_.data();
     for (size_t pi = 0; pi < n_pos; ++pi) {
-      const uint32_t nb = positions_[pi];
-      const float d = batch_score ? scores_[pi] : score_final_fast(query, nb);
-      const size_t sz = best_.size();
-      if (sz == beam && d >= best_[sz - 1].first) continue;
+      const uint32_t nb = pos_ptr[pi];
+      const float d = batch_score ? sc_ptr[pi] : score_final_fast(query, nb);
+      if (d >= worst) continue;
       size_t lo = 0, hi = sz;
       while (lo < hi) {
         const size_t mid = (lo + hi) >> 1;
-        if (best_[mid].first < d)
-          lo = mid + 1;
-        else
-          hi = mid;
+        if (beam_data[mid].first < d) lo = mid + 1;
+        else hi = mid;
       }
       if (sz < beam) {
-        best_.push_back({0.0f, 0u});
-        if (lo < sz) std::move_backward(best_.begin() + std::ptrdiff_t(lo), best_.begin() + std::ptrdiff_t(sz),
-                                        best_.begin() + std::ptrdiff_t(sz + 1));
+        if (lo < sz) std::move_backward(beam_data + lo, beam_data + sz, beam_data + sz + 1);
+        ++sz;
+        if (sz == beam) worst = beam_data[beam - 1].first;
       } else if (lo + 1 < beam) {
-        std::move_backward(best_.begin() + std::ptrdiff_t(lo), best_.begin() + std::ptrdiff_t(beam - 1),
-                           best_.begin() + std::ptrdiff_t(beam));
+        std::move_backward(beam_data + lo, beam_data + beam - 1, beam_data + beam);
       }
-      best_[lo] = {d, nb};
+      beam_data[lo] = {d, nb};
+      if (sz == beam) worst = beam_data[beam - 1].first;
       if (lo < cur) cur = lo;
     }
   }
-  for (const uint32_t w : touched_words_) seen_[w] = 0;
+  best_.resize(sz);
+  for (const uint32_t w : touched_words_) seen_ptr[w] = 0;
 }
 
 void QueryEngine::finish(size_t slot, const float* query, size_t k, std::vector<Scored>& out) {
