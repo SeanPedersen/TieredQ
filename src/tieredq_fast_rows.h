@@ -2,6 +2,7 @@
 #pragma once
 #include "tieredq/tieredq.h"
 #include "tieredq_fast_storage.h"
+#include "tieredq_fast_rows_avx2.h"
 #include <array>
 #include <climits>
 #include <numeric>
@@ -32,7 +33,7 @@ struct LookupProgram {
   std::vector<uint32_t> group_end;  // exclusive end of each group's slots
   std::vector<uint32_t> bit, width;
   std::vector<const uint8_t*> code_of;
-  std::array<std::vector<uint8_t>,lookup_code_bits+1> split_inverse, identity;
+  std::array<std::vector<uint8_t>,lookup_code_bits+1> split_inverse, identity;  // padded to whole 16-byte shuffles
   bool contiguous = false;  // ranks' codes fill the row from bit 0 in rank order
   // The same slots by rank (sources of rank r: [rank_end[r - 1], rank_end[r])): the pair byte, the field's shift in
   // it, its mask and the part shift, so a contiguous row decodes in one pass over the ranks.
@@ -45,12 +46,13 @@ inline void build_lookup_program(const FastScanLookupCache& lookup,size_t ranks,
   program.slots.clear(); program.group_end.clear();
   program.bit.assign(ranks,0); program.width.assign(ranks,0); program.code_of.assign(ranks,nullptr);
   for (size_t bits=0;bits<=lookup_code_bits;++bits) {
-    program.identity[bits].resize(size_t(1)<<bits);
+    constexpr size_t shuffle_entries=16;
+    program.identity[bits].resize(std::max(shuffle_entries,size_t(1)<<bits));
     std::iota(program.identity[bits].begin(),program.identity[bits].end(),uint8_t(0));
     program.split_inverse[bits].clear();
     if (!lookup.splits[bits]) continue;
     const auto& code=lookup.splits[bits]->code;
-    program.split_inverse[bits].resize(code.size());
+    program.split_inverse[bits].assign(std::max(shuffle_entries,code.size()),uint8_t(0));
     for (size_t whole=0;whole<code.size();++whole) program.split_inverse[bits][code[whole]]=uint8_t(whole);
   }
   for (const auto& group:lookup.groups) {
@@ -141,25 +143,34 @@ class FastRowReader {
     const size_t pairs=lookup.pairs();
     thread_local std::vector<uint32_t> packed; thread_local std::vector<uint8_t> gathered;
     thread_local std::vector<const uint8_t*> first;
-    packed.resize(ranks_); gathered.resize(count*pairs); first.resize(count);
+    const bool lanes=program_.contiguous && count>=min_lane_documents && lane_decoding_supported();
+    const size_t slots=lanes ? (count+decode_lanes-1)/decode_lanes*decode_lanes : count;
+    packed.resize(ranks_); gathered.resize(slots*pairs); first.resize(count);
     for (size_t i=0;i<count;++i) {
       const size_t block=docs[i]/lookup_block_docs;
       first[i]=lookup.codes.data()+block*pairs*lookup_block_docs+docs[i]%lookup_block_docs;
     }
-    // Pair-major copy: contiguous stores here, and each document decodes at stride count.
+    // Pair-major copy: contiguous stores here, and each document decodes at stride `slots`.
     constexpr size_t prefetch_pairs=16;
     for (size_t p=0;p<pairs;++p) {
-      uint8_t* out=gathered.data()+p*count;
+      uint8_t* out=gathered.data()+p*slots;
       for (size_t i=0;i<count;++i) {
         if (p+prefetch_pairs<pairs) __builtin_prefetch(first[i]+(p+prefetch_pairs)*lookup_block_docs);
         out[i]=first[i][p*lookup_block_docs];
       }
     }
-    for (size_t i=0;i<count;++i) read_lookup_codes(program_,gathered.data()+i,count,packed,rows+i*stride_);
+    if (lanes) {
+      thread_local std::vector<uint8_t> columns;
+      for (size_t i=0;i<count;i+=decode_lanes)
+        read_lookup_codes_avx2(program_,gathered.data()+i,slots,std::min(decode_lanes,count-i),columns,rows+i*stride_,stride_);
+    } else {
+      for (size_t i=0;i<count;++i) read_lookup_codes(program_,gathered.data()+i,slots,packed,rows+i*stride_);
+    }
     for (size_t i=0;i<count;++i) write_metadata(cache,docs[i],code_bytes_,rows+i*stride_,cids ? int(cids[i]) : -1);
   }
 
  private:
+  static constexpr size_t min_lane_documents=4;  // fewer documents decode faster one at a time
   size_t ranks_,code_bytes_,stride_;
   fast_rows::LookupProgram program_;  // lookup geometries; its code_of points into its own tables
 };

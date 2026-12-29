@@ -315,15 +315,14 @@ void TieredQIndex::score_fine_external(const TieredQQuery& weights,const uint32_
   decoded.resize(product(count,bytes)+fine_read_slack);
   for (size_t first=0;first<count;first+=fine_decode_docs)
     fine_tiers_->reader->read(*fast_,docs+first,std::min(fine_decode_docs,count-first),decoded.data()+first*bytes);
-  for (size_t i=0;i<count;++i) {
-    const auto* row=decoded.data()+i*bytes;
-    const auto cid=row[prefix.code_bytes()];
-    const uint8_t* fine=rows+i*stride;
-    const uint8_t* metadata=fine+fine_tiers_->fine_bytes;
-    const float dot=fine_tiers_->dot(codec_.levels_,row,fine,weights.weights.data());
+  const auto prefix_row=[&](size_t i) { return decoded.data()+i*bytes; };
+  const auto fine_row=[&](size_t i) { return rows+i*stride; };
+  fine_tiers_->for_each_dot(codec_.levels_,weights.weights.data(),count,prefix_row,fine_row,[&](size_t i,float dot) {
+    const auto cid=prefix_row(i)[prefix.code_bytes()];
+    const uint8_t* metadata=fine_row(i)+fine_tiers_->fine_bytes;
     scores[i]=weights.centroid_scores[cid]+weights.correction_weights[cid]*FastFine::external_correction(metadata)+
         FastFine::external_factor(metadata)*dot;
-  }
+  });
 }
 
 TieredQIndex::TieredQIndex(TieredQ codec,TieredQIndexMode mode)
@@ -546,11 +545,12 @@ std::vector<TieredQHit> TieredQIndex::search_fast_model(const float* vector,size
 void TieredQIndex::score_fine(const TieredQQuery& weights,TieredQHit* hits,size_t count,const uint8_t* const* rows) const {
   const TieredQ& prefix=fine_tiers_->prefix;
   const tieredq_detail::Layout layout{prefix.code_bytes()};
-  for (size_t i=0;i<count;++i) {
+  const auto prefix_row=[&](size_t i) { return rows[i]; };
+  const auto fine_row=[&](size_t i) { return fine_.data()+size_t(hits[i].id)*fine_tiers_->fine_bytes; };
+  fine_tiers_->for_each_dot(codec_.levels_,weights.weights.data(),count,prefix_row,fine_row,[&](size_t i,float dot) {
     const uint8_t* row=rows[i]; const uint8_t cid=row[prefix.code_bytes()];
-    const float dot=fine_tiers_->dot(codec_.levels_,row,fine_.data()+size_t(hits[i].id)*fine_tiers_->fine_bytes,weights.weights.data());
     hits[i].score=weights.centroid_scores[cid]+weights.correction_weights[cid]*layout.correction(row)+layout.factor(row)*dot;
-  }
+  });
 }
 std::vector<TieredQQuery> TieredQIndex::fine_query_weights(const float* queries,size_t rows) const {
   if (codec_.has_query_decoder() || scan_codec().coded_dimensions()!=codec_.coded_dimensions())

@@ -500,9 +500,91 @@ void flat_three_bit_split_regression_test() {
     eval_metric(tq::TieredQMetric::l2,{400u,600u,800u});
   }
 }
+
+// The 32-document decoder writes the bytes of the one-document decoder, and nothing past a row's codes.
+void lane_decoding_test() {
+  using namespace tq::tieredq_detail;
+  if (!fast_rows::lane_decoding_supported()) return;
+  constexpr uint32_t pairs=23,byte_bits=8;
+  constexpr uint8_t untouched=0xa5;
+  std::mt19937 random(97);
+  const auto below=[&](uint32_t limit) { return uint32_t(random()%limit); };
+  for (const size_t ranks:{size_t(1),size_t(7),size_t(33),size_t(130),size_t(401)}) {
+    std::vector<std::vector<uint8_t>> tables(ranks,std::vector<uint8_t>(size_t(1)<<lookup_code_bits));
+    fast_rows::LookupProgram program;
+    program.contiguous=true;
+    uint32_t bits=0;
+    for (size_t rank=0;rank<ranks;++rank) {
+      const uint32_t width=1+below(lookup_code_bits),low=1+below(width);
+      for (auto& code:tables[rank]) code=uint8_t(below(1u<<width));
+      const auto add_source=[&](uint32_t field,uint32_t part_shift) {
+        program.sources.push_back({below(pairs),below(byte_bits-field+1),(1u<<field)-1,part_shift});
+      };
+      add_source(low,0);
+      if (low<width) add_source(width-low,low);
+      program.rank_end.push_back(uint32_t(program.sources.size()));
+      program.bit.push_back(bits); program.width.push_back(width); program.code_of.push_back(tables[rank].data());
+      bits+=width;
+    }
+    const size_t code_bytes=(bits+byte_bits-1)/byte_bits,stride=code_bytes+5;
+    std::vector<uint8_t> gathered(pairs*fast_rows::decode_lanes),columns;
+    for (auto& byte:gathered) byte=uint8_t(random());
+    std::vector<uint32_t> packed(ranks);
+    for (size_t count=1;count<=fast_rows::decode_lanes;++count) {
+      std::vector<uint8_t> expected(count*stride,untouched),actual=expected;
+      for (size_t i=0;i<count;++i)
+        fast_rows::read_lookup_codes(program,gathered.data()+i,fast_rows::decode_lanes,packed,expected.data()+i*stride);
+      fast_rows::read_lookup_codes_avx2(program,gathered.data(),fast_rows::decode_lanes,count,columns,actual.data(),stride);
+      require(actual==expected,"lane decoding differs from the one-document decoder");
+    }
+  }
+}
+
+// Eight-lane dots keep the exact bits of the one-document dot at every prefix and fine width.
+void lane_dots_test() {
+  using namespace tq::tieredq_detail;
+  constexpr uint32_t byte_bits=8,widest_prefix=8;
+  constexpr size_t documents=2*fine_dot_lanes+3;
+  std::mt19937 random(98);
+  const auto uniform=[&] { return float(random()%20001)/10000.0f-1.0f; };
+  std::vector<std::vector<float>> levels(widest_fast_bits+1);
+  for (uint32_t bits=1;bits<=widest_fast_bits;++bits) {
+    levels[bits].resize(size_t(1)<<bits);
+    for (auto& level:levels[bits]) level=uniform();
+  }
+  const auto data=decaying_rows(rows,random);
+  FastFine fine{train(data,4,false)};
+  uint32_t ranks=0,prefix_bits=0,fine_bits=0;
+  for (uint32_t prefix=0;prefix<=widest_prefix;++prefix)
+    for (uint32_t extra=prefix ? 0 : 1;prefix+extra<=widest_fast_bits;++extra) {
+      const uint32_t count=1+uint32_t(random()%19);
+      fine.tiers.push_back({ranks,count,prefix+extra,prefix,prefix_bits,extra,fine_bits});
+      ranks+=count; prefix_bits+=count*prefix; fine_bits+=count*extra;
+    }
+  const auto bytes_of=[&](uint32_t bits) { return size_t(bits+byte_bits-1)/byte_bits; };
+  const size_t prefix_bytes=bytes_of(prefix_bits),fine_bytes=bytes_of(fine_bits);
+  std::vector<uint8_t> prefix_rows(documents*prefix_bytes+fine_read_slack),fine_rows(documents*fine_bytes+fine_read_slack);
+  for (auto& byte:prefix_rows) byte=uint8_t(random());
+  for (auto& byte:fine_rows) byte=uint8_t(random());
+  std::vector<float> weights(ranks);
+  for (auto& weight:weights) weight=uniform();
+  if (!fine_dot_lanes_supported()) return;
+  for (size_t first=0;first+fine_dot_lanes<=documents;++first) {
+    const uint8_t* prefix_row[fine_dot_lanes]; const uint8_t* fine_row[fine_dot_lanes]; float dots[fine_dot_lanes];
+    for (size_t lane=0;lane<fine_dot_lanes;++lane) {
+      prefix_row[lane]=prefix_rows.data()+(first+lane)*prefix_bytes;
+      fine_row[lane]=fine_rows.data()+(first+lane)*fine_bytes;
+    }
+    fine_dots_avx2(fine.tiers,levels,prefix_row,prefix_bytes,fine_row,fine_bytes,weights.data(),dots);
+    for (size_t lane=0;lane<fine_dot_lanes;++lane)
+      require(dots[lane]==fine.dot(levels,prefix_row[lane],fine_row[lane],weights.data()),"lane dots change a score");
+  }
+}
 } // namespace
 
 void tieredq_fast_fine_tests() {
+  lane_decoding_test();
+  lane_dots_test();
   {
     std::mt19937 random(32);
     const auto data=decaying_rows(rows,random),probe=decaying_rows(queries,random);

@@ -5,6 +5,7 @@
 // reconstruction, so the scan ranks as a model of the prefix's own width would; the full code's pair moves to the end
 // of each fine row, where rescoring reads it.
 #pragma once
+#include "tieredq_fine_dots.h"
 #include "tieredq/tieredq.h"
 #include "tieredq_fast_rows.h"
 #include "tieredq_io.h"
@@ -540,6 +541,20 @@ struct FastFine {
                        read_field(fine_row,t.fine_offset+j*t.fine_bits,fine_mask)];
     }
     return sum;
+  }
+
+  // dot() of `count` documents, row i given by prefix_row(i) and fine_row(i); emit(i, dot) in document order.
+  template<class PrefixRow,class FineRow,class Emit>
+  void for_each_dot(const std::vector<std::vector<float>>& levels,const float* weights,size_t count,
+                    PrefixRow&& prefix_row,FineRow&& fine_row,Emit&& emit) const {
+    size_t i=0;
+    if (fine_dot_lanes_supported()) for (;i+fine_dot_lanes<=count;i+=fine_dot_lanes) {
+      const uint8_t* prefix_rows[fine_dot_lanes]; const uint8_t* fine_rows[fine_dot_lanes]; float dots[fine_dot_lanes];
+      for (size_t lane=0;lane<fine_dot_lanes;++lane) { prefix_rows[lane]=prefix_row(i+lane); fine_rows[lane]=fine_row(i+lane); }
+      fine_dots_avx2(tiers,levels,prefix_rows,prefix.code_bytes(),fine_rows,fine_bytes,weights,dots);
+      for (size_t lane=0;lane<fine_dot_lanes;++lane) emit(i+lane,dots[lane]);
+    }
+    for (;i<count;++i) emit(i,dot(levels,prefix_row(i),fine_row(i),weights));
   }
 };
 
