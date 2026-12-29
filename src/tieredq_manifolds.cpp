@@ -635,7 +635,8 @@ TieredQ TieredQ::train_multi_manifold(TieredQConfig config, const float* sample,
   config.validate();
   if (!sample && rows) bad("null vector data");
   if (rows > INT32_MAX) bad("training sample exceeds INT32_MAX rows");
-  for (size_t i = 0; i < product(rows, config.dimensions); ++i)
+  const size_t total_values = product(rows, config.dimensions);
+  for (size_t i = 0; i < total_values; ++i)
     if (!std::isfinite(sample[i])) bad("nonfinite vector data");
 
   uint32_t target_m = config.manifolds;
@@ -753,6 +754,7 @@ TieredQ TieredQ::train_multi_manifold(TieredQConfig config, const float* sample,
   model.manifold_centroids_ = std::move(active_centroids);
   compute_half_norms(model.manifold_centroids_, active, d, model.manifold_half_norms_);
   model.manifolds_ = std::move(subcodecs);
+  tieredq_detail::release_freed_heap();
   return model;
 }
 
@@ -964,6 +966,7 @@ TieredQ TieredQ::deserialize_multi_manifold(tieredq_detail::Reader& r, TieredQCo
   model.manifold_centroids_ = std::move(centroids);
   compute_half_norms(model.manifold_centroids_, m_count, cfg.dimensions, model.manifold_half_norms_);
   model.manifolds_ = std::move(subcodecs);
+  tieredq_detail::release_freed_heap();
   return model;
 }
 
@@ -1290,7 +1293,8 @@ void TieredQIVFIndex::search_rows_multi_manifold(const float* queries, size_t ro
   const bool routed = router_ && routing.mode != TieredQRouting::Mode::exact;
 
   // Validate queries & precompute flat coarse closeness in one batch GEMM when applicable.
-  for (size_t i = 0; i < product(rows, d); ++i)
+  const size_t total_query_values = product(rows, d);
+  for (size_t i = 0; i < total_query_values; ++i)
     if (!std::isfinite(queries[i])) bad("nonfinite query data");
 
   std::vector<float> q_norm_all;

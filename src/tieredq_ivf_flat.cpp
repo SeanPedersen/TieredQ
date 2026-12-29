@@ -337,11 +337,17 @@ struct TieredQIVFFlatIndex::State {
           work.block.resize(s*d);
           for (size_t i=0;i<s;++i) queries.copy(grouped[begin+work.members[i]],work.block.data()+i*d);
           const size_t tile=std::min(list_rows,list_tile_rows);
-          if (!rows.borrows()) work.list_rows.resize(tile*d);
+          const bool fused_sq8=sq8();
+          if (!rows.borrows() && !fused_sq8) work.list_rows.resize(tile*d);
           work.closeness.resize(s*tile);
           for (size_t tile_first=list_first;tile_first<list_first+list_rows;tile_first+=tile) {
             const size_t m=std::min(tile,list_first+list_rows-tile_first);
-            dots(rows.read(tile_first,m,work.list_rows.data()),m,work.block.data(),s,d,work.closeness.data());
+            if (fused_sq8) {
+              tieredq_detail::native_sgemm_sq8_tn(m,s,d,codes.data()+tile_first*d,d,codec.scales.data(),
+                                                  codec.offsets.data(),work.block.data(),d,work.closeness.data(),m);
+            } else {
+              dots(rows.read(tile_first,m,work.list_rows.data()),m,work.block.data(),s,d,work.closeness.data());
+            }
             for (size_t i=0;i<s;++i) {
               const uint32_t member=work.members[i];
               const uint32_t self=query_ids ? query_ids[grouped[begin+member]] : missing_id;

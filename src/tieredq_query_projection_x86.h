@@ -86,8 +86,10 @@ inline float fast_query_dot_avx512(const float* a,const float* b,size_t n) {
 #endif
 inline float fast_query_dot(const float* a,const float* b,size_t n) {
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
-  if (__builtin_cpu_supports("avx512f")) return fast_query_dot_avx512(a,b,n);
-  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) return fast_query_dot_avx2(a,b,n);
+  static const bool has_avx512=__builtin_cpu_supports("avx512f");
+  static const bool has_avx2_fma=__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  if (has_avx512) return fast_query_dot_avx512(a,b,n);
+  if (has_avx2_fma) return fast_query_dot_avx2(a,b,n);
 #endif
   float sum=0;
   for (size_t i=0;i<n;++i) sum+=a[i]*b[i];

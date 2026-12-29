@@ -60,7 +60,8 @@ inline void half_decode_row_f16c(const uint16_t* in,float* out,size_t count) {
 #endif
 inline void half_decode_row(const uint16_t* in,float* out,size_t count) {
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
-  if (__builtin_cpu_supports("f16c")) return half_decode_row_f16c(in,out,count);
+  static const bool has_f16c=__builtin_cpu_supports("f16c");
+  if (has_f16c) return half_decode_row_f16c(in,out,count);
 #endif
   for (size_t i=0;i<count;++i) out[i]=half_decode(in[i]);
 }

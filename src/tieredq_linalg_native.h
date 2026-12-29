@@ -1,7 +1,9 @@
 // Native C++20 BLAS/LAPACK routines (column-major Fortran ABI) replacing external OpenBLAS/LAPACK.
-// Implements cache-blocked SIMD GEMM/SYRK, Cholesky, triangular inverse, Householder QR, and blocked Householder
-// tridiagonalization + implicit QL symmetric eigensolvers.
+// Implements cache-blocked SIMD GEMM/SYRK, fused argmax/SQ8-decode GEMM, Cholesky, triangular inverse,
+// Householder QR, and in-place blocked tridiagonalization + Cuppen divide-and-conquer symmetric eigensolvers.
 #pragma once
+#include <cstddef>
+#include <cstdint>
 
 namespace tq::tieredq_detail {
 
@@ -18,6 +20,15 @@ void native_ssyrk(const char* uplo, const char* trans, const int* n, const int* 
 void native_dsyrk(const char* uplo, const char* trans, const int* n, const int* k,
                   const double* alpha, const double* a, const int* lda,
                   const double* beta, double* c, const int* ldc);
+
+// Fused BLAS-3 kernels (src/tieredq_linalg_gemm.cpp)
+// Computes best_ids[j] = argmax_i (dot(a_i, b_j) - bias[i]) for row-major a (m x k) and b (n x k); ties keep lowest i.
+void native_sgemm_tn_argmax(size_t m, size_t n, size_t k, const float* a, size_t lda,
+                            const float* b, size_t ldb, const float* bias, uint32_t* best_ids);
+// Computes column-major out (m x n) = A_sq8 * B^T with on-the-fly int8 -> float32 decode (code * scale + offset).
+void native_sgemm_sq8_tn(size_t m, size_t n, size_t k, const int8_t* codes, size_t lda,
+                         const float* scales, const float* offsets, const float* b, size_t ldb,
+                         float* out, size_t ldc);
 
 // LAPACK decompositions and symmetric eigensolvers (src/tieredq_linalg_lapack.cpp)
 void native_dpotrf(const char* uplo, const int* n, double* a, const int* lda, int* info);

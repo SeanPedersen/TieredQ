@@ -32,7 +32,8 @@ __attribute__((target("avx512f"))) inline size_t above_threshold(const float* sc
 #endif
 inline size_t select_above(const float* scores,size_t n,float threshold,uint32_t* out) {
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
-  if (__builtin_cpu_supports("avx512f")) return tieredq_detail::above_threshold(scores,n,threshold,out);
+  static const bool has_avx512=__builtin_cpu_supports("avx512f");
+  if (has_avx512) return tieredq_detail::above_threshold(scores,n,threshold,out);
 #endif
   size_t found=0;
   for (size_t i=0;i<n;++i) if (scores[i]>threshold) out[found++]=uint32_t(i);

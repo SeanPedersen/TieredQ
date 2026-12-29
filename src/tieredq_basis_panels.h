@@ -154,7 +154,8 @@ inline void project_queries_scalar(const BasisProjection& p,size_t rows) {
 // Projects `rows` vectors in query tiles of up to basis_query_tile, writing out[row * out_stride + rank].
 inline void project_basis_panels(BasisProjection p,size_t rows) {
 #ifdef TQ_BASIS_X86
-  const bool avx512=__builtin_cpu_supports("avx512f"),avx2=__builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+  static const bool avx512=__builtin_cpu_supports("avx512f");
+  static const bool avx2=__builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
   if (avx512 || avx2) {
     while (rows) {
       const size_t tile=rows>=8 && avx512 ? 8 : rows>=4 ? 4 : rows>=2 ? 2 : 1;

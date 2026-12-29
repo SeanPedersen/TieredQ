@@ -8,9 +8,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <utility>
 #include <vector>
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -68,7 +70,234 @@ __attribute__((target("avx2,fma"))) void axpy_f64_avx2(double alpha, const doubl
   }
   for (; i < n; ++i) y[i] += alpha * x[i];
 }
+
+__attribute__((target("avx2,fma"))) void symv_lower_f64_avx2(size_t m, double alpha, const double* a, size_t lda,
+                                                             const double* x, double* y) {
+  std::memset(y, 0, m * sizeof(double));
+  for (size_t c = 0; c < m; ++c) {
+    const double* col = a + c * lda;
+    const double xc = x[c];
+    const __m256d vxc = _mm256_set1_pd(xc);
+    __m256d d0 = _mm256_setzero_pd(), d1 = _mm256_setzero_pd();
+    double acc = col[c] * xc;
+    size_t r = c + 1;
+    for (; r + 8 <= m; r += 8) {
+      const __m256d a0 = _mm256_loadu_pd(col + r);
+      const __m256d a1 = _mm256_loadu_pd(col + r + 4);
+      _mm256_storeu_pd(y + r, _mm256_fmadd_pd(a0, vxc, _mm256_loadu_pd(y + r)));
+      _mm256_storeu_pd(y + r + 4, _mm256_fmadd_pd(a1, vxc, _mm256_loadu_pd(y + r + 4)));
+      d0 = _mm256_fmadd_pd(a0, _mm256_loadu_pd(x + r), d0);
+      d1 = _mm256_fmadd_pd(a1, _mm256_loadu_pd(x + r + 4), d1);
+    }
+    d0 = _mm256_add_pd(d0, d1);
+    for (; r + 4 <= m; r += 4) {
+      const __m256d a0 = _mm256_loadu_pd(col + r);
+      _mm256_storeu_pd(y + r, _mm256_fmadd_pd(a0, vxc, _mm256_loadu_pd(y + r)));
+      d0 = _mm256_fmadd_pd(a0, _mm256_loadu_pd(x + r), d0);
+    }
+    alignas(32) double t[4];
+    _mm256_store_pd(t, d0);
+    acc += (t[0] + t[2]) + (t[1] + t[3]);
+    for (; r < m; ++r) {
+      const double a_rc = col[r];
+      y[r] += a_rc * xc;
+      acc += a_rc * x[r];
+    }
+    y[c] += acc;
+  }
+  const __m256d va = _mm256_set1_pd(alpha);
+  size_t i = 0;
+  for (; i + 4 <= m; i += 4) _mm256_storeu_pd(y + i, _mm256_mul_pd(va, _mm256_loadu_pd(y + i)));
+  for (; i < m; ++i) y[i] *= alpha;
+}
+
+__attribute__((target("avx2,fma"))) void symv_lower_f32_avx2(size_t m, float alpha, const float* a, size_t lda,
+                                                             const float* x, float* y) {
+  std::memset(y, 0, m * sizeof(float));
+  for (size_t c = 0; c < m; ++c) {
+    const float* col = a + c * lda;
+    const float xc = x[c];
+    const __m256 vxc = _mm256_set1_ps(xc);
+    __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
+    float acc = col[c] * xc;
+    size_t r = c + 1;
+    for (; r + 16 <= m; r += 16) {
+      const __m256 a0 = _mm256_loadu_ps(col + r);
+      const __m256 a1 = _mm256_loadu_ps(col + r + 8);
+      _mm256_storeu_ps(y + r, _mm256_fmadd_ps(a0, vxc, _mm256_loadu_ps(y + r)));
+      _mm256_storeu_ps(y + r + 8, _mm256_fmadd_ps(a1, vxc, _mm256_loadu_ps(y + r + 8)));
+      d0 = _mm256_fmadd_ps(a0, _mm256_loadu_ps(x + r), d0);
+      d1 = _mm256_fmadd_ps(a1, _mm256_loadu_ps(x + r + 8), d1);
+    }
+    d0 = _mm256_add_ps(d0, d1);
+    for (; r + 8 <= m; r += 8) {
+      const __m256 a0 = _mm256_loadu_ps(col + r);
+      _mm256_storeu_ps(y + r, _mm256_fmadd_ps(a0, vxc, _mm256_loadu_ps(y + r)));
+      d0 = _mm256_fmadd_ps(a0, _mm256_loadu_ps(x + r), d0);
+    }
+    alignas(32) float t[8];
+    _mm256_store_ps(t, d0);
+    acc += (t[0] + t[4]) + (t[1] + t[5]) + (t[2] + t[6]) + (t[3] + t[7]);
+    for (; r < m; ++r) {
+      const float a_rc = col[r];
+      y[r] += a_rc * xc;
+      acc += a_rc * x[r];
+    }
+    y[c] += acc;
+  }
+  const __m256 va = _mm256_set1_ps(alpha);
+  size_t i = 0;
+  for (; i + 8 <= m; i += 8) _mm256_storeu_ps(y + i, _mm256_mul_ps(va, _mm256_loadu_ps(y + i)));
+  for (; i < m; ++i) y[i] *= alpha;
+}
 #endif
+
+inline void symv_lower_range_f64(size_t m, size_t c0, size_t c1, const double* a, size_t lda, const double* x,
+                                 double* y) {
+#ifdef TQ_LAPACK_X86
+  if (lapack_has_avx2() && m >= 8) {
+    // Process [c0, c1) columns into zeroed y[0..m-1].
+    for (size_t c = c0; c < c1; ++c) {
+      const double* col = a + c * lda;
+      const double xc = x[c];
+      double acc = col[c] * xc;
+      if (c + 1 < m) {
+        axpy_f64_avx2(xc, col + c + 1, y + c + 1, m - (c + 1));
+        acc += dot_f64_avx2(col + c + 1, x + c + 1, m - (c + 1));
+      }
+      y[c] += acc;
+    }
+    return;
+  }
+#endif
+  for (size_t c = c0; c < c1; ++c) {
+    const double* col = a + c * lda;
+    const double xc = x[c];
+    double acc = col[c] * xc;
+    for (size_t r = c + 1; r < m; ++r) {
+      const double a_rc = col[r];
+      y[r] += a_rc * xc;
+      acc += a_rc * x[r];
+    }
+    y[c] += acc;
+  }
+}
+
+inline void symv_lower(size_t m, double alpha, const double* a, size_t lda, const double* x, double* y) {
+  if (!in_parallel() && m >= 192 && max_threads() > 1) {
+    const size_t workers = choose_workers(m / 32);
+    std::vector<double> partials(workers * m, 0.0);
+    // Cyclic column striping balances triangular column lengths across workers.
+    parallel_workers(workers, [&](size_t wid) {
+      double* yl = partials.data() + wid * m;
+      for (size_t c = wid; c < m; c += workers) symv_lower_range_f64(m, c, c + 1, a, lda, x, yl);
+    });
+    std::memset(y, 0, m * sizeof(double));
+    for (size_t w = 0; w < workers; ++w) {
+      const double* yl = partials.data() + w * m;
+      for (size_t i = 0; i < m; ++i) y[i] += yl[i];
+    }
+    for (size_t i = 0; i < m; ++i) y[i] *= alpha;
+    return;
+  }
+#ifdef TQ_LAPACK_X86
+  if (lapack_has_avx2() && m >= 8) {
+    symv_lower_f64_avx2(m, alpha, a, lda, x, y);
+    return;
+  }
+#endif
+  std::memset(y, 0, m * sizeof(double));
+  symv_lower_range_f64(m, 0, m, a, lda, x, y);
+  for (size_t i = 0; i < m; ++i) y[i] *= alpha;
+}
+
+#ifdef TQ_LAPACK_X86
+__attribute__((target("avx2,fma"))) void symv_lower_col_f32_avx2(size_t m, size_t c, const float* a, size_t lda,
+                                                                 const float* x, float* y) {
+  const float* col = a + c * lda;
+  const float xc = x[c];
+  const __m256 vxc = _mm256_set1_ps(xc);
+  __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
+  float acc = col[c] * xc;
+  size_t r = c + 1;
+  for (; r + 16 <= m; r += 16) {
+    const __m256 a0 = _mm256_loadu_ps(col + r);
+    const __m256 a1 = _mm256_loadu_ps(col + r + 8);
+    _mm256_storeu_ps(y + r, _mm256_fmadd_ps(a0, vxc, _mm256_loadu_ps(y + r)));
+    _mm256_storeu_ps(y + r + 8, _mm256_fmadd_ps(a1, vxc, _mm256_loadu_ps(y + r + 8)));
+    d0 = _mm256_fmadd_ps(a0, _mm256_loadu_ps(x + r), d0);
+    d1 = _mm256_fmadd_ps(a1, _mm256_loadu_ps(x + r + 8), d1);
+  }
+  d0 = _mm256_add_ps(d0, d1);
+  for (; r + 8 <= m; r += 8) {
+    const __m256 a0 = _mm256_loadu_ps(col + r);
+    _mm256_storeu_ps(y + r, _mm256_fmadd_ps(a0, vxc, _mm256_loadu_ps(y + r)));
+    d0 = _mm256_fmadd_ps(a0, _mm256_loadu_ps(x + r), d0);
+  }
+  alignas(32) float t[8];
+  _mm256_store_ps(t, d0);
+  acc += (t[0] + t[4]) + (t[1] + t[5]) + (t[2] + t[6]) + (t[3] + t[7]);
+  for (; r < m; ++r) {
+    const float a_rc = col[r];
+    y[r] += a_rc * xc;
+    acc += a_rc * x[r];
+  }
+  y[c] += acc;
+}
+#endif
+
+inline void symv_lower(size_t m, float alpha, const float* a, size_t lda, const float* x, float* y) {
+  if (!in_parallel() && m >= 256 && max_threads() > 1) {
+    const size_t workers = choose_workers(m / 32);
+    std::vector<float> partials(workers * m, 0.0f);
+    parallel_workers(workers, [&](size_t wid) {
+      float* yl = partials.data() + wid * m;
+      for (size_t c = wid; c < m; c += workers) {
+#ifdef TQ_LAPACK_X86
+        if (lapack_has_avx2()) {
+          symv_lower_col_f32_avx2(m, c, a, lda, x, yl);
+          continue;
+        }
+#endif
+        const float* col = a + c * lda;
+        const float xc = x[c];
+        float acc = col[c] * xc;
+        for (size_t r = c + 1; r < m; ++r) {
+          const float a_rc = col[r];
+          yl[r] += a_rc * xc;
+          acc += a_rc * x[r];
+        }
+        yl[c] += acc;
+      }
+    });
+    std::memset(y, 0, m * sizeof(float));
+    for (size_t w = 0; w < workers; ++w) {
+      const float* yl = partials.data() + w * m;
+      for (size_t i = 0; i < m; ++i) y[i] += yl[i];
+    }
+    for (size_t i = 0; i < m; ++i) y[i] *= alpha;
+    return;
+  }
+#ifdef TQ_LAPACK_X86
+  if (lapack_has_avx2() && m >= 16) {
+    symv_lower_f32_avx2(m, alpha, a, lda, x, y);
+    return;
+  }
+#endif
+  std::memset(y, 0, m * sizeof(float));
+  for (size_t c = 0; c < m; ++c) {
+    const float* col = a + c * lda;
+    const float xc = x[c];
+    float acc = col[c] * xc;
+    for (size_t r = c + 1; r < m; ++r) {
+      const float a_rc = col[r];
+      y[r] += a_rc * xc;
+      acc += a_rc * x[r];
+    }
+    y[c] += acc;
+  }
+  for (size_t i = 0; i < m; ++i) y[i] *= alpha;
+}
 
 inline double dot_f64(const double* a, const double* b, size_t n) {
 #ifdef TQ_LAPACK_X86
@@ -89,45 +318,45 @@ inline void axpy_f64(double alpha, const double* x, double* y, size_t n) {
   for (size_t i = 0; i < n; ++i) y[i] += alpha * x[i];
 }
 
+// Blocked in-place Householder tridiagonalization of a symmetric n x n matrix stored in `a` (col-major, stride `lda`).
+// Reflectors are written in-place into the strictly lower triangle of `a` (eliminating `sym` and `panels` copies),
+// and trailing rank-2k updates touch only the lower triangle (syr2k, halving trailing GEMM flops).
 template <class Real>
-struct HouseholderPanel {
-  size_t k0 = 0;
-  size_t rem = 0;
-  size_t nb = 0;
-  std::vector<Real> v;    // rem x nb, column-major
-  std::vector<Real> tau;  // nb
-};
-
-// Blocked Householder tridiagonalization of a symmetric n x n matrix (stored full symmetric in col-major `sym`).
-template <class Real>
-void tridiagonalize_blocked(std::vector<Real>& sym, size_t n, std::vector<double>& diag, std::vector<double>& subdiag,
-                            bool save_panels, std::vector<HouseholderPanel<Real>>& panels) {
+void tridiagonalize_lower_inplace(Real* a, size_t lda, size_t n, bool lower, std::vector<double>& diag,
+                                  std::vector<double>& subdiag, std::vector<Real>& tau_all,
+                                  std::vector<std::pair<size_t, size_t>>& panel_ranges) {
   diag.assign(n, 0.0);
   subdiag.assign(n, 0.0);
+  tau_all.assign(n, Real(0));
+  panel_ranges.clear();
   if (n == 0) return;
   if (n == 1) {
-    diag[0] = double(sym[0]);
+    diag[0] = double(a[0]);
     return;
+  }
+  if (!lower) {
+    for (size_t j = 0; j < n; ++j) {
+      for (size_t i = j + 1; i < n; ++i) a[i + j * lda] = a[j + i * lda];
+    }
   }
 
   constexpr size_t block_size = 32;
-  std::vector<Real> v_panel, w_panel, tmp_t1, tmp_t2;
+  constexpr size_t syr2k_tile = 64;
+  std::vector<Real> v_panel, w_panel, tmp_t1(block_size), tmp_t2(block_size);
 
   size_t k0 = 0;
   while (k0 + 1 < n) {
     const size_t rem = n - k0;
     const size_t nb = (rem > block_size + 1) ? block_size : (rem - 1);
     const bool has_trailing = (k0 + nb < n);
+    panel_ranges.push_back({k0, nb});
 
     v_panel.assign(rem * nb, Real(0));
     w_panel.assign(rem * nb, Real(0));
-    std::vector<Real> tau_panel(nb, Real(0));
-    tmp_t1.resize(nb);
-    tmp_t2.resize(nb);
 
     for (size_t j = 0; j < nb; ++j) {
       const size_t col = k0 + j;
-      Real* a_col = sym.data() + col * n + k0;
+      Real* a_col = a + col * lda + k0;
 
       for (size_t p = 0; p < j; ++p) {
         const Real wp = w_panel[j + p * rem];
@@ -146,13 +375,13 @@ void tridiagonalize_blocked(std::vector<Real>& sym, size_t n, std::vector<double
       for (size_t r = sub_start; r < rem; ++r) scale = std::max(scale, std::abs(double(a_col[r])));
       if (scale == 0.0) {
         subdiag[col] = 0.0;
-        tau_panel[j] = Real(0);
+        tau_all[col] = Real(0);
         continue;
       }
 
       if (m_sub == 1) {
         subdiag[col] = double(a_col[sub_start]);
-        tau_panel[j] = Real(0);
+        tau_all[col] = Real(0);
         continue;
       }
 
@@ -168,17 +397,19 @@ void tridiagonalize_blocked(std::vector<Real>& sym, size_t n, std::vector<double
 
       const double tau_d = (beta - alpha) / beta;
       const double inv = 1.0 / (alpha - beta);
-      tau_panel[j] = Real(tau_d);
+      tau_all[col] = Real(tau_d);
 
       Real* vj = v_panel.data() + j * rem;
       vj[sub_start] = Real(1);
-      for (size_t r = sub_start + 1; r < rem; ++r) vj[r] = Real(double(a_col[r]) * inv);
+      for (size_t r = sub_start + 1; r < rem; ++r) {
+        const Real vr = Real(double(a_col[r]) * inv);
+        vj[r] = vr;
+        a_col[r] = vr;  // Persist Householder reflector in-place in strictly lower triangle of `a`.
+      }
 
-      const int m_sub_i = int(m_sub);
-      const Real* a_sub = sym.data() + (k0 + sub_start) + (k0 + sub_start) * n;
+      const Real* a_sub = a + (k0 + sub_start) + (k0 + sub_start) * lda;
       Real* wj_sub = w_panel.data() + j * rem + sub_start;
-      call_gemm('T', 'N', m_sub_i, 1, m_sub_i, Real(tau_d), a_sub, int(n), vj + sub_start, m_sub_i, Real(0), wj_sub,
-                m_sub_i);
+      symv_lower(m_sub, Real(tau_d), a_sub, lda, vj + sub_start, wj_sub);
 
       if (j > 0) {
         for (size_t p = 0; p < j; ++p) {
@@ -209,21 +440,47 @@ void tridiagonalize_blocked(std::vector<Real>& sym, size_t n, std::vector<double
 
     if (has_trailing && rem > nb) {
       const size_t tr_n = rem - nb;
-      const int tr_ni = int(tr_n), nbi = int(nb), remi = int(rem), ni = int(n);
-      Real* a_tr = sym.data() + (k0 + nb) + (k0 + nb) * n;
+      const int nbi = int(nb), remi = int(rem), ldai = int(lda);
+      Real* a_tr = a + (k0 + nb) + (k0 + nb) * lda;
       const Real* v_tr = v_panel.data() + nb;
       const Real* w_tr = w_panel.data() + nb;
-      call_gemm('N', 'T', tr_ni, tr_ni, nbi, Real(-1), v_tr, remi, w_tr, remi, Real(1), a_tr, ni);
-      call_gemm('N', 'T', tr_ni, tr_ni, nbi, Real(-1), w_tr, remi, v_tr, remi, Real(1), a_tr, ni);
+      const size_t tiles = (tr_n + syr2k_tile - 1) / syr2k_tile;
+      struct Tile { size_t tr, tc; };
+      std::vector<Tile> tasks;
+      tasks.reserve((tiles * (tiles + 1)) / 2);
+      for (size_t tc = 0; tc < tr_n; tc += syr2k_tile) {
+        for (size_t tr = tc; tr < tr_n; tr += syr2k_tile) tasks.push_back({tr, tc});
+      }
+      auto run_tile = [&](size_t idx) {
+        const size_t tr = tasks[idx].tr, tc = tasks[idx].tc;
+        const size_t mr = std::min(syr2k_tile, tr_n - tr);
+        const size_t nc = std::min(syr2k_tile, tr_n - tc);
+        const int mri = int(mr), nci = int(nc);
+        if (tr > tc) {
+          Real* dst = a_tr + tr + tc * lda;
+          call_gemm('N', 'T', mri, nci, nbi, Real(-1), v_tr + tr, remi, w_tr + tc, remi, Real(1), dst, ldai);
+          call_gemm('N', 'T', mri, nci, nbi, Real(-1), w_tr + tr, remi, v_tr + tc, remi, Real(1), dst, ldai);
+        } else {
+          Real local_diag[syr2k_tile * syr2k_tile];
+          call_gemm('N', 'T', mri, nci, nbi, Real(-1), v_tr + tr, remi, w_tr + tc, remi, Real(0), local_diag, mri);
+          call_gemm('N', 'T', mri, nci, nbi, Real(-1), w_tr + tr, remi, v_tr + tc, remi, Real(1), local_diag, mri);
+          Real* dst = a_tr + tr + tc * lda;
+          for (size_t jj = 0; jj < nc; ++jj) {
+            for (size_t ii = jj; ii < mr; ++ii) dst[ii + jj * lda] += local_diag[ii + jj * mr];
+          }
+        }
+      };
+      if (!in_parallel() && tasks.size() > 1 && tr_n >= 128) {
+        parallel_for_dynamic(tasks.size(), 1, run_tile);
+      } else {
+        for (size_t idx = 0; idx < tasks.size(); ++idx) run_tile(idx);
+      }
     }
 
-    if (save_panels) {
-      panels.push_back({k0, rem, nb, std::move(v_panel), std::move(tau_panel)});
-    }
     k0 += nb;
   }
 
-  diag[n - 1] = double(sym[(n - 1) + (n - 1) * n]);
+  diag[n - 1] = double(a[(n - 1) + (n - 1) * lda]);
 }
 
 // Small-matrix / eigenvalues-only implicit QL with Wilkinson shift (base case for divide-and-conquer).
@@ -582,10 +839,15 @@ int stedc_tridiag(size_t n, double* d, double* e, std::vector<Real>& q) {
   std::vector<double> d_new(n);
   std::vector<Real> q_new(n * n, Real(0));
 
-  // Copy deflated eigenvalues/columns into slots [k..n-1] temporarily (we merge/sort at the end).
+  // Copy deflated eigenvalues and columns into q_new[:, k..n-1] first so q1/q2/q_mixed can be freed early.
   for (size_t idx = 0; idx < deflated.size(); ++idx) {
     const size_t pos = deflated[idx];
     d_new[k + idx] = d_sort[pos];
+    const auto ref = col_ref[pos];
+    Real* dst = q_new.data() + (k + idx) * n;
+    if (ref.kind == 0) std::memcpy(dst, q1.data() + size_t(ref.idx) * n1, n1 * sizeof(Real));
+    else if (ref.kind == 1) std::memcpy(dst + n1, q2.data() + size_t(ref.idx) * n2, n2 * sizeof(Real));
+    else std::memcpy(dst, q_mixed.data() + size_t(ref.idx) * n, n * sizeof(Real));
   }
 
   if (k > 0) {
@@ -598,15 +860,14 @@ int stedc_tridiag(size_t n, double* d, double* e, std::vector<Real>& q) {
       w_sum += w[i];
     }
 
-    // Solve k independent secular equations in parallel!
-    std::vector<double> origins(k), taus(k), lambda(k);
+    // Solve k independent secular equations in parallel.
+    std::vector<double> origins(k), taus(k), inv_norms(k);
     parallel_for(k, [&](size_t j) {
       double orig = 0.0;
       const double tau = solve_secular_root(k, j, rho, delta.data(), w.data(), w_sum, orig);
       origins[j] = orig;
       taus[j] = tau;
-      lambda[j] = orig + tau;
-      d_new[j] = lambda[j];
+      d_new[j] = orig + tau;
     }, k >= 64 ? 0 : 1);
 
     // Gu-Eisenstat exact z_hat[i] (log-sum-exp product guarantees zero overflow/underflow for any k).
@@ -622,7 +883,18 @@ int stedc_tridiag(size_t n, double* d, double* e, std::vector<Real>& q) {
       z_hat[i] = std::copysign(std::sqrt(std::exp(log_prod) / rho), z_act[i]);
     }, k >= 64 ? 0 : 1);
 
-    // Partition active columns by origin (0=Q1, 1=Q2, 2=mixed) so GEMM exploits block-diagonal structure!
+    // Precompute column normalization factors once so U strips can be streamed one origin at a time.
+    parallel_for(k, [&](size_t j) {
+      double norm2 = 0.0;
+      const double orig_j = origins[j], tau_j = taus[j];
+      for (size_t i = 0; i < k; ++i) {
+        const double val = z_hat[i] / ((delta[i] - orig_j) - tau_j);
+        norm2 += val * val;
+      }
+      inv_norms[j] = (norm2 > 0.0) ? (1.0 / std::sqrt(norm2)) : 0.0;
+    }, k >= 64 ? 0 : 1);
+
+    // Partition active columns by origin (0=Q1, 1=Q2, 2=mixed) so GEMM exploits block-diagonal structure.
     std::vector<size_t> rows_q1, rows_q2, rows_mix;
     rows_q1.reserve(k); rows_q2.reserve(k); rows_mix.reserve(k);
     for (size_t i = 0; i < k; ++i) {
@@ -632,98 +904,117 @@ int stedc_tridiag(size_t n, double* d, double* e, std::vector<Real>& q) {
       else rows_mix.push_back(i);
     }
 
-    // Build U_q1 (k1 x k), U_q2 (k2 x k), U_mix (km x k) directly in Real precision with column normalization!
-    const size_t k1 = rows_q1.size(), k2 = rows_q2.size(), km = rows_mix.size();
-    std::vector<Real> u1(k1 * k), u2(k2 * k), um(km * k);
-    parallel_for(k, [&](size_t j) {
-      double norm2 = 0.0;
-      const double orig_j = origins[j], tau_j = taus[j];
-      // First pass: accumulate norm2 across all k entries.
-      for (size_t i = 0; i < k; ++i) {
-        const double diff = (delta[i] - orig_j) - tau_j;
-        const double val = z_hat[i] / diff;
-        norm2 += val * val;
+    // Stream U in L2-friendly column strips and release each half's Q buffer immediately to minimize peak RSS.
+    constexpr size_t u_strip_cols = 128;
+    std::vector<Real> u_strip;
+    auto multiply_origin = [&](const std::vector<size_t>& row_ids, size_t m_rows, Real* q_src, size_t q_src_ld,
+                               Real* q_dst, Real beta_val) {
+      const size_t k_part = row_ids.size();
+      if (k_part == 0) return;
+      std::vector<Real> q_act(m_rows * k_part);
+      for (size_t r = 0; r < k_part; ++r) {
+        std::memcpy(q_act.data() + r * m_rows, q_src + size_t(col_ref[active[row_ids[r]]].idx) * q_src_ld,
+                    m_rows * sizeof(Real));
       }
-      const double inv_norm = (norm2 > 0.0) ? (1.0 / std::sqrt(norm2)) : 0.0;
-      for (size_t r = 0; r < k1; ++r) {
-        const size_t i = rows_q1[r];
-        u1[r + j * k1] = Real((z_hat[i] / ((delta[i] - orig_j) - tau_j)) * inv_norm);
+      for (size_t j0 = 0; j0 < k; j0 += u_strip_cols) {
+        const size_t jb = std::min(u_strip_cols, k - j0);
+        u_strip.resize(k_part * jb);
+        parallel_for(jb, [&](size_t jj) {
+          const size_t j = j0 + jj;
+          const double orig_j = origins[j], tau_j = taus[j], inv_n = inv_norms[j];
+          Real* col = u_strip.data() + jj * k_part;
+          for (size_t r = 0; r < k_part; ++r) {
+            const size_t i = row_ids[r];
+            col[r] = Real((z_hat[i] / ((delta[i] - orig_j) - tau_j)) * inv_n);
+          }
+        }, jb >= 32 && k_part >= 32 ? 0 : 1);
+        call_gemm('N', 'N', int(m_rows), int(jb), int(k_part), Real(1), q_act.data(), int(m_rows), u_strip.data(),
+                  int(k_part), beta_val, q_dst + j0 * n, int(n));
       }
-      for (size_t r = 0; r < k2; ++r) {
-        const size_t i = rows_q2[r];
-        u2[r + j * k2] = Real((z_hat[i] / ((delta[i] - orig_j) - tau_j)) * inv_norm);
-      }
-      for (size_t r = 0; r < km; ++r) {
-        const size_t i = rows_mix[r];
-        um[r + j * km] = Real((z_hat[i] / ((delta[i] - orig_j) - tau_j)) * inv_norm);
-      }
-    }, k >= 64 ? 0 : 1);
+    };
 
-    // Multiply Q_new[:, 0..k-1] = Q_1_act * U1 + Q_2_act * U2 + Q_mix_act * Um via BLAS-3 GEMM!
-    if (k1 > 0) {
-      std::vector<Real> q1_act(n1 * k1);
-      for (size_t r = 0; r < k1; ++r)
-        std::memcpy(q1_act.data() + r * n1, q1.data() + size_t(col_ref[active[rows_q1[r]]].idx) * n1, n1 * sizeof(Real));
-      call_gemm('N', 'N', int(n1), int(k), int(k1), Real(1), q1_act.data(), int(n1), u1.data(), int(k1), Real(0),
-                q_new.data(), int(n));
+    if (!rows_q1.empty()) {
+      multiply_origin(rows_q1, n1, q1.data(), n1, q_new.data(), Real(0));
     }
-    if (k2 > 0) {
-      std::vector<Real> q2_act(n2 * k2);
-      for (size_t r = 0; r < k2; ++r)
-        std::memcpy(q2_act.data() + r * n2, q2.data() + size_t(col_ref[active[rows_q2[r]]].idx) * n2, n2 * sizeof(Real));
-      call_gemm('N', 'N', int(n2), int(k), int(k2), Real(1), q2_act.data(), int(n2), u2.data(), int(k2), Real(0),
-                q_new.data() + n1, int(n));
+    q1 = {};
+    if (!rows_q2.empty()) {
+      multiply_origin(rows_q2, n2, q2.data(), n2, q_new.data() + n1, Real(0));
     }
-    if (km > 0) {
-      std::vector<Real> qm_act(n * km);
-      for (size_t r = 0; r < km; ++r)
-        std::memcpy(qm_act.data() + r * n, q_mixed.data() + size_t(col_ref[active[rows_mix[r]]].idx) * n, n * sizeof(Real));
-      call_gemm('N', 'N', int(n), int(k), int(km), Real(1), qm_act.data(), int(n), um.data(), int(km), Real(1),
-                q_new.data(), int(n));
+    q2 = {};
+    if (!rows_mix.empty()) {
+      multiply_origin(rows_mix, n, q_mixed.data(), n, q_new.data(), Real(1));
     }
+    q_mixed = {};
+  } else {
+    q1 = {};
+    q2 = {};
+    q_mixed = {};
   }
 
-  // Copy deflated columns into q_new[:, k..n-1].
-  for (size_t idx = 0; idx < deflated.size(); ++idx) {
-    const auto ref = col_ref[deflated[idx]];
-    Real* dst = q_new.data() + (k + idx) * n;
-    if (ref.kind == 0) std::memcpy(dst, q1.data() + size_t(ref.idx) * n1, n1 * sizeof(Real));
-    else if (ref.kind == 1) std::memcpy(dst + n1, q2.data() + size_t(ref.idx) * n2, n2 * sizeof(Real));
-    else std::memcpy(dst, q_mixed.data() + size_t(ref.idx) * n, n * sizeof(Real));
-  }
-
-  // Final ascending sort across active [0..k) and deflated [k..n).
+  // Final ascending sort in-place via cycle permutation (avoids allocating a second n x n eigenvector matrix).
   std::vector<size_t> final_order(n);
   std::iota(final_order.begin(), final_order.end(), size_t(0));
   std::sort(final_order.begin(), final_order.end(), [&](size_t a, size_t b) { return d_new[a] < d_new[b]; });
-  q.resize(n * n);
-  for (size_t j = 0; j < n; ++j) {
-    d[j] = d_new[final_order[j]];
-    std::memcpy(q.data() + j * n, q_new.data() + final_order[j] * n, n * sizeof(Real));
+  for (size_t j = 0; j < n; ++j) d[j] = d_new[final_order[j]];
+
+  std::vector<uint8_t> visited(n, 0);
+  std::vector<Real> tmp_col(n);
+  for (size_t start = 0; start < n; ++start) {
+    if (visited[start] || final_order[start] == start) {
+      visited[start] = 1;
+      continue;
+    }
+    std::memcpy(tmp_col.data(), q_new.data() + start * n, n * sizeof(Real));
+    size_t cur = start;
+    while (true) {
+      visited[cur] = 1;
+      const size_t next = final_order[cur];
+      if (next == start) {
+        std::memcpy(q_new.data() + cur * n, tmp_col.data(), n * sizeof(Real));
+        break;
+      }
+      std::memcpy(q_new.data() + cur * n, q_new.data() + next * n, n * sizeof(Real));
+      cur = next;
+    }
   }
+  q = std::move(q_new);
   return 0;
 }
 
-// Apply saved Householder panels in reverse order to Z (n x kept, column-major) via compact WY:
-// H_0 H_1 ... H_{nb-1} = I - V * T * V^T, executed with BLAS-3 GEMM.
+// Apply in-place Householder reflectors stored in strictly lower triangle of `a` in reverse panel order to Z (n x kept)
+// via compact WY: H_0 H_1 ... H_{nb-1} = I - V * T * V^T, reusing one panel scratch buffer across all panels.
 template <class Real>
-void apply_householder_panels(const std::vector<HouseholderPanel<Real>>& panels, size_t n, size_t kept,
-                              std::vector<Real>& z) {
-  if (kept == 0 || panels.empty()) return;
-  std::vector<Real> t_mat, w_mat, w2_mat;
+void apply_householder_inplace(const Real* a, size_t lda, const std::vector<Real>& tau_all,
+                               const std::vector<std::pair<size_t, size_t>>& panel_ranges, size_t n, size_t kept,
+                               std::vector<Real>& z) {
+  if (kept == 0 || panel_ranges.empty()) return;
+  std::vector<Real> v_panel, t_mat, w_mat, w2_mat;
 
-  for (size_t pi = panels.size(); pi-- > 0;) {
-    const auto& panel = panels[pi];
-    const size_t k0 = panel.k0, rem = panel.rem, nb = panel.nb;
+  for (size_t pi = panel_ranges.size(); pi-- > 0;) {
+    const size_t k0 = panel_ranges[pi].first;
+    const size_t nb = panel_ranges[pi].second;
+    const size_t rem = n - k0;
     if (nb == 0) continue;
+
+    v_panel.assign(rem * nb, Real(0));
+    for (size_t j = 0; j < nb; ++j) {
+      if (tau_all[k0 + j] == Real(0)) continue;
+      Real* vj = v_panel.data() + j * rem;
+      vj[j + 1] = Real(1);
+      if (j + 2 < rem) {
+        const Real* a_col = a + (k0 + j) * lda + k0;
+        std::memcpy(vj + j + 2, a_col + j + 2, (rem - (j + 2)) * sizeof(Real));
+      }
+    }
 
     t_mat.assign(nb * nb, Real(0));
     for (size_t j = 0; j < nb; ++j) {
-      const Real tau_j = panel.tau[j];
+      const Real tau_j = tau_all[k0 + j];
       if (tau_j == Real(0)) continue;
-      const Real* vj = panel.v.data() + j * rem;
+      const Real* vj = v_panel.data() + j * rem;
       for (size_t p = 0; p < j; ++p) {
-        const Real* vp = panel.v.data() + p * rem;
+        if (tau_all[k0 + p] == Real(0)) continue;
+        const Real* vp = v_panel.data() + p * rem;
         double dot = 0.0;
         for (size_t r = j + 1; r < rem; ++r) dot += double(vp[r]) * double(vj[r]);
         t_mat[p + j * nb] = Real(-double(tau_j) * dot);
@@ -739,11 +1030,11 @@ void apply_householder_panels(const std::vector<HouseholderPanel<Real>>& panels,
     w_mat.resize(nb * kept);
     w2_mat.resize(nb * kept);
     Real* z_sub = z.data() + k0;
-    call_gemm('T', 'N', int(nb), int(kept), int(rem), Real(1), panel.v.data(), int(rem), z_sub, int(n), Real(0),
+    call_gemm('T', 'N', int(nb), int(kept), int(rem), Real(1), v_panel.data(), int(rem), z_sub, int(n), Real(0),
               w_mat.data(), int(nb));
     call_gemm('N', 'N', int(nb), int(kept), int(nb), Real(1), t_mat.data(), int(nb), w_mat.data(), int(nb), Real(0),
               w2_mat.data(), int(nb));
-    call_gemm('N', 'N', int(rem), int(kept), int(nb), Real(-1), panel.v.data(), int(rem), w2_mat.data(), int(nb),
+    call_gemm('N', 'N', int(rem), int(kept), int(nb), Real(-1), v_panel.data(), int(rem), w2_mat.data(), int(nb),
               Real(1), z_sub, int(n));
   }
 }
@@ -755,28 +1046,10 @@ void syev_impl(bool compute_z, bool lower, size_t n, Real* a, size_t lda, Real* 
   if (m_found) *m_found = 0;
   if (n == 0) return;
 
-  std::vector<Real> sym(n * n);
-  for (size_t j = 0; j < n; ++j) {
-    sym[j + j * n] = a[j + j * lda];
-    if (lower) {
-      for (size_t i = j + 1; i < n; ++i) {
-        const Real val = a[i + j * lda];
-        sym[i + j * n] = val;
-        sym[j + i * n] = val;
-      }
-    } else {
-      for (size_t i = 0; i < j; ++i) {
-        const Real val = a[i + j * lda];
-        sym[i + j * n] = val;
-        sym[j + i * n] = val;
-      }
-    }
-  }
-
   std::vector<double> diag, subdiag;
-  std::vector<HouseholderPanel<Real>> panels;
-  tridiagonalize_blocked(sym, n, diag, subdiag, compute_z, panels);
-  sym = {};
+  std::vector<Real> tau_all;
+  std::vector<std::pair<size_t, size_t>> panel_ranges;
+  tridiagonalize_lower_inplace(a, lda, n, lower, diag, subdiag, tau_all, panel_ranges);
 
   if (!compute_z) {
     const int err = tql_tridiag(n, diag.data(), subdiag.data(), false, nullptr, 0);
@@ -811,7 +1084,7 @@ void syev_impl(bool compute_z, bool lower, size_t n, Real* a, size_t lda, Real* 
     z_tri = {};
   }
 
-  apply_householder_panels(panels, n, kept, z_kept);
+  apply_householder_inplace(a, lda, tau_all, panel_ranges, n, kept, z_kept);
 
   for (size_t p = 0; p < kept; ++p) {
     std::memcpy(z_out + p * ldz, z_kept.data() + p * n, n * sizeof(Real));

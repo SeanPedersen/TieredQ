@@ -417,11 +417,13 @@ inline FastScanLookupQuery fast_lookup_query(const FastScanLookupCache& cache,co
   query.correction_weights.assign(output.begin()+m+k,output.begin()+m+2*k);
   query.tables.assign(cache.pairs()*lookup_pair_groups*lookup_table_entries,0);
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
-  if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) {
+  static const bool has_avx512=__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
+  static const bool has_avx2=__builtin_cpu_supports("avx2");
+  if (has_avx512) {
     fast_lookup_tables_avx512(cache,output.data(),query);
     return query;
   }
-  if (__builtin_cpu_supports("avx2")) {
+  if (has_avx2) {
     fast_lookup_tables_avx2(cache,output.data(),query);
     return query;
   }
