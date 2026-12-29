@@ -22,7 +22,8 @@ inline TieredQKernel encoding_kernel(TieredQKernel kernel) {
 #else
   constexpr bool aarch64=false;
 #endif
-  if (kernel==TieredQKernel::automatic) return avx512 ? TieredQKernel::avx512 : avx2 ? TieredQKernel::avx2 : TieredQKernel::scalar;
+  if (kernel==TieredQKernel::automatic) return avx512 ? TieredQKernel::avx512 : avx2 ? TieredQKernel::avx2 :
+                                                 aarch64 ? TieredQKernel::neon : TieredQKernel::scalar;
   if (kernel==TieredQKernel::neon && !aarch64)
     throw std::runtime_error("TieredQ: requested encoder kernel is unavailable");
   if ((kernel==TieredQKernel::avx512 && !avx512) || (kernel==TieredQKernel::avx2 && !avx2))

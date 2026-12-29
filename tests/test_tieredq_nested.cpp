@@ -2,6 +2,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include "portable_normal.h"
 #include "tieredq/tieredq_nested.h"
 #include "tieredq_layout.h"
 #include <algorithm>
@@ -23,7 +24,7 @@ constexpr uint32_t prefix_bits=48,total_bits=192;
 std::vector<float> clustered_rows(size_t count,uint32_t noise_seed) {
   constexpr uint32_t center_seed=5;
   constexpr float decay=4,spread=3;
-  std::mt19937 center_random(center_seed),random(noise_seed); std::normal_distribution<float> normal;
+  std::mt19937 center_random(center_seed),random(noise_seed); PortableNormal normal;
   std::vector<float> centers(centroids*dimensions);
   for (auto& value:centers) value=spread*normal(center_random);
   std::vector<float> data(count*dimensions);

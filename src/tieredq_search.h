@@ -10,6 +10,8 @@
 #include "tieredq_parallel.h"
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 namespace tq::tieredq_detail {
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
@@ -29,11 +31,28 @@ __attribute__((target("avx512f"))) inline size_t above_threshold(const float* sc
   for (;i<n;++i) if (scores[i]>threshold) out[found++]=uint32_t(i);
   return found;
 }
+#elif defined(__aarch64__)
+// Few scores pass once the heap is warm, so whole blocks are rejected with one test.
+inline size_t above_threshold_neon(const float* scores,size_t n,float threshold,uint32_t* out) {
+  constexpr size_t lanes=4,vectors=4,selection_lanes=lanes*vectors;
+  const float32x4_t limit=vdupq_n_f32(threshold);
+  size_t found=0,i=0;
+  for (;i+selection_lanes<=n;i+=selection_lanes) {
+    uint32x4_t any=vdupq_n_u32(0);
+    for (size_t v=0;v<vectors;++v) any=vorrq_u32(any,vcgtq_f32(vld1q_f32(scores+i+v*lanes),limit));
+    if (!vmaxvq_u32(any)) continue;
+    for (size_t j=i;j<i+selection_lanes;++j) { out[found]=uint32_t(j); found+=scores[j]>threshold; }
+  }
+  for (;i<n;++i) if (scores[i]>threshold) out[found++]=uint32_t(i);
+  return found;
+}
 #endif
 inline size_t select_above(const float* scores,size_t n,float threshold,uint32_t* out) {
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
   static const bool has_avx512=__builtin_cpu_supports("avx512f");
   if (has_avx512) return tieredq_detail::above_threshold(scores,n,threshold,out);
+#elif defined(__aarch64__)
+  return above_threshold_neon(scores,n,threshold,out);
 #endif
   size_t found=0;
   for (size_t i=0;i<n;++i) if (scores[i]>threshold) out[found++]=uint32_t(i);

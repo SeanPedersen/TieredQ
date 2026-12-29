@@ -3,6 +3,10 @@
 #include "tieredq_scan_fast_scalar.h"
 #include "tieredq_fast_storage.h"
 #include "tieredq_train_codebook_data.h"
+#include "tieredq_search.h"
+#include "tieredq_sq8.h"
+#include "ivf_graph_select.h"
+#include <limits>
 #include <string>
 #include <algorithm>
 #include <cmath>
@@ -15,6 +19,41 @@
 namespace {
 void require(bool condition,const char* message) {
   if (!condition) throw std::runtime_error(message);
+}
+// SIMD selection returns the positions a plain loop finds: tails, ties with the threshold, infinities, sparse and dense hits.
+void selection_kernels_test() {
+  using namespace tq;
+  constexpr float infinity=std::numeric_limits<float>::infinity();
+  std::mt19937 random(3);
+  for (size_t count:{0u,1u,3u,4u,15u,16u,17u,37u,256u}) {
+    std::vector<float> scores(count);
+    for (auto& score:scores) score=float(random()%101)-50;
+    if (count>2) { scores[0]=infinity; scores[2]=-infinity; }
+    for (float threshold:{-infinity,-51.0f,0.0f,45.0f,50.0f,infinity}) {
+      std::vector<uint32_t> above,at_most;
+      for (size_t i=0;i<count;++i) (scores[i]>threshold ? above : at_most).push_back(uint32_t(i));
+      std::vector<uint32_t> found(count+ivf_graph::select_detail::lanes);
+      const size_t higher=tieredq_detail::select_above(scores.data(),count,threshold,found.data());
+      require(higher==above.size() && std::equal(above.begin(),above.end(),found.begin()),"selection above a threshold differs");
+      const size_t lower=ivf_graph::select_detail::positions_at_most(scores.data(),count,threshold,found.data());
+      require(lower==at_most.size() && std::equal(at_most.begin(),at_most.end(),found.begin()),"selection up to a threshold differs");
+    }
+  }
+}
+// The dispatched SQ8 decoder returns the scalar floats for every code and row tail.
+void sq8_decode_test() {
+  using namespace tq::tieredq_detail;
+  constexpr size_t rows=3;
+  for (size_t d:{1u,15u,16u,37u,256u}) {
+    SQ8Codec codec;
+    std::vector<int8_t> codes(rows*d);
+    for (size_t i=0;i<codes.size();++i) codes[i]=int8_t(uint8_t(i*7));
+    for (size_t j=0;j<d;++j) { codec.scales.push_back(0.01f*float(j+1)); codec.offsets.push_back(std::sin(float(j))); }
+    std::vector<float> decoded(rows*d),expected(rows*d);
+    codec.decode(codes.data(),rows,decoded.data());
+    sq8_decode_scalar(codes.data(),rows,d,codec.scales.data(),codec.offsets.data(),expected.data());
+    require(decoded==expected,"SQ8 decode differs from the scalar decoder");
+  }
 }
 void fast_cache_accounting_test() {
   using namespace tq::tieredq_detail;
@@ -86,6 +125,8 @@ void streaming_search_test(uint32_t code_bits,uint32_t max_scan_bits,bool fast_m
 }
 } // namespace
 void tieredq_search_tests() {
+  selection_kernels_test();
+  sq8_decode_test();
   fast_cache_accounting_test();
   reject_legacy_fast_payloads_test();
   streaming_search_test(48,8,true);

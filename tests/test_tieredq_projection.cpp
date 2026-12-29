@@ -102,17 +102,18 @@ void tieredq_projection_tests() {
     for (size_t col=weights;col<expected.size();++col)
       if (std::fabs(actual_query[col]-expected[col])>reassociation_tolerance*(term_magnitude[col]+1e-30f))
         throw std::runtime_error("folded centroid projection differs");
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
     for (size_t length:{size_t(1),size_t(15),size_t(16),size_t(33),dimensions}) {
       double reference=0,magnitude=0;
       for (size_t i=0;i<length;++i) { reference+=double(query[i])*centers[i]; magnitude+=std::fabs(double(query[i])*centers[i]); }
       auto close=[&](float value) { return std::fabs(value-reference)<=1e-6*(magnitude+1); };
+      if (!close(fast_query_dot(query.data(),centers.data(),length))) throw std::runtime_error("centroid dot product differs");
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
       if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && !close(fast_query_dot_avx2(query.data(),centers.data(),length)))
         throw std::runtime_error("AVX2 centroid dot product differs");
       if (__builtin_cpu_supports("avx512f") && !close(fast_query_dot_avx512(query.data(),centers.data(),length)))
         throw std::runtime_error("AVX512 centroid dot product differs");
-    }
 #endif
+    }
     check_basis_panels(dimensions,weights,basis,sigma,mean,centers,norms,query);
   }
 }

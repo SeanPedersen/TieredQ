@@ -371,6 +371,58 @@ inline void fast_lookup_tables_avx2(const FastScanLookupCache& cache,const float
     }
   }
 }
+#elif defined(__aarch64__)
+// NEON twin: four registers per group. vrnda rounds half away from zero, as round_half_away.
+inline void fast_lookup_tables_neon(const FastScanLookupCache& cache,const float* weights,FastScanLookupQuery& query) {
+  constexpr size_t lanes=4,quarters=lookup_table_entries/lanes;
+  static_assert(lookup_table_entries==16);
+  constexpr uint32_t bytes_of_index=0x04040404u,byte_offsets=0x03020100u;
+  const uint32x4_t codes[quarters]={{0,1,2,3},{4,5,6,7},{8,9,10,11},{12,13,14,15}};
+  float values[lookup_scale_groups*lookup_table_entries];
+  for (size_t section=0,start=0;section<cache.section_ends.size();start=cache.section_ends[section++]) {
+    const size_t count=cache.section_ends[section]-start;
+    float32x4_t peak=vdupq_n_f32(0);
+    for (size_t g=0;g<count;++g) {
+      const auto& group=cache.groups[start+g];
+      const uint32x4_t mask=vdupq_n_u32((1u<<group.bits)-1);
+      float32x4_t value[quarters];
+      for (auto& entry:value) entry=vdupq_n_f32(0);
+      for (uint32_t j=0;j<group.count;++j) {
+        const auto& levels=cache.slot_levels(group.slots[j]);
+        float padded[lookup_table_entries]={};
+        std::copy_n(levels.data(),std::min(levels.size(),lookup_table_entries),padded);
+        const uint8x16x4_t book=vld1q_u8_x4(reinterpret_cast<const uint8_t*>(padded));
+        const float weight=weights[group.slots[j].rank];
+        const int32x4_t shift=vdupq_n_s32(-int32_t(j*group.bits));  // vshl shifts right by negative counts
+        for (size_t h=0;h<quarters;++h) {
+          const uint32x4_t index=vandq_u32(vshlq_u32(codes[h],shift),mask);
+          const uint32x4_t bytes=vaddq_u32(vmulq_n_u32(index,bytes_of_index),vdupq_n_u32(byte_offsets));
+          const float32x4_t level=vreinterpretq_f32_u8(vqtbl4q_u8(book,vreinterpretq_u8_u32(bytes)));
+          value[h]=vaddq_f32(value[h],vmulq_n_f32(level,weight));
+        }
+      }
+      for (size_t h=0;h<quarters;++h) {
+        // x - x is zero exactly for finite x.
+        if (!vminvq_u32(vceqzq_f32(vsubq_f32(value[h],value[h])))) throw std::runtime_error("TieredQ: nonfinite fast scan table");
+        vst1q_f32(values+g*lookup_table_entries+h*lanes,value[h]);
+        peak=vmaxq_f32(peak,vabsq_f32(value[h]));
+      }
+    }
+    const float largest=vmaxvq_f32(peak);
+    const float scale=largest>0 ? std::max(largest/lookup_quant_max,std::numeric_limits<float>::min()) : 1;
+    query.scales.push_back(scale);
+    const float32x4_t divisor=vdupq_n_f32(scale),low=vdupq_n_f32(-float(lookup_quant_max)),high=vdupq_n_f32(float(lookup_quant_max));
+    for (size_t g=0;g<count;++g) {
+      int16x4_t words[quarters];
+      for (size_t h=0;h<quarters;++h) {
+        const float32x4_t rounded=vrndaq_f32(vdivq_f32(vld1q_f32(values+g*lookup_table_entries+h*lanes),divisor));
+        words[h]=vmovn_s32(vcvtq_s32_f32(vminq_f32(vmaxq_f32(rounded,low),high)));
+      }
+      vst1q_s8(query.tables.data()+(start+g)*lookup_table_entries,
+               vcombine_s8(vmovn_s16(vcombine_s16(words[0],words[1])),vmovn_s16(vcombine_s16(words[2],words[3]))));
+    }
+  }
+}
 #endif
 inline void fast_lookup_tables_scalar(const FastScanLookupCache& cache,const float* output,FastScanLookupQuery& query) {
   std::array<float,lookup_scale_groups*lookup_table_entries> values;
@@ -423,6 +475,9 @@ inline FastScanLookupQuery fast_lookup_query(const FastScanLookupCache& cache,co
     fast_lookup_tables_avx2(cache,output.data(),query);
     return query;
   }
+#elif defined(__aarch64__)
+  fast_lookup_tables_neon(cache,output.data(),query);
+  return query;
 #endif
   fast_lookup_tables_scalar(cache,output.data(),query);
   return query;

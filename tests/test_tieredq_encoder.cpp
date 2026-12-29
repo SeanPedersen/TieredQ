@@ -47,6 +47,25 @@ void matrix_references() {
       [](auto... args) { half_matrix(args...); });
 }
 
+// Every FP64 kernel returns the scalar product's bits, for plain dots and centroid distances.
+template<bool centroid> void ordered_matrix_reference() {
+  constexpr size_t depth=67,columns=65;
+  std::mt19937 rng(913); std::normal_distribution<float> normal;
+  TieredQPanels panels; panels.depth=depth; panels.columns=columns;
+  panels.data.resize(depth*panels.padded_columns());
+  for (auto& value:panels.data) value=normal(rng);
+  for (size_t count:{size_t(1),size_t(4),size_t(7)}) {
+    std::vector<double> input(count*depth); for (auto& value:input) value=normal(rng);
+    std::vector<double> expected(count*panels.padded_columns()),output(expected.size());
+    ordered_matrix_scalar<centroid>(input.data(),count,panels,expected.data());
+    for (auto kernel:{TieredQKernel::automatic,TieredQKernel::avx2,TieredQKernel::avx512,TieredQKernel::neon}) {
+      if (!TieredQ::kernel_available(kernel)) continue;
+      ordered_matrix<centroid>(input.data(),count,panels,output.data(),kernel);
+      require(output==expected,"ordered matrix differs from the scalar product");
+    }
+  }
+}
+
 void centroid_ties_and_correction() {
   constexpr size_t dimensions=3,width=2,clusters=3,code_bytes=1;
   const std::vector<float> centers{1,0,0, 1,0,0, -1,0,0},mean(width,0),sigma(width,1);
@@ -107,5 +126,7 @@ void overflowing_centroid_dot() {
 }
 
 void tieredq_encoder_tests() {
-  matrix_references(); centroid_ties_and_correction(); overflowing_centroid_dot();
+  matrix_references();
+  ordered_matrix_reference<false>();
+  ordered_matrix_reference<true>(); centroid_ties_and_correction(); overflowing_centroid_dot();
 }

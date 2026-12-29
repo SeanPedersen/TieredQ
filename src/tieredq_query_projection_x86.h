@@ -9,6 +9,8 @@
 #include <cmath>
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 #include <stdexcept>
 #include <vector>
@@ -83,6 +85,18 @@ inline float fast_query_dot_avx512(const float* a,const float* b,size_t n) {
   }
   return _mm512_reduce_add_ps(_mm512_add_ps(low,high));
 }
+#elif defined(__aarch64__)
+inline float fast_query_dot_neon(const float* a,const float* b,size_t n) {
+  constexpr size_t lanes=4,chains=4;  // the chains hide the latency of the fused additions
+  float32x4_t sums[chains];
+  for (auto& chain:sums) chain=vdupq_n_f32(0);
+  size_t i=0;
+  for (;i+chains*lanes<=n;i+=chains*lanes) for (size_t c=0;c<chains;++c)
+    sums[c]=vfmaq_f32(sums[c],vld1q_f32(a+i+c*lanes),vld1q_f32(b+i+c*lanes));
+  float sum=vaddvq_f32(vaddq_f32(vaddq_f32(sums[0],sums[1]),vaddq_f32(sums[2],sums[3])));
+  for (;i<n;++i) sum+=a[i]*b[i];
+  return sum;
+}
 #endif
 inline float fast_query_dot(const float* a,const float* b,size_t n) {
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
@@ -90,6 +104,8 @@ inline float fast_query_dot(const float* a,const float* b,size_t n) {
   static const bool has_avx2_fma=__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
   if (has_avx512) return fast_query_dot_avx512(a,b,n);
   if (has_avx2_fma) return fast_query_dot_avx2(a,b,n);
+#elif defined(__aarch64__)
+  return fast_query_dot_neon(a,b,n);
 #endif
   float sum=0;
   for (size_t i=0;i<n;++i) sum+=a[i]*b[i];

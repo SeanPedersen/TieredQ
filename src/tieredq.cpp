@@ -857,7 +857,7 @@ void TieredQ::encode_rows(const float* rows,size_t count,uint8_t* out,float* cor
   const tieredq_detail::EncodingModel model{d,centroids_,mean_,sigma_,levels_,tiers_,config_.scale_search_stride};
   const auto& encoder=encoder_->get([&] { return build_encoder(); });
   const size_t fused_stride=encoder.fused_panels.padded_columns(),pstride=encoder.projection_stride();
-  const TieredQKernel kernel=kernel_available(TieredQKernel::neon) ? TieredQKernel::neon : TieredQKernel::automatic;
+  constexpr TieredQKernel kernel=TieredQKernel::automatic;
   tieredq_detail::StageProfile profile("tieredq_encode_worker_seconds");
 
   constexpr size_t worker_block_rows=64;
@@ -1136,12 +1136,16 @@ void TieredQ::score(const uint8_t* payload,size_t count,const TieredQQuery& q,fl
   if (q.lut.size()!=expected) bad("query LUT size mismatch");
   if (!q.scan_groups.empty() && !tieredq_detail::scan_groups_match(tiers_,q))
     bad("query scan group mismatch");
-  if (kernel==TieredQKernel::automatic) kernel=kernel_available(TieredQKernel::avx512) ? TieredQKernel::avx512 : kernel_available(TieredQKernel::avx2) ? TieredQKernel::avx2 : TieredQKernel::scalar;
+  if (kernel==TieredQKernel::automatic) kernel=kernel_available(TieredQKernel::avx512) ? TieredQKernel::avx512 : kernel_available(TieredQKernel::avx2) ? TieredQKernel::avx2 : kernel_available(TieredQKernel::neon) ? TieredQKernel::neon : TieredQKernel::scalar;
   if (!kernel_available(kernel)) bad("requested scoring kernel is unavailable");
   if (has_three_byte_codes(tiers_)) kernel=TieredQKernel::scalar;
   if (!count) return;
   const size_t stride=bytes_per_vector();
   size_t begin=0;
+#ifdef TQ_NEON
+  if (kernel==TieredQKernel::neon)
+    begin=tieredq_detail::scan_neon_rows(payload,count,stride,tiers_,q,layout,config_.num_centroids,scores);
+#endif
 #ifdef TQ_X86
   if (kernel==TieredQKernel::avx512) {
     begin=scan16<false,4>(payload,count,stride,code_bytes(),tiers_,q,layout,config_.num_centroids,scores);

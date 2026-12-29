@@ -281,6 +281,20 @@ void quantized_weights_neon(const float* z, const float* step, size_t dims, floa
   for (; d < dims; ++d) out[d] = int8_t(std::lrintf(z[d] * step[d] * inv_scale));
 }
 
+float msb_offset_neon(const float* z, const float* lo, const float* step) {
+  constexpr size_t lanes = 4, chains = 4;
+  static_assert(plane_dims % (lanes * chains) == 0);
+  float32x4_t sums[chains];
+  for (auto& chain : sums) chain = vdupq_n_f32(0);
+  for (size_t d = 0; d < plane_dims; d += lanes * chains)
+    for (size_t c = 0; c < chains; ++c) {
+      const size_t at = d + c * lanes;
+      const float32x4_t center = vfmaq_n_f32(vld1q_f32(lo + at), vld1q_f32(step + at), msb_center);
+      sums[c] = vfmaq_f32(sums[c], vld1q_f32(z + at), center);
+    }
+  return vaddvq_f32(vaddq_f32(vaddq_f32(sums[0], sums[1]), vaddq_f32(sums[2], sums[3])));
+}
+
 void prepare_sq8_neon(const float* query, const float* sq8_lo, const float* sq8_step, size_t dims, float* centered,
                       int16_t* sq8_w, float& sq8_w_scale, float& query_norm2) {
   const float32x4_t v128 = vdupq_n_f32(128.0f);
@@ -343,6 +357,8 @@ void quantized_weights(const float* z, const float* step, size_t dims, float sca
 float msb_offset(const float* z, const float* lo, const float* step) {
 #ifdef TQ_IVFG_ENG_X86
   if (eng_has_avx2_fma()) return msb_offset_avx2(z, lo, step);
+#elif defined(TQ_IVFG_ENG_NEON)
+  return msb_offset_neon(z, lo, step);
 #endif
   float offset = 0;
   for (size_t d = 0; d < plane_dims; ++d) offset += z[d] * (lo[d] + msb_center * step[d]);

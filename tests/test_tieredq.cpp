@@ -111,7 +111,7 @@ void exercise(unsigned d,unsigned bits,bool rotate,const std::string& prefix) {
   const auto ref=reference(codec,prefix+".codec",codes,q.data(),n);
   check_corrections(codec,prefix+".codec",codes,docs.data(),n);
   for(size_t i=0;i<n;++i) check(std::fabs(ref[i]-scalar[i])<=2e-5f*(1+std::fabs(ref[i])),"scorer differs from coordinate dot");
-  for(auto kernel:{TieredQKernel::automatic,TieredQKernel::avx2,TieredQKernel::avx512}) {
+  for(auto kernel:{TieredQKernel::automatic,TieredQKernel::avx2,TieredQKernel::avx512,TieredQKernel::neon}) {
     if(!TieredQ::kernel_available(kernel)) { rejects([&] { codec.score(codes.data(),n,lut,simd.data(),kernel); }); continue; }
     codec.score(codes.data(),n,lut,simd.data(),kernel); check(simd==scalar,"SIMD scores differ from scalar");
   }
