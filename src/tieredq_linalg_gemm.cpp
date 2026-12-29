@@ -1,7 +1,7 @@
 // Cache-blocked SIMD BLAS-3 (sgemm, dgemm, ssyrk, dsyrk) + direct SIMD GEMV fast paths.
-// Follows the BLIS 5-loop structure (L3/L2/L1 blocking with 64-byte aligned packed micro-panels), AVX2 8x8 transpose
-// packing, 4x-unrolled 16x6 FP32 / 8x6 FP64 AVX2+FMA micro-kernels (12 YMM accumulators, zero spills), 32x6 FP32 /
-// 16x6 FP64 AVX-512 micro-kernels, NEON on AArch64, and portable scalar fallback.
+// Follows the BLIS 5-loop structure (L3/L2/L1 blocking with 64-byte aligned packed micro-panels), SIMD transpose
+// packing, 4x-unrolled micro-kernels with zero vector spills (32x6 FP32 / 16x6 FP64 AVX-512, 16x6 FP32 / 8x6 FP64
+// AVX2+FMA, 8x8 FP32 / 8x4 FP64 NEON on AArch64), and portable scalar fallback.
 #include "tieredq_linalg_native.h"
 #include "tieredq_parallel.h"
 #include <algorithm>
@@ -59,7 +59,8 @@ class AlignedScratch {
 
 #ifdef TQ_LINALG_X86
 inline bool has_avx512f() {
-  static const bool supported = __builtin_cpu_supports("avx512f");
+  static const bool supported =
+      __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
   return supported;
 }
 inline bool has_avx2_fma() {
@@ -272,6 +273,140 @@ __attribute__((target("avx2,fma"))) void pack_a_sq8_f32_mr16_avx2(size_t mc, siz
         for (size_t i = 0; i < mr; ++i) out[i] = float(src[i * lda]) * sc + off;
         for (size_t i = mr; i < 16; ++i) out[i] = 0.0f;
         out += 16;
+      }
+    }
+  }
+}
+
+// Fast AVX-512 packer for FP32 op(A) with MR=32 (uses 8x8 AVX2 transpose when ta == true).
+__attribute__((target("avx512f,avx2"))) void pack_a_f32_mr32_avx512(bool ta, size_t mc, size_t kc, const float* a,
+                                                                    size_t lda, size_t row0, size_t k0, float* out) {
+  for (size_t ir = 0; ir < mc; ir += 32) {
+    const size_t mr = std::min<size_t>(32, mc - ir);
+    if (!ta) {
+      if (mr == 32) {
+        for (size_t p = 0; p < kc; ++p) {
+          const float* src = a + (row0 + ir) + (k0 + p) * lda;
+          _mm512_store_ps(out, _mm512_loadu_ps(src));
+          _mm512_store_ps(out + 16, _mm512_loadu_ps(src + 16));
+          out += 32;
+        }
+      } else {
+        for (size_t p = 0; p < kc; ++p) {
+          const float* src = a + (row0 + ir) + (k0 + p) * lda;
+          for (size_t i = 0; i < mr; ++i) out[i] = src[i];
+          for (size_t i = mr; i < 32; ++i) out[i] = 0.0f;
+          out += 32;
+        }
+      }
+    } else if (mr == 32) {
+      size_t p = 0;
+      for (; p + 8 <= kc; p += 8) {
+        const float* s0 = a + (k0 + p) + (row0 + ir) * lda;
+        transpose8x8_ps_avx2(s0 + 0 * lda, lda, out + 0, 32);
+        transpose8x8_ps_avx2(s0 + 8 * lda, lda, out + 8, 32);
+        transpose8x8_ps_avx2(s0 + 16 * lda, lda, out + 16, 32);
+        transpose8x8_ps_avx2(s0 + 24 * lda, lda, out + 24, 32);
+        out += 8 * 32;
+      }
+      for (; p < kc; ++p) {
+        const float* src = a + (k0 + p) + (row0 + ir) * lda;
+        for (size_t i = 0; i < 32; ++i) out[i] = src[i * lda];
+        out += 32;
+      }
+    } else {
+      for (size_t p = 0; p < kc; ++p) {
+        const float* src = a + (k0 + p) + (row0 + ir) * lda;
+        for (size_t i = 0; i < mr; ++i) out[i] = src[i * lda];
+        for (size_t i = mr; i < 32; ++i) out[i] = 0.0f;
+        out += 32;
+      }
+    }
+  }
+}
+
+// Fast AVX-512 packer for FP64 op(A) with MR=16 (uses 4x4 AVX2 transpose when ta == true).
+__attribute__((target("avx512f,avx2"))) void pack_a_f64_mr16_avx512(bool ta, size_t mc, size_t kc, const double* a,
+                                                                    size_t lda, size_t row0, size_t k0, double* out) {
+  for (size_t ir = 0; ir < mc; ir += 16) {
+    const size_t mr = std::min<size_t>(16, mc - ir);
+    if (!ta) {
+      if (mr == 16) {
+        for (size_t p = 0; p < kc; ++p) {
+          const double* src = a + (row0 + ir) + (k0 + p) * lda;
+          _mm512_store_pd(out, _mm512_loadu_pd(src));
+          _mm512_store_pd(out + 8, _mm512_loadu_pd(src + 8));
+          out += 16;
+        }
+      } else {
+        for (size_t p = 0; p < kc; ++p) {
+          const double* src = a + (row0 + ir) + (k0 + p) * lda;
+          for (size_t i = 0; i < mr; ++i) out[i] = src[i];
+          for (size_t i = mr; i < 16; ++i) out[i] = 0.0;
+          out += 16;
+        }
+      }
+    } else if (mr == 16) {
+      size_t p = 0;
+      for (; p + 4 <= kc; p += 4) {
+        const double* s0 = a + (k0 + p) + (row0 + ir) * lda;
+        transpose4x4_pd_avx2(s0 + 0 * lda, lda, out + 0, 16);
+        transpose4x4_pd_avx2(s0 + 4 * lda, lda, out + 4, 16);
+        transpose4x4_pd_avx2(s0 + 8 * lda, lda, out + 8, 16);
+        transpose4x4_pd_avx2(s0 + 12 * lda, lda, out + 12, 16);
+        out += 4 * 16;
+      }
+      for (; p < kc; ++p) {
+        const double* src = a + (k0 + p) + (row0 + ir) * lda;
+        for (size_t i = 0; i < 16; ++i) out[i] = src[i * lda];
+        out += 16;
+      }
+    } else {
+      for (size_t p = 0; p < kc; ++p) {
+        const double* src = a + (k0 + p) + (row0 + ir) * lda;
+        for (size_t i = 0; i < mr; ++i) out[i] = src[i * lda];
+        for (size_t i = mr; i < 16; ++i) out[i] = 0.0;
+        out += 16;
+      }
+    }
+  }
+}
+
+// On-the-fly SQ8 (int8 -> float32) AVX-512 packer for row-major A with MR=32.
+__attribute__((target("avx512f,avx2,fma"))) void pack_a_sq8_f32_mr32_avx512(size_t mc, size_t kc, const int8_t* codes,
+                                                                            size_t lda, const float* scales,
+                                                                            const float* offsets, size_t row0,
+                                                                            size_t k0, float* out) {
+  for (size_t ir = 0; ir < mc; ir += 32) {
+    const size_t mr = std::min<size_t>(32, mc - ir);
+    if (mr == 32) {
+      size_t p = 0;
+      for (; p + 8 <= kc; p += 8) {
+        const __m256 sc = _mm256_loadu_ps(scales + k0 + p);
+        const __m256 off = _mm256_loadu_ps(offsets + k0 + p);
+        for (size_t blk = 0; blk < 32; blk += 8) {
+          const int8_t* sb = codes + (k0 + p) + (row0 + ir + blk) * lda;
+          transpose8x8_regs_avx2(decode_sq8_8_avx2(sb + 0 * lda, sc, off), decode_sq8_8_avx2(sb + 1 * lda, sc, off),
+                                 decode_sq8_8_avx2(sb + 2 * lda, sc, off), decode_sq8_8_avx2(sb + 3 * lda, sc, off),
+                                 decode_sq8_8_avx2(sb + 4 * lda, sc, off), decode_sq8_8_avx2(sb + 5 * lda, sc, off),
+                                 decode_sq8_8_avx2(sb + 6 * lda, sc, off), decode_sq8_8_avx2(sb + 7 * lda, sc, off),
+                                 out + blk, 32);
+        }
+        out += 8 * 32;
+      }
+      for (; p < kc; ++p) {
+        const float sc = scales[k0 + p], off = offsets[k0 + p];
+        const int8_t* src = codes + (k0 + p) + (row0 + ir) * lda;
+        for (size_t i = 0; i < 32; ++i) out[i] = float(src[i * lda]) * sc + off;
+        out += 32;
+      }
+    } else {
+      for (size_t p = 0; p < kc; ++p) {
+        const float sc = scales[k0 + p], off = offsets[k0 + p];
+        const int8_t* src = codes + (k0 + p) + (row0 + ir) * lda;
+        for (size_t i = 0; i < mr; ++i) out[i] = float(src[i * lda]) * sc + off;
+        for (size_t i = mr; i < 32; ++i) out[i] = 0.0f;
+        out += 32;
       }
     }
   }
@@ -877,10 +1012,393 @@ void sgemm_ukernel_16x6_avx2(size_t kc, float alpha, const float* __restrict ap,
   else sgemm_ukernel_16x6_avx2_mode<2>(kc, alpha, ap, bp, beta, c, ldc, mr, nr);
 }
 
-// 32 x 6 FP32 AVX-512 micro-kernel (12 ZMM accumulators).
-__attribute__((target("avx512f"))) void sgemm_ukernel_32x6_avx512(size_t kc, float alpha, const float* __restrict ap,
-                                                                  const float* __restrict bp, float beta,
-                                                                  float* __restrict c, size_t ldc, size_t mr, size_t nr) {
+__attribute__((target("avx512f,avx2,fma"))) void sgemv_trans_range_avx512(size_t begin, size_t end, size_t k,
+                                                                          float alpha, const float* a, size_t lda,
+                                                                          const float* b, float beta, float* c) {
+  size_t i = begin;
+  for (; i + 4 <= end; i += 4) {
+    const float* a0 = a + (i + 0) * lda;
+    const float* a1 = a + (i + 1) * lda;
+    const float* a2 = a + (i + 2) * lda;
+    const float* a3 = a + (i + 3) * lda;
+    __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
+    __m512 s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
+    size_t p = 0;
+    for (; p + 16 <= k; p += 16) {
+      const __m512 bv = _mm512_loadu_ps(b + p);
+      s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a0 + p), bv, s0);
+      s1 = _mm512_fmadd_ps(_mm512_loadu_ps(a1 + p), bv, s1);
+      s2 = _mm512_fmadd_ps(_mm512_loadu_ps(a2 + p), bv, s2);
+      s3 = _mm512_fmadd_ps(_mm512_loadu_ps(a3 + p), bv, s3);
+    }
+    float r0 = _mm512_reduce_add_ps(s0), r1 = _mm512_reduce_add_ps(s1);
+    float r2 = _mm512_reduce_add_ps(s2), r3 = _mm512_reduce_add_ps(s3);
+    for (; p < k; ++p) {
+      const float bv = b[p];
+      r0 += a0[p] * bv; r1 += a1[p] * bv; r2 += a2[p] * bv; r3 += a3[p] * bv;
+    }
+    if (beta == 0.0f) {
+      c[i + 0] = alpha * r0; c[i + 1] = alpha * r1; c[i + 2] = alpha * r2; c[i + 3] = alpha * r3;
+    } else {
+      c[i + 0] = alpha * r0 + beta * c[i + 0]; c[i + 1] = alpha * r1 + beta * c[i + 1];
+      c[i + 2] = alpha * r2 + beta * c[i + 2]; c[i + 3] = alpha * r3 + beta * c[i + 3];
+    }
+  }
+  for (; i < end; ++i) {
+    const float* ai = a + i * lda;
+    __m512 s0 = _mm512_setzero_ps();
+    size_t p = 0;
+    for (; p + 16 <= k; p += 16) s0 = _mm512_fmadd_ps(_mm512_loadu_ps(ai + p), _mm512_loadu_ps(b + p), s0);
+    float r = _mm512_reduce_add_ps(s0);
+    for (; p < k; ++p) r += ai[p] * b[p];
+    c[i] = beta == 0.0f ? alpha * r : alpha * r + beta * c[i];
+  }
+}
+
+__attribute__((target("avx512f,avx2,fma"))) void sgemv_notrans_avx512(size_t m, size_t k, float alpha, const float* a,
+                                                                      size_t lda, const float* b, size_t incb,
+                                                                      float beta, float* c) {
+  if (beta == 0.0f) {
+    std::memset(c, 0, m * sizeof(float));
+  } else if (beta != 1.0f) {
+    for (size_t i = 0; i < m; ++i) c[i] *= beta;
+  }
+  size_t p = 0;
+  for (; p + 4 <= k; p += 4) {
+    const float s0 = alpha * b[(p + 0) * incb], s1 = alpha * b[(p + 1) * incb];
+    const float s2 = alpha * b[(p + 2) * incb], s3 = alpha * b[(p + 3) * incb];
+    const __m512 b0 = _mm512_set1_ps(s0), b1 = _mm512_set1_ps(s1);
+    const __m512 b2 = _mm512_set1_ps(s2), b3 = _mm512_set1_ps(s3);
+    const float* a0 = a + (p + 0) * lda;
+    const float* a1 = a + (p + 1) * lda;
+    const float* a2 = a + (p + 2) * lda;
+    const float* a3 = a + (p + 3) * lda;
+    size_t i = 0;
+    for (; i + 16 <= m; i += 16) {
+      __m512 acc = _mm512_loadu_ps(c + i);
+      acc = _mm512_fmadd_ps(_mm512_loadu_ps(a0 + i), b0, acc);
+      acc = _mm512_fmadd_ps(_mm512_loadu_ps(a1 + i), b1, acc);
+      acc = _mm512_fmadd_ps(_mm512_loadu_ps(a2 + i), b2, acc);
+      acc = _mm512_fmadd_ps(_mm512_loadu_ps(a3 + i), b3, acc);
+      _mm512_storeu_ps(c + i, acc);
+    }
+    for (; i < m; ++i) c[i] += a0[i] * s0 + a1[i] * s1 + a2[i] * s2 + a3[i] * s3;
+  }
+  for (; p < k; ++p) {
+    const float sp = alpha * b[p * incb];
+    const __m512 bv = _mm512_set1_ps(sp);
+    const float* ap = a + p * lda;
+    size_t i = 0;
+    for (; i + 16 <= m; i += 16)
+      _mm512_storeu_ps(c + i, _mm512_fmadd_ps(_mm512_loadu_ps(ap + i), bv, _mm512_loadu_ps(c + i)));
+    for (; i < m; ++i) c[i] += ap[i] * sp;
+  }
+}
+
+void sgemv_avx512(bool ta, size_t m, size_t k, float alpha, const float* a, size_t lda, const float* b, size_t incb,
+                  float beta, float* c) {
+  if (ta && incb == 1) {
+    if (!in_parallel() && m * k >= 262144 && m >= 32) {
+      parallel_for_chunks(m, [&](size_t b0, size_t b1, size_t) {
+        sgemv_trans_range_avx512(b0, b1, k, alpha, a, lda, b, beta, c);
+      });
+    } else {
+      sgemv_trans_range_avx512(0, m, k, alpha, a, lda, b, beta, c);
+    }
+    return;
+  }
+  if (!ta) {
+    sgemv_notrans_avx512(m, k, alpha, a, lda, b, incb, beta, c);
+    return;
+  }
+  std::vector<float> b_contig(k);
+  for (size_t p = 0; p < k; ++p) b_contig[p] = b[p * incb];
+  sgemv_avx512(true, m, k, alpha, a, lda, b_contig.data(), 1, beta, c);
+}
+
+__attribute__((target("avx512f,avx2,fma"))) void dgemv_trans_range_avx512(size_t begin, size_t end, size_t k,
+                                                                          double alpha, const double* a, size_t lda,
+                                                                          const double* b, double beta, double* c) {
+  size_t i = begin;
+  for (; i + 4 <= end; i += 4) {
+    const double* a0 = a + (i + 0) * lda;
+    const double* a1 = a + (i + 1) * lda;
+    const double* a2 = a + (i + 2) * lda;
+    const double* a3 = a + (i + 3) * lda;
+    __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
+    __m512d s2 = _mm512_setzero_pd(), s3 = _mm512_setzero_pd();
+    size_t p = 0;
+    for (; p + 8 <= k; p += 8) {
+      const __m512d bv = _mm512_loadu_pd(b + p);
+      s0 = _mm512_fmadd_pd(_mm512_loadu_pd(a0 + p), bv, s0);
+      s1 = _mm512_fmadd_pd(_mm512_loadu_pd(a1 + p), bv, s1);
+      s2 = _mm512_fmadd_pd(_mm512_loadu_pd(a2 + p), bv, s2);
+      s3 = _mm512_fmadd_pd(_mm512_loadu_pd(a3 + p), bv, s3);
+    }
+    double r0 = _mm512_reduce_add_pd(s0), r1 = _mm512_reduce_add_pd(s1);
+    double r2 = _mm512_reduce_add_pd(s2), r3 = _mm512_reduce_add_pd(s3);
+    for (; p < k; ++p) {
+      const double bv = b[p];
+      r0 += a0[p] * bv; r1 += a1[p] * bv; r2 += a2[p] * bv; r3 += a3[p] * bv;
+    }
+    if (beta == 0.0) {
+      c[i + 0] = alpha * r0; c[i + 1] = alpha * r1; c[i + 2] = alpha * r2; c[i + 3] = alpha * r3;
+    } else {
+      c[i + 0] = alpha * r0 + beta * c[i + 0]; c[i + 1] = alpha * r1 + beta * c[i + 1];
+      c[i + 2] = alpha * r2 + beta * c[i + 2]; c[i + 3] = alpha * r3 + beta * c[i + 3];
+    }
+  }
+  for (; i < end; ++i) {
+    const double* ai = a + i * lda;
+    __m512d s0 = _mm512_setzero_pd();
+    size_t p = 0;
+    for (; p + 8 <= k; p += 8) s0 = _mm512_fmadd_pd(_mm512_loadu_pd(ai + p), _mm512_loadu_pd(b + p), s0);
+    double r = _mm512_reduce_add_pd(s0);
+    for (; p < k; ++p) r += ai[p] * b[p];
+    c[i] = beta == 0.0 ? alpha * r : alpha * r + beta * c[i];
+  }
+}
+
+__attribute__((target("avx512f,avx2,fma"))) void dgemv_notrans_avx512(size_t m, size_t k, double alpha, const double* a,
+                                                                      size_t lda, const double* b, size_t incb,
+                                                                      double beta, double* c) {
+  if (beta == 0.0) {
+    std::memset(c, 0, m * sizeof(double));
+  } else if (beta != 1.0) {
+    for (size_t i = 0; i < m; ++i) c[i] *= beta;
+  }
+  size_t p = 0;
+  for (; p + 4 <= k; p += 4) {
+    const double s0 = alpha * b[(p + 0) * incb], s1 = alpha * b[(p + 1) * incb];
+    const double s2 = alpha * b[(p + 2) * incb], s3 = alpha * b[(p + 3) * incb];
+    const __m512d b0 = _mm512_set1_pd(s0), b1 = _mm512_set1_pd(s1);
+    const __m512d b2 = _mm512_set1_pd(s2), b3 = _mm512_set1_pd(s3);
+    const double* a0 = a + (p + 0) * lda;
+    const double* a1 = a + (p + 1) * lda;
+    const double* a2 = a + (p + 2) * lda;
+    const double* a3 = a + (p + 3) * lda;
+    size_t i = 0;
+    for (; i + 8 <= m; i += 8) {
+      __m512d acc = _mm512_loadu_pd(c + i);
+      acc = _mm512_fmadd_pd(_mm512_loadu_pd(a0 + i), b0, acc);
+      acc = _mm512_fmadd_pd(_mm512_loadu_pd(a1 + i), b1, acc);
+      acc = _mm512_fmadd_pd(_mm512_loadu_pd(a2 + i), b2, acc);
+      acc = _mm512_fmadd_pd(_mm512_loadu_pd(a3 + i), b3, acc);
+      _mm512_storeu_pd(c + i, acc);
+    }
+    for (; i < m; ++i) c[i] += a0[i] * s0 + a1[i] * s1 + a2[i] * s2 + a3[i] * s3;
+  }
+  for (; p < k; ++p) {
+    const double sp = alpha * b[p * incb];
+    const __m512d bv = _mm512_set1_pd(sp);
+    const double* ap = a + p * lda;
+    size_t i = 0;
+    for (; i + 8 <= m; i += 8)
+      _mm512_storeu_pd(c + i, _mm512_fmadd_pd(_mm512_loadu_pd(ap + i), bv, _mm512_loadu_pd(c + i)));
+    for (; i < m; ++i) c[i] += ap[i] * sp;
+  }
+}
+
+void dgemv_avx512(bool ta, size_t m, size_t k, double alpha, const double* a, size_t lda, const double* b, size_t incb,
+                  double beta, double* c) {
+  if (ta && incb == 1) {
+    if (!in_parallel() && m * k >= 131072 && m >= 32) {
+      parallel_for_chunks(m, [&](size_t b0, size_t b1, size_t) {
+        dgemv_trans_range_avx512(b0, b1, k, alpha, a, lda, b, beta, c);
+      });
+    } else {
+      dgemv_trans_range_avx512(0, m, k, alpha, a, lda, b, beta, c);
+    }
+    return;
+  }
+  if (!ta) {
+    dgemv_notrans_avx512(m, k, alpha, a, lda, b, incb, beta, c);
+    return;
+  }
+  std::vector<double> b_contig(k);
+  for (size_t p = 0; p < k; ++p) b_contig[p] = b[p * incb];
+  dgemv_avx512(true, m, k, alpha, a, lda, b_contig.data(), 1, beta, c);
+}
+
+// Direct TN AVX-512 small-N kernel (2 <= BN <= 6): 16 FP32 lanes per FMA, zero packing.
+template <size_t BM, size_t BN>
+__attribute__((target("avx512f,avx2,fma"))) void sgemm_tn_small_n_range_avx512(size_t begin, size_t end, size_t k,
+                                                                               float alpha, const float* a, size_t lda,
+                                                                               const float* b, size_t ldb, float beta,
+                                                                               float* c, size_t ldc) {
+  const float* bp[BN];
+  for (size_t j = 0; j < BN; ++j) bp[j] = b + j * ldb;
+
+  size_t i = begin;
+  for (; i + BM <= end; i += BM) {
+    const float* ap[BM];
+    for (size_t r = 0; r < BM; ++r) ap[r] = a + (i + r) * lda;
+    __m512 acc[BM][BN];
+    for (size_t r = 0; r < BM; ++r)
+      for (size_t j = 0; j < BN; ++j) acc[r][j] = _mm512_setzero_ps();
+
+    size_t p = 0;
+    for (; p + 16 <= k; p += 16) {
+      __m512 bv[BN];
+      for (size_t j = 0; j < BN; ++j) bv[j] = _mm512_loadu_ps(bp[j] + p);
+      for (size_t r = 0; r < BM; ++r) {
+        const __m512 av = _mm512_loadu_ps(ap[r] + p);
+        for (size_t j = 0; j < BN; ++j) acc[r][j] = _mm512_fmadd_ps(av, bv[j], acc[r][j]);
+      }
+    }
+    float res[BM][BN];
+    for (size_t r = 0; r < BM; ++r)
+      for (size_t j = 0; j < BN; ++j) res[r][j] = _mm512_reduce_add_ps(acc[r][j]);
+    for (; p < k; ++p) {
+      for (size_t r = 0; r < BM; ++r) {
+        const float av = ap[r][p];
+        for (size_t j = 0; j < BN; ++j) res[r][j] += av * bp[j][p];
+      }
+    }
+    for (size_t j = 0; j < BN; ++j) {
+      float* col = c + j * ldc + i;
+      if (beta == 0.0f) {
+        for (size_t r = 0; r < BM; ++r) col[r] = alpha * res[r][j];
+      } else if (beta == 1.0f) {
+        for (size_t r = 0; r < BM; ++r) col[r] += alpha * res[r][j];
+      } else {
+        for (size_t r = 0; r < BM; ++r) col[r] = beta * col[r] + alpha * res[r][j];
+      }
+    }
+  }
+  for (; i < end; ++i) {
+    const float* ai = a + i * lda;
+    __m512 acc[BN];
+    for (size_t j = 0; j < BN; ++j) acc[j] = _mm512_setzero_ps();
+    size_t p = 0;
+    for (; p + 16 <= k; p += 16) {
+      const __m512 av = _mm512_loadu_ps(ai + p);
+      for (size_t j = 0; j < BN; ++j) acc[j] = _mm512_fmadd_ps(av, _mm512_loadu_ps(bp[j] + p), acc[j]);
+    }
+    float res[BN];
+    for (size_t j = 0; j < BN; ++j) res[j] = _mm512_reduce_add_ps(acc[j]);
+    for (; p < k; ++p) {
+      const float av = ai[p];
+      for (size_t j = 0; j < BN; ++j) res[j] += av * bp[j][p];
+    }
+    for (size_t j = 0; j < BN; ++j) {
+      float& dst = c[i + j * ldc];
+      dst = (beta == 0.0f) ? (alpha * res[j]) : (beta * dst + alpha * res[j]);
+    }
+  }
+}
+
+void sgemm_tn_small_n_avx512(size_t m, size_t n, size_t k, float alpha, const float* a, size_t lda, const float* b,
+                             size_t ldb, float beta, float* c, size_t ldc) {
+  auto run_range = [&](size_t b0, size_t b1) {
+    switch (n) {
+      case 2: sgemm_tn_small_n_range_avx512<4, 2>(b0, b1, k, alpha, a, lda, b, ldb, beta, c, ldc); break;
+      case 3: sgemm_tn_small_n_range_avx512<4, 3>(b0, b1, k, alpha, a, lda, b, ldb, beta, c, ldc); break;
+      case 4: sgemm_tn_small_n_range_avx512<4, 4>(b0, b1, k, alpha, a, lda, b, ldb, beta, c, ldc); break;
+      case 5: sgemm_tn_small_n_range_avx512<4, 5>(b0, b1, k, alpha, a, lda, b, ldb, beta, c, ldc); break;
+      case 6: sgemm_tn_small_n_range_avx512<4, 6>(b0, b1, k, alpha, a, lda, b, ldb, beta, c, ldc); break;
+      default: break;
+    }
+  };
+  if (!in_parallel() && uint64_t(m) * n * k >= 262144 && m >= 32) {
+    parallel_for_chunks(m, [&](size_t b0, size_t b1, size_t) { run_range(b0, b1); });
+  } else {
+    run_range(0, m);
+  }
+}
+
+// Direct SQ8 TN AVX-512 small-N kernel (1 <= BN <= 6): decodes 16 int8 codes -> 16 f32 lanes in ZMM.
+template <size_t BM, size_t BN>
+__attribute__((target("avx512f,avx2,fma"))) void sgemm_sq8_tn_small_n_range_avx512(
+    size_t begin, size_t end, size_t k, const int8_t* codes, size_t lda, const float* scales, const float* offsets,
+    const float* b, size_t ldb, float* c, size_t ldc) {
+  const float* bp[BN];
+  for (size_t j = 0; j < BN; ++j) bp[j] = b + j * ldb;
+
+  size_t i = begin;
+  for (; i + BM <= end; i += BM) {
+    const int8_t* ap[BM];
+    for (size_t r = 0; r < BM; ++r) ap[r] = codes + (i + r) * lda;
+    __m512 acc[BM][BN];
+    for (size_t r = 0; r < BM; ++r)
+      for (size_t j = 0; j < BN; ++j) acc[r][j] = _mm512_setzero_ps();
+
+    size_t p = 0;
+    for (; p + 16 <= k; p += 16) {
+      const __m512 sc = _mm512_loadu_ps(scales + p);
+      const __m512 off = _mm512_loadu_ps(offsets + p);
+      __m512 bv[BN];
+      for (size_t j = 0; j < BN; ++j) bv[j] = _mm512_loadu_ps(bp[j] + p);
+      for (size_t r = 0; r < BM; ++r) {
+        const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ap[r] + p));
+        const __m512 av = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(bytes)), sc, off);
+        for (size_t j = 0; j < BN; ++j) acc[r][j] = _mm512_fmadd_ps(av, bv[j], acc[r][j]);
+      }
+    }
+    float res[BM][BN];
+    for (size_t r = 0; r < BM; ++r)
+      for (size_t j = 0; j < BN; ++j) res[r][j] = _mm512_reduce_add_ps(acc[r][j]);
+    for (; p < k; ++p) {
+      const float sc = scales[p], off = offsets[p];
+      for (size_t r = 0; r < BM; ++r) {
+        const float av = float(ap[r][p]) * sc + off;
+        for (size_t j = 0; j < BN; ++j) res[r][j] += av * bp[j][p];
+      }
+    }
+    for (size_t j = 0; j < BN; ++j) {
+      float* col = c + j * ldc + i;
+      for (size_t r = 0; r < BM; ++r) col[r] = res[r][j];
+    }
+  }
+  for (; i < end; ++i) {
+    const int8_t* ai = codes + i * lda;
+    __m512 acc[BN];
+    for (size_t j = 0; j < BN; ++j) acc[j] = _mm512_setzero_ps();
+    size_t p = 0;
+    for (; p + 16 <= k; p += 16) {
+      const __m512 sc = _mm512_loadu_ps(scales + p);
+      const __m512 off = _mm512_loadu_ps(offsets + p);
+      const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ai + p));
+      const __m512 av = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(bytes)), sc, off);
+      for (size_t j = 0; j < BN; ++j) acc[j] = _mm512_fmadd_ps(av, _mm512_loadu_ps(bp[j] + p), acc[j]);
+    }
+    float res[BN];
+    for (size_t j = 0; j < BN; ++j) res[j] = _mm512_reduce_add_ps(acc[j]);
+    for (; p < k; ++p) {
+      const float av = float(ai[p]) * scales[p] + offsets[p];
+      for (size_t j = 0; j < BN; ++j) res[j] += av * bp[j][p];
+    }
+    for (size_t j = 0; j < BN; ++j) c[i + j * ldc] = res[j];
+  }
+}
+
+void sgemm_sq8_tn_small_n_avx512(size_t m, size_t n, size_t k, const int8_t* codes, size_t lda, const float* scales,
+                                 const float* offsets, const float* b, size_t ldb, float* c, size_t ldc) {
+  auto run_range = [&](size_t b0, size_t b1) {
+    switch (n) {
+      case 1: sgemm_sq8_tn_small_n_range_avx512<4, 1>(b0, b1, k, codes, lda, scales, offsets, b, ldb, c, ldc); break;
+      case 2: sgemm_sq8_tn_small_n_range_avx512<4, 2>(b0, b1, k, codes, lda, scales, offsets, b, ldb, c, ldc); break;
+      case 3: sgemm_sq8_tn_small_n_range_avx512<4, 3>(b0, b1, k, codes, lda, scales, offsets, b, ldb, c, ldc); break;
+      case 4: sgemm_sq8_tn_small_n_range_avx512<4, 4>(b0, b1, k, codes, lda, scales, offsets, b, ldb, c, ldc); break;
+      case 5: sgemm_sq8_tn_small_n_range_avx512<4, 5>(b0, b1, k, codes, lda, scales, offsets, b, ldb, c, ldc); break;
+      case 6: sgemm_sq8_tn_small_n_range_avx512<4, 6>(b0, b1, k, codes, lda, scales, offsets, b, ldb, c, ldc); break;
+      default: break;
+    }
+  };
+  if (!in_parallel() && uint64_t(m) * n * k >= 262144 && m >= 32) {
+    parallel_for_chunks(m, [&](size_t b0, size_t b1, size_t) { run_range(b0, b1); });
+  } else {
+    run_range(0, m);
+  }
+}
+
+// 4x-unrolled 32 x 6 FP32 AVX-512 micro-kernel templated on BetaMode (12 ZMM accs, zero spills).
+template <int BetaMode>
+__attribute__((target("avx512f"))) void sgemm_ukernel_32x6_avx512_mode(size_t kc, float alpha,
+                                                                       const float* __restrict ap,
+                                                                       const float* __restrict bp, float beta,
+                                                                       float* __restrict c, size_t ldc, size_t mr,
+                                                                       size_t nr) {
   __m512 c00 = _mm512_setzero_ps(), c10 = _mm512_setzero_ps();
   __m512 c01 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps();
   __m512 c02 = _mm512_setzero_ps(), c12 = _mm512_setzero_ps();
@@ -888,16 +1406,36 @@ __attribute__((target("avx512f"))) void sgemm_ukernel_32x6_avx512(size_t kc, flo
   __m512 c04 = _mm512_setzero_ps(), c14 = _mm512_setzero_ps();
   __m512 c05 = _mm512_setzero_ps(), c15 = _mm512_setzero_ps();
 
-  for (size_t p = 0; p < kc; ++p, ap += 32, bp += 6) {
-    const __m512 a0 = _mm512_load_ps(ap);
-    const __m512 a1 = _mm512_load_ps(ap + 16);
-    __m512 b = _mm512_set1_ps(bp[0]); c00 = _mm512_fmadd_ps(a0, b, c00); c10 = _mm512_fmadd_ps(a1, b, c10);
-    b = _mm512_set1_ps(bp[1]); c01 = _mm512_fmadd_ps(a0, b, c01); c11 = _mm512_fmadd_ps(a1, b, c11);
-    b = _mm512_set1_ps(bp[2]); c02 = _mm512_fmadd_ps(a0, b, c02); c12 = _mm512_fmadd_ps(a1, b, c12);
-    b = _mm512_set1_ps(bp[3]); c03 = _mm512_fmadd_ps(a0, b, c03); c13 = _mm512_fmadd_ps(a1, b, c13);
-    b = _mm512_set1_ps(bp[4]); c04 = _mm512_fmadd_ps(a0, b, c04); c14 = _mm512_fmadd_ps(a1, b, c14);
-    b = _mm512_set1_ps(bp[5]); c05 = _mm512_fmadd_ps(a0, b, c05); c15 = _mm512_fmadd_ps(a1, b, c15);
+#define TQ_F32_AVX512_STEP(AP, BP)                                           \
+  do {                                                                       \
+    const __m512 a0 = _mm512_load_ps((AP));                                  \
+    const __m512 a1 = _mm512_load_ps((AP) + 16);                             \
+    __m512 b = _mm512_set1_ps((BP)[0]);                                      \
+    c00 = _mm512_fmadd_ps(a0, b, c00); c10 = _mm512_fmadd_ps(a1, b, c10);    \
+    b = _mm512_set1_ps((BP)[1]);                                             \
+    c01 = _mm512_fmadd_ps(a0, b, c01); c11 = _mm512_fmadd_ps(a1, b, c11);    \
+    b = _mm512_set1_ps((BP)[2]);                                             \
+    c02 = _mm512_fmadd_ps(a0, b, c02); c12 = _mm512_fmadd_ps(a1, b, c12);    \
+    b = _mm512_set1_ps((BP)[3]);                                             \
+    c03 = _mm512_fmadd_ps(a0, b, c03); c13 = _mm512_fmadd_ps(a1, b, c13);    \
+    b = _mm512_set1_ps((BP)[4]);                                             \
+    c04 = _mm512_fmadd_ps(a0, b, c04); c14 = _mm512_fmadd_ps(a1, b, c14);    \
+    b = _mm512_set1_ps((BP)[5]);                                             \
+    c05 = _mm512_fmadd_ps(a0, b, c05); c15 = _mm512_fmadd_ps(a1, b, c15);    \
+  } while (0)
+
+  size_t p = 0;
+  for (; p + 4 <= kc; p += 4, ap += 128, bp += 24) {
+    _mm_prefetch(reinterpret_cast<const char*>(ap + 256), _MM_HINT_T0);
+    TQ_F32_AVX512_STEP(ap + 0, bp + 0);
+    TQ_F32_AVX512_STEP(ap + 32, bp + 6);
+    TQ_F32_AVX512_STEP(ap + 64, bp + 12);
+    TQ_F32_AVX512_STEP(ap + 96, bp + 18);
   }
+  for (; p < kc; ++p, ap += 32, bp += 6) {
+    TQ_F32_AVX512_STEP(ap, bp);
+  }
+#undef TQ_F32_AVX512_STEP
 
   if (alpha != 1.0f) {
     const __m512 va = _mm512_set1_ps(alpha);
@@ -913,10 +1451,10 @@ __attribute__((target("avx512f"))) void sgemm_ukernel_32x6_avx512(size_t kc, flo
 #define TQ_STORE_F32_AVX512(J, V0, V1)                                                   \
   do {                                                                                   \
     float* col = c + (J) * ldc;                                                          \
-    if (beta == 0.0f) {                                                                  \
+    if constexpr (BetaMode == 0) {                                                       \
       _mm512_storeu_ps(col, (V0));                                                       \
       _mm512_storeu_ps(col + 16, (V1));                                                  \
-    } else if (beta == 1.0f) {                                                           \
+    } else if constexpr (BetaMode == 1) {                                                \
       _mm512_storeu_ps(col, _mm512_add_ps(_mm512_loadu_ps(col), (V0)));                  \
       _mm512_storeu_ps(col + 16, _mm512_add_ps(_mm512_loadu_ps(col + 16), (V1)));        \
     } else {                                                                             \
@@ -940,12 +1478,21 @@ __attribute__((target("avx512f"))) void sgemm_ukernel_32x6_avx512(size_t kc, flo
   _mm512_store_ps(tmp[5], c05); _mm512_store_ps(tmp[5] + 16, c15);
   for (size_t j = 0; j < nr; ++j) {
     float* col = c + j * ldc;
-    if (beta == 0.0f) {
+    if constexpr (BetaMode == 0) {
       for (size_t i = 0; i < mr; ++i) col[i] = tmp[j][i];
+    } else if constexpr (BetaMode == 1) {
+      for (size_t i = 0; i < mr; ++i) col[i] += tmp[j][i];
     } else {
       for (size_t i = 0; i < mr; ++i) col[i] = beta * col[i] + tmp[j][i];
     }
   }
+}
+
+void sgemm_ukernel_32x6_avx512(size_t kc, float alpha, const float* __restrict ap, const float* __restrict bp,
+                               float beta, float* __restrict c, size_t ldc, size_t mr, size_t nr) {
+  if (beta == 0.0f) sgemm_ukernel_32x6_avx512_mode<0>(kc, alpha, ap, bp, 0.0f, c, ldc, mr, nr);
+  else if (beta == 1.0f) sgemm_ukernel_32x6_avx512_mode<1>(kc, alpha, ap, bp, 1.0f, c, ldc, mr, nr);
+  else sgemm_ukernel_32x6_avx512_mode<2>(kc, alpha, ap, bp, beta, c, ldc, mr, nr);
 }
 
 // 2x-unrolled 8 x 6 FP64 AVX2+FMA micro-kernel templated on BetaMode (zero YMM spills on GCC/ftlc).
@@ -1051,10 +1598,13 @@ void dgemm_ukernel_8x6_avx2(size_t kc, double alpha, const double* __restrict ap
   else dgemm_ukernel_8x6_avx2_mode<2>(kc, alpha, ap, bp, beta, c, ldc, mr, nr);
 }
 
-// 16 x 6 FP64 AVX-512 micro-kernel (12 ZMM accumulators).
-__attribute__((target("avx512f"))) void dgemm_ukernel_16x6_avx512(size_t kc, double alpha, const double* __restrict ap,
-                                                                  const double* __restrict bp, double beta,
-                                                                  double* __restrict c, size_t ldc, size_t mr, size_t nr) {
+// 4x-unrolled 16 x 6 FP64 AVX-512 micro-kernel templated on BetaMode (12 ZMM accs, zero spills).
+template <int BetaMode>
+__attribute__((target("avx512f"))) void dgemm_ukernel_16x6_avx512_mode(size_t kc, double alpha,
+                                                                       const double* __restrict ap,
+                                                                       const double* __restrict bp, double beta,
+                                                                       double* __restrict c, size_t ldc, size_t mr,
+                                                                       size_t nr) {
   __m512d c00 = _mm512_setzero_pd(), c10 = _mm512_setzero_pd();
   __m512d c01 = _mm512_setzero_pd(), c11 = _mm512_setzero_pd();
   __m512d c02 = _mm512_setzero_pd(), c12 = _mm512_setzero_pd();
@@ -1062,16 +1612,36 @@ __attribute__((target("avx512f"))) void dgemm_ukernel_16x6_avx512(size_t kc, dou
   __m512d c04 = _mm512_setzero_pd(), c14 = _mm512_setzero_pd();
   __m512d c05 = _mm512_setzero_pd(), c15 = _mm512_setzero_pd();
 
-  for (size_t p = 0; p < kc; ++p, ap += 16, bp += 6) {
-    const __m512d a0 = _mm512_load_pd(ap);
-    const __m512d a1 = _mm512_load_pd(ap + 8);
-    __m512d b = _mm512_set1_pd(bp[0]); c00 = _mm512_fmadd_pd(a0, b, c00); c10 = _mm512_fmadd_pd(a1, b, c10);
-    b = _mm512_set1_pd(bp[1]); c01 = _mm512_fmadd_pd(a0, b, c01); c11 = _mm512_fmadd_pd(a1, b, c11);
-    b = _mm512_set1_pd(bp[2]); c02 = _mm512_fmadd_pd(a0, b, c02); c12 = _mm512_fmadd_pd(a1, b, c12);
-    b = _mm512_set1_pd(bp[3]); c03 = _mm512_fmadd_pd(a0, b, c03); c13 = _mm512_fmadd_pd(a1, b, c13);
-    b = _mm512_set1_pd(bp[4]); c04 = _mm512_fmadd_pd(a0, b, c04); c14 = _mm512_fmadd_pd(a1, b, c14);
-    b = _mm512_set1_pd(bp[5]); c05 = _mm512_fmadd_pd(a0, b, c05); c15 = _mm512_fmadd_pd(a1, b, c15);
+#define TQ_F64_AVX512_STEP(AP, BP)                                           \
+  do {                                                                       \
+    const __m512d a0 = _mm512_load_pd((AP));                                 \
+    const __m512d a1 = _mm512_load_pd((AP) + 8);                             \
+    __m512d b = _mm512_set1_pd((BP)[0]);                                     \
+    c00 = _mm512_fmadd_pd(a0, b, c00); c10 = _mm512_fmadd_pd(a1, b, c10);    \
+    b = _mm512_set1_pd((BP)[1]);                                             \
+    c01 = _mm512_fmadd_pd(a0, b, c01); c11 = _mm512_fmadd_pd(a1, b, c11);    \
+    b = _mm512_set1_pd((BP)[2]);                                             \
+    c02 = _mm512_fmadd_pd(a0, b, c02); c12 = _mm512_fmadd_pd(a1, b, c12);    \
+    b = _mm512_set1_pd((BP)[3]);                                             \
+    c03 = _mm512_fmadd_pd(a0, b, c03); c13 = _mm512_fmadd_pd(a1, b, c13);    \
+    b = _mm512_set1_pd((BP)[4]);                                             \
+    c04 = _mm512_fmadd_pd(a0, b, c04); c14 = _mm512_fmadd_pd(a1, b, c14);    \
+    b = _mm512_set1_pd((BP)[5]);                                             \
+    c05 = _mm512_fmadd_pd(a0, b, c05); c15 = _mm512_fmadd_pd(a1, b, c15);    \
+  } while (0)
+
+  size_t p = 0;
+  for (; p + 4 <= kc; p += 4, ap += 64, bp += 24) {
+    _mm_prefetch(reinterpret_cast<const char*>(ap + 128), _MM_HINT_T0);
+    TQ_F64_AVX512_STEP(ap + 0, bp + 0);
+    TQ_F64_AVX512_STEP(ap + 16, bp + 6);
+    TQ_F64_AVX512_STEP(ap + 32, bp + 12);
+    TQ_F64_AVX512_STEP(ap + 48, bp + 18);
   }
+  for (; p < kc; ++p, ap += 16, bp += 6) {
+    TQ_F64_AVX512_STEP(ap, bp);
+  }
+#undef TQ_F64_AVX512_STEP
 
   if (alpha != 1.0) {
     const __m512d va = _mm512_set1_pd(alpha);
@@ -1087,10 +1657,10 @@ __attribute__((target("avx512f"))) void dgemm_ukernel_16x6_avx512(size_t kc, dou
 #define TQ_STORE_F64_AVX512(J, V0, V1)                                                   \
   do {                                                                                   \
     double* col = c + (J) * ldc;                                                         \
-    if (beta == 0.0) {                                                                   \
+    if constexpr (BetaMode == 0) {                                                       \
       _mm512_storeu_pd(col, (V0));                                                       \
       _mm512_storeu_pd(col + 8, (V1));                                                   \
-    } else if (beta == 1.0) {                                                            \
+    } else if constexpr (BetaMode == 1) {                                                \
       _mm512_storeu_pd(col, _mm512_add_pd(_mm512_loadu_pd(col), (V0)));                  \
       _mm512_storeu_pd(col + 8, _mm512_add_pd(_mm512_loadu_pd(col + 8), (V1)));          \
     } else {                                                                             \
@@ -1114,70 +1684,864 @@ __attribute__((target("avx512f"))) void dgemm_ukernel_16x6_avx512(size_t kc, dou
   _mm512_store_pd(tmp[5], c05); _mm512_store_pd(tmp[5] + 8, c15);
   for (size_t j = 0; j < nr; ++j) {
     double* col = c + j * ldc;
-    if (beta == 0.0) {
+    if constexpr (BetaMode == 0) {
       for (size_t i = 0; i < mr; ++i) col[i] = tmp[j][i];
+    } else if constexpr (BetaMode == 1) {
+      for (size_t i = 0; i < mr; ++i) col[i] += tmp[j][i];
     } else {
       for (size_t i = 0; i < mr; ++i) col[i] = beta * col[i] + tmp[j][i];
     }
   }
+}
+
+void dgemm_ukernel_16x6_avx512(size_t kc, double alpha, const double* __restrict ap, const double* __restrict bp,
+                               double beta, double* __restrict c, size_t ldc, size_t mr, size_t nr) {
+  if (beta == 0.0) dgemm_ukernel_16x6_avx512_mode<0>(kc, alpha, ap, bp, 0.0, c, ldc, mr, nr);
+  else if (beta == 1.0) dgemm_ukernel_16x6_avx512_mode<1>(kc, alpha, ap, bp, 1.0, c, ldc, mr, nr);
+  else dgemm_ukernel_16x6_avx512_mode<2>(kc, alpha, ap, bp, beta, c, ldc, mr, nr);
 }
 #endif
 
 #ifdef TQ_LINALG_NEON
-void sgemm_ukernel_8x4_neon(size_t kc, float alpha, const float* ap, const float* bp, float beta, float* c, size_t ldc,
-                            size_t mr, size_t nr) {
+inline void transpose4x4_regs_f32_neon(float32x4_t r0, float32x4_t r1, float32x4_t r2, float32x4_t r3,
+                                       float* dst, size_t dst_stride) {
+  const float32x4_t t0 = vtrn1q_f32(r0, r1);
+  const float32x4_t t1 = vtrn2q_f32(r0, r1);
+  const float32x4_t t2 = vtrn1q_f32(r2, r3);
+  const float32x4_t t3 = vtrn2q_f32(r2, r3);
+  vst1q_f32(dst + 0 * dst_stride, vcombine_f32(vget_low_f32(t0), vget_low_f32(t2)));
+  vst1q_f32(dst + 1 * dst_stride, vcombine_f32(vget_low_f32(t1), vget_low_f32(t3)));
+  vst1q_f32(dst + 2 * dst_stride, vcombine_f32(vget_high_f32(t0), vget_high_f32(t2)));
+  vst1q_f32(dst + 3 * dst_stride, vcombine_f32(vget_high_f32(t1), vget_high_f32(t3)));
+}
+
+inline void transpose4x4_f32_neon(const float* src, size_t src_stride, float* dst, size_t dst_stride) {
+  transpose4x4_regs_f32_neon(vld1q_f32(src + 0 * src_stride), vld1q_f32(src + 1 * src_stride),
+                             vld1q_f32(src + 2 * src_stride), vld1q_f32(src + 3 * src_stride), dst, dst_stride);
+}
+
+inline void transpose2x2_f64_neon(const double* src, size_t src_stride, double* dst, size_t dst_stride) {
+  const float64x2_t r0 = vld1q_f64(src);
+  const float64x2_t r1 = vld1q_f64(src + src_stride);
+  vst1q_f64(dst, vtrn1q_f64(r0, r1));
+  vst1q_f64(dst + dst_stride, vtrn2q_f64(r0, r1));
+}
+
+inline float32x4_t decode_sq8_4_neon(const int8_t* ptr, float32x4_t sc, float32x4_t off) {
+  int8_t buf[8]{ptr[0], ptr[1], ptr[2], ptr[3], 0, 0, 0, 0};
+  const int16x8_t s16 = vmovl_s8(vld1_s8(buf));
+  return vfmaq_f32(off, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16))), sc);
+}
+
+void pack_a_f32_mr8_neon(bool ta, size_t mc, size_t kc, const float* a, size_t lda, size_t row0, size_t k0,
+                         float* out) {
+  for (size_t ir = 0; ir < mc; ir += 8) {
+    const size_t mr = std::min<size_t>(8, mc - ir);
+    if (!ta && mr == 8) {
+      for (size_t p = 0; p < kc; ++p) {
+        const float* src = a + (row0 + ir) + (k0 + p) * lda;
+        vst1q_f32(out, vld1q_f32(src));
+        vst1q_f32(out + 4, vld1q_f32(src + 4));
+        out += 8;
+      }
+    } else if (!ta) {
+      for (size_t p = 0; p < kc; ++p) {
+        const float* src = a + (row0 + ir) + (k0 + p) * lda;
+        for (size_t i = 0; i < mr; ++i) out[i] = src[i];
+        for (size_t i = mr; i < 8; ++i) out[i] = 0.0f;
+        out += 8;
+      }
+    } else if (mr == 8) {
+      size_t p = 0;
+      for (; p + 4 <= kc; p += 4) {
+        const float* s0 = a + (k0 + p) + (row0 + ir) * lda;
+        transpose4x4_f32_neon(s0, lda, out, 8);
+        transpose4x4_f32_neon(s0 + 4 * lda, lda, out + 4, 8);
+        out += 4 * 8;
+      }
+      for (; p < kc; ++p) {
+        const float* src = a + (k0 + p) + (row0 + ir) * lda;
+        for (size_t i = 0; i < 8; ++i) out[i] = src[i * lda];
+        out += 8;
+      }
+    } else {
+      for (size_t p = 0; p < kc; ++p) {
+        const float* src = a + (k0 + p) + (row0 + ir) * lda;
+        for (size_t i = 0; i < mr; ++i) out[i] = src[i * lda];
+        for (size_t i = mr; i < 8; ++i) out[i] = 0.0f;
+        out += 8;
+      }
+    }
+  }
+}
+
+void pack_b_f32_nr8_neon(bool tb, size_t kc, size_t nc, const float* b, size_t ldb, size_t k0, size_t col0,
+                         float* out) {
+  for (size_t jr = 0; jr < nc; jr += 8) {
+    const size_t nr = std::min<size_t>(8, nc - jr);
+    if (!tb && nr == 8) {
+      size_t p = 0;
+      for (; p + 4 <= kc; p += 4) {
+        const float* s0 = b + (k0 + p) + (col0 + jr) * ldb;
+        transpose4x4_f32_neon(s0, ldb, out, 8);
+        transpose4x4_f32_neon(s0 + 4 * ldb, ldb, out + 4, 8);
+        out += 4 * 8;
+      }
+      for (; p < kc; ++p) {
+        const float* src = b + (k0 + p) + (col0 + jr) * ldb;
+        for (size_t j = 0; j < 8; ++j) out[j] = src[j * ldb];
+        out += 8;
+      }
+    } else if (!tb) {
+      for (size_t p = 0; p < kc; ++p) {
+        const float* src = b + (k0 + p) + (col0 + jr) * ldb;
+        for (size_t j = 0; j < nr; ++j) out[j] = src[j * ldb];
+        for (size_t j = nr; j < 8; ++j) out[j] = 0.0f;
+        out += 8;
+      }
+    } else if (nr == 8) {
+      for (size_t p = 0; p < kc; ++p) {
+        const float* src = b + (col0 + jr) + (k0 + p) * ldb;
+        vst1q_f32(out, vld1q_f32(src));
+        vst1q_f32(out + 4, vld1q_f32(src + 4));
+        out += 8;
+      }
+    } else {
+      for (size_t p = 0; p < kc; ++p) {
+        const float* src = b + (col0 + jr) + (k0 + p) * ldb;
+        for (size_t j = 0; j < nr; ++j) out[j] = src[j];
+        for (size_t j = nr; j < 8; ++j) out[j] = 0.0f;
+        out += 8;
+      }
+    }
+  }
+}
+
+void pack_a_f64_mr8_neon(bool ta, size_t mc, size_t kc, const double* a, size_t lda, size_t row0, size_t k0,
+                         double* out) {
+  for (size_t ir = 0; ir < mc; ir += 8) {
+    const size_t mr = std::min<size_t>(8, mc - ir);
+    if (!ta && mr == 8) {
+      for (size_t p = 0; p < kc; ++p) {
+        const double* src = a + (row0 + ir) + (k0 + p) * lda;
+        vst1q_f64(out + 0, vld1q_f64(src + 0));
+        vst1q_f64(out + 2, vld1q_f64(src + 2));
+        vst1q_f64(out + 4, vld1q_f64(src + 4));
+        vst1q_f64(out + 6, vld1q_f64(src + 6));
+        out += 8;
+      }
+    } else if (!ta) {
+      for (size_t p = 0; p < kc; ++p) {
+        const double* src = a + (row0 + ir) + (k0 + p) * lda;
+        for (size_t i = 0; i < mr; ++i) out[i] = src[i];
+        for (size_t i = mr; i < 8; ++i) out[i] = 0.0;
+        out += 8;
+      }
+    } else if (mr == 8) {
+      size_t p = 0;
+      for (; p + 2 <= kc; p += 2) {
+        const double* s0 = a + (k0 + p) + (row0 + ir) * lda;
+        transpose2x2_f64_neon(s0 + 0 * lda, lda, out + 0, 8);
+        transpose2x2_f64_neon(s0 + 2 * lda, lda, out + 2, 8);
+        transpose2x2_f64_neon(s0 + 4 * lda, lda, out + 4, 8);
+        transpose2x2_f64_neon(s0 + 6 * lda, lda, out + 6, 8);
+        out += 2 * 8;
+      }
+      for (; p < kc; ++p) {
+        const double* src = a + (k0 + p) + (row0 + ir) * lda;
+        for (size_t i = 0; i < 8; ++i) out[i] = src[i * lda];
+        out += 8;
+      }
+    } else {
+      for (size_t p = 0; p < kc; ++p) {
+        const double* src = a + (k0 + p) + (row0 + ir) * lda;
+        for (size_t i = 0; i < mr; ++i) out[i] = src[i * lda];
+        for (size_t i = mr; i < 8; ++i) out[i] = 0.0;
+        out += 8;
+      }
+    }
+  }
+}
+
+void pack_b_f64_nr4_neon(bool tb, size_t kc, size_t nc, const double* b, size_t ldb, size_t k0, size_t col0,
+                         double* out) {
+  for (size_t jr = 0; jr < nc; jr += 4) {
+    const size_t nr = std::min<size_t>(4, nc - jr);
+    if (!tb && nr == 4) {
+      size_t p = 0;
+      for (; p + 2 <= kc; p += 2) {
+        const double* s0 = b + (k0 + p) + (col0 + jr) * ldb;
+        transpose2x2_f64_neon(s0 + 0 * ldb, ldb, out + 0, 4);
+        transpose2x2_f64_neon(s0 + 2 * ldb, ldb, out + 2, 4);
+        out += 2 * 4;
+      }
+      for (; p < kc; ++p) {
+        const double* src = b + (k0 + p) + (col0 + jr) * ldb;
+        for (size_t j = 0; j < 4; ++j) out[j] = src[j * ldb];
+        out += 4;
+      }
+    } else if (!tb) {
+      for (size_t p = 0; p < kc; ++p) {
+        const double* src = b + (k0 + p) + (col0 + jr) * ldb;
+        for (size_t j = 0; j < nr; ++j) out[j] = src[j * ldb];
+        for (size_t j = nr; j < 4; ++j) out[j] = 0.0;
+        out += 4;
+      }
+    } else if (nr == 4) {
+      for (size_t p = 0; p < kc; ++p) {
+        const double* src = b + (col0 + jr) + (k0 + p) * ldb;
+        vst1q_f64(out + 0, vld1q_f64(src + 0));
+        vst1q_f64(out + 2, vld1q_f64(src + 2));
+        out += 4;
+      }
+    } else {
+      for (size_t p = 0; p < kc; ++p) {
+        const double* src = b + (col0 + jr) + (k0 + p) * ldb;
+        for (size_t j = 0; j < nr; ++j) out[j] = src[j];
+        for (size_t j = nr; j < 4; ++j) out[j] = 0.0;
+        out += 4;
+      }
+    }
+  }
+}
+
+void pack_a_sq8_f32_mr8_neon(size_t mc, size_t kc, const int8_t* codes, size_t lda, const float* scales,
+                             const float* offsets, size_t row0, size_t k0, float* out) {
+  for (size_t ir = 0; ir < mc; ir += 8) {
+    const size_t mr = std::min<size_t>(8, mc - ir);
+    if (mr == 8) {
+      size_t p = 0;
+      for (; p + 8 <= kc; p += 8) {
+        const float32x4_t sc0 = vld1q_f32(scales + k0 + p);
+        const float32x4_t off0 = vld1q_f32(offsets + k0 + p);
+        const float32x4_t sc1 = vld1q_f32(scales + k0 + p + 4);
+        const float32x4_t off1 = vld1q_f32(offsets + k0 + p + 4);
+        for (size_t blk = 0; blk < 8; blk += 4) {
+          const int8_t* sb = codes + (k0 + p) + (row0 + ir + blk) * lda;
+          float32x4_t lo[4], hi[4];
+          for (size_t r = 0; r < 4; ++r) {
+            const int16x8_t s16 = vmovl_s8(vld1_s8(sb + r * lda));
+            lo[r] = vfmaq_f32(off0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16))), sc0);
+            hi[r] = vfmaq_f32(off1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16))), sc1);
+          }
+          transpose4x4_regs_f32_neon(lo[0], lo[1], lo[2], lo[3], out + blk, 8);
+          transpose4x4_regs_f32_neon(hi[0], hi[1], hi[2], hi[3], out + 4 * 8 + blk, 8);
+        }
+        out += 8 * 8;
+      }
+      for (; p + 4 <= kc; p += 4) {
+        const float32x4_t sc = vld1q_f32(scales + k0 + p);
+        const float32x4_t off = vld1q_f32(offsets + k0 + p);
+        const int8_t* s0 = codes + (k0 + p) + (row0 + ir) * lda;
+        transpose4x4_regs_f32_neon(decode_sq8_4_neon(s0 + 0 * lda, sc, off), decode_sq8_4_neon(s0 + 1 * lda, sc, off),
+                                   decode_sq8_4_neon(s0 + 2 * lda, sc, off), decode_sq8_4_neon(s0 + 3 * lda, sc, off),
+                                   out, 8);
+        transpose4x4_regs_f32_neon(decode_sq8_4_neon(s0 + 4 * lda, sc, off), decode_sq8_4_neon(s0 + 5 * lda, sc, off),
+                                   decode_sq8_4_neon(s0 + 6 * lda, sc, off), decode_sq8_4_neon(s0 + 7 * lda, sc, off),
+                                   out + 4, 8);
+        out += 4 * 8;
+      }
+      for (; p < kc; ++p) {
+        const float sc = scales[k0 + p], off = offsets[k0 + p];
+        const int8_t* src = codes + (k0 + p) + (row0 + ir) * lda;
+        for (size_t i = 0; i < 8; ++i) out[i] = float(src[i * lda]) * sc + off;
+        out += 8;
+      }
+    } else {
+      for (size_t p = 0; p < kc; ++p) {
+        const float sc = scales[k0 + p], off = offsets[k0 + p];
+        const int8_t* src = codes + (k0 + p) + (row0 + ir) * lda;
+        for (size_t i = 0; i < mr; ++i) out[i] = float(src[i * lda]) * sc + off;
+        for (size_t i = mr; i < 8; ++i) out[i] = 0.0f;
+        out += 8;
+      }
+    }
+  }
+}
+
+void sgemv_trans_range_neon(size_t begin, size_t end, size_t k, float alpha, const float* a, size_t lda, const float* b,
+                            float beta, float* c) {
+  size_t i = begin;
+  for (; i + 4 <= end; i += 4) {
+    const float* a0 = a + (i + 0) * lda;
+    const float* a1 = a + (i + 1) * lda;
+    const float* a2 = a + (i + 2) * lda;
+    const float* a3 = a + (i + 3) * lda;
+    float32x4_t s0 = vdupq_n_f32(0), s1 = vdupq_n_f32(0);
+    float32x4_t s2 = vdupq_n_f32(0), s3 = vdupq_n_f32(0);
+    size_t p = 0;
+    for (; p + 4 <= k; p += 4) {
+      const float32x4_t bv = vld1q_f32(b + p);
+      s0 = vfmaq_f32(s0, vld1q_f32(a0 + p), bv);
+      s1 = vfmaq_f32(s1, vld1q_f32(a1 + p), bv);
+      s2 = vfmaq_f32(s2, vld1q_f32(a2 + p), bv);
+      s3 = vfmaq_f32(s3, vld1q_f32(a3 + p), bv);
+    }
+    float r0 = vaddvq_f32(s0), r1 = vaddvq_f32(s1), r2 = vaddvq_f32(s2), r3 = vaddvq_f32(s3);
+    for (; p < k; ++p) {
+      const float bv = b[p];
+      r0 += a0[p] * bv; r1 += a1[p] * bv; r2 += a2[p] * bv; r3 += a3[p] * bv;
+    }
+    if (beta == 0.0f) {
+      c[i + 0] = alpha * r0; c[i + 1] = alpha * r1; c[i + 2] = alpha * r2; c[i + 3] = alpha * r3;
+    } else {
+      c[i + 0] = alpha * r0 + beta * c[i + 0]; c[i + 1] = alpha * r1 + beta * c[i + 1];
+      c[i + 2] = alpha * r2 + beta * c[i + 2]; c[i + 3] = alpha * r3 + beta * c[i + 3];
+    }
+  }
+  for (; i < end; ++i) {
+    const float* ai = a + i * lda;
+    float32x4_t s0 = vdupq_n_f32(0);
+    size_t p = 0;
+    for (; p + 4 <= k; p += 4) s0 = vfmaq_f32(s0, vld1q_f32(ai + p), vld1q_f32(b + p));
+    float r = vaddvq_f32(s0);
+    for (; p < k; ++p) r += ai[p] * b[p];
+    c[i] = beta == 0.0f ? alpha * r : alpha * r + beta * c[i];
+  }
+}
+
+void sgemv_notrans_neon(size_t m, size_t k, float alpha, const float* a, size_t lda, const float* b, size_t incb,
+                        float beta, float* c) {
+  if (beta == 0.0f) {
+    std::memset(c, 0, m * sizeof(float));
+  } else if (beta != 1.0f) {
+    for (size_t i = 0; i < m; ++i) c[i] *= beta;
+  }
+  size_t p = 0;
+  for (; p + 4 <= k; p += 4) {
+    const float s0 = alpha * b[(p + 0) * incb], s1 = alpha * b[(p + 1) * incb];
+    const float s2 = alpha * b[(p + 2) * incb], s3 = alpha * b[(p + 3) * incb];
+    const float* a0 = a + (p + 0) * lda;
+    const float* a1 = a + (p + 1) * lda;
+    const float* a2 = a + (p + 2) * lda;
+    const float* a3 = a + (p + 3) * lda;
+    size_t i = 0;
+    for (; i + 4 <= m; i += 4) {
+      float32x4_t acc = vld1q_f32(c + i);
+      acc = vfmaq_n_f32(acc, vld1q_f32(a0 + i), s0);
+      acc = vfmaq_n_f32(acc, vld1q_f32(a1 + i), s1);
+      acc = vfmaq_n_f32(acc, vld1q_f32(a2 + i), s2);
+      acc = vfmaq_n_f32(acc, vld1q_f32(a3 + i), s3);
+      vst1q_f32(c + i, acc);
+    }
+    for (; i < m; ++i) c[i] += a0[i] * s0 + a1[i] * s1 + a2[i] * s2 + a3[i] * s3;
+  }
+  for (; p < k; ++p) {
+    const float sp = alpha * b[p * incb];
+    const float* ap = a + p * lda;
+    size_t i = 0;
+    for (; i + 4 <= m; i += 4) vst1q_f32(c + i, vfmaq_n_f32(vld1q_f32(c + i), vld1q_f32(ap + i), sp));
+    for (; i < m; ++i) c[i] += ap[i] * sp;
+  }
+}
+
+void sgemv_neon(bool ta, size_t m, size_t k, float alpha, const float* a, size_t lda, const float* b, size_t incb,
+                float beta, float* c) {
+  if (ta && incb == 1) {
+    if (!in_parallel() && m * k >= 262144 && m >= 32) {
+      parallel_for_chunks(m, [&](size_t b0, size_t b1, size_t) {
+        sgemv_trans_range_neon(b0, b1, k, alpha, a, lda, b, beta, c);
+      });
+    } else {
+      sgemv_trans_range_neon(0, m, k, alpha, a, lda, b, beta, c);
+    }
+    return;
+  }
+  if (!ta) {
+    sgemv_notrans_neon(m, k, alpha, a, lda, b, incb, beta, c);
+    return;
+  }
+  std::vector<float> b_contig(k);
+  for (size_t p = 0; p < k; ++p) b_contig[p] = b[p * incb];
+  sgemv_neon(true, m, k, alpha, a, lda, b_contig.data(), 1, beta, c);
+}
+
+void dgemv_trans_range_neon(size_t begin, size_t end, size_t k, double alpha, const double* a, size_t lda,
+                            const double* b, double beta, double* c) {
+  size_t i = begin;
+  for (; i + 4 <= end; i += 4) {
+    const double* a0 = a + (i + 0) * lda;
+    const double* a1 = a + (i + 1) * lda;
+    const double* a2 = a + (i + 2) * lda;
+    const double* a3 = a + (i + 3) * lda;
+    float64x2_t s0 = vdupq_n_f64(0), s1 = vdupq_n_f64(0);
+    float64x2_t s2 = vdupq_n_f64(0), s3 = vdupq_n_f64(0);
+    size_t p = 0;
+    for (; p + 2 <= k; p += 2) {
+      const float64x2_t bv = vld1q_f64(b + p);
+      s0 = vfmaq_f64(s0, vld1q_f64(a0 + p), bv);
+      s1 = vfmaq_f64(s1, vld1q_f64(a1 + p), bv);
+      s2 = vfmaq_f64(s2, vld1q_f64(a2 + p), bv);
+      s3 = vfmaq_f64(s3, vld1q_f64(a3 + p), bv);
+    }
+    double r0 = vaddvq_f64(s0), r1 = vaddvq_f64(s1), r2 = vaddvq_f64(s2), r3 = vaddvq_f64(s3);
+    for (; p < k; ++p) {
+      const double bv = b[p];
+      r0 += a0[p] * bv; r1 += a1[p] * bv; r2 += a2[p] * bv; r3 += a3[p] * bv;
+    }
+    if (beta == 0.0) {
+      c[i + 0] = alpha * r0; c[i + 1] = alpha * r1; c[i + 2] = alpha * r2; c[i + 3] = alpha * r3;
+    } else {
+      c[i + 0] = alpha * r0 + beta * c[i + 0]; c[i + 1] = alpha * r1 + beta * c[i + 1];
+      c[i + 2] = alpha * r2 + beta * c[i + 2]; c[i + 3] = alpha * r3 + beta * c[i + 3];
+    }
+  }
+  for (; i < end; ++i) {
+    const double* ai = a + i * lda;
+    float64x2_t s0 = vdupq_n_f64(0);
+    size_t p = 0;
+    for (; p + 2 <= k; p += 2) s0 = vfmaq_f64(s0, vld1q_f64(ai + p), vld1q_f64(b + p));
+    double r = vaddvq_f64(s0);
+    for (; p < k; ++p) r += ai[p] * b[p];
+    c[i] = beta == 0.0 ? alpha * r : alpha * r + beta * c[i];
+  }
+}
+
+void dgemv_notrans_neon(size_t m, size_t k, double alpha, const double* a, size_t lda, const double* b, size_t incb,
+                        double beta, double* c) {
+  if (beta == 0.0) {
+    std::memset(c, 0, m * sizeof(double));
+  } else if (beta != 1.0) {
+    for (size_t i = 0; i < m; ++i) c[i] *= beta;
+  }
+  size_t p = 0;
+  for (; p + 4 <= k; p += 4) {
+    const double s0 = alpha * b[(p + 0) * incb], s1 = alpha * b[(p + 1) * incb];
+    const double s2 = alpha * b[(p + 2) * incb], s3 = alpha * b[(p + 3) * incb];
+    const double* a0 = a + (p + 0) * lda;
+    const double* a1 = a + (p + 1) * lda;
+    const double* a2 = a + (p + 2) * lda;
+    const double* a3 = a + (p + 3) * lda;
+    size_t i = 0;
+    for (; i + 2 <= m; i += 2) {
+      float64x2_t acc = vld1q_f64(c + i);
+      acc = vfmaq_n_f64(acc, vld1q_f64(a0 + i), s0);
+      acc = vfmaq_n_f64(acc, vld1q_f64(a1 + i), s1);
+      acc = vfmaq_n_f64(acc, vld1q_f64(a2 + i), s2);
+      acc = vfmaq_n_f64(acc, vld1q_f64(a3 + i), s3);
+      vst1q_f64(c + i, acc);
+    }
+    for (; i < m; ++i) c[i] += a0[i] * s0 + a1[i] * s1 + a2[i] * s2 + a3[i] * s3;
+  }
+  for (; p < k; ++p) {
+    const double sp = alpha * b[p * incb];
+    const double* ap = a + p * lda;
+    size_t i = 0;
+    for (; i + 2 <= m; i += 2) vst1q_f64(c + i, vfmaq_n_f64(vld1q_f64(c + i), vld1q_f64(ap + i), sp));
+    for (; i < m; ++i) c[i] += ap[i] * sp;
+  }
+}
+
+void dgemv_neon(bool ta, size_t m, size_t k, double alpha, const double* a, size_t lda, const double* b, size_t incb,
+                double beta, double* c) {
+  if (ta && incb == 1) {
+    if (!in_parallel() && m * k >= 131072 && m >= 32) {
+      parallel_for_chunks(m, [&](size_t b0, size_t b1, size_t) {
+        dgemv_trans_range_neon(b0, b1, k, alpha, a, lda, b, beta, c);
+      });
+    } else {
+      dgemv_trans_range_neon(0, m, k, alpha, a, lda, b, beta, c);
+    }
+    return;
+  }
+  if (!ta) {
+    dgemv_notrans_neon(m, k, alpha, a, lda, b, incb, beta, c);
+    return;
+  }
+  std::vector<double> b_contig(k);
+  for (size_t p = 0; p < k; ++p) b_contig[p] = b[p * incb];
+  dgemv_neon(true, m, k, alpha, a, lda, b_contig.data(), 1, beta, c);
+}
+
+// Direct TN NEON small-N kernel (2 <= BN <= 8): skips packing when packed A is used only once.
+template <size_t BM, size_t BN>
+void sgemm_tn_small_n_range_neon(size_t begin, size_t end, size_t k, float alpha, const float* a, size_t lda,
+                                 const float* b, size_t ldb, float beta, float* c, size_t ldc) {
+  const float* bp[BN];
+  for (size_t j = 0; j < BN; ++j) bp[j] = b + j * ldb;
+
+  size_t i = begin;
+  for (; i + BM <= end; i += BM) {
+    const float* ap[BM];
+    for (size_t r = 0; r < BM; ++r) ap[r] = a + (i + r) * lda;
+    float32x4_t acc[BM][BN];
+    for (size_t r = 0; r < BM; ++r)
+      for (size_t j = 0; j < BN; ++j) acc[r][j] = vdupq_n_f32(0);
+
+    size_t p = 0;
+    for (; p + 4 <= k; p += 4) {
+      float32x4_t bv[BN];
+      for (size_t j = 0; j < BN; ++j) bv[j] = vld1q_f32(bp[j] + p);
+      for (size_t r = 0; r < BM; ++r) {
+        const float32x4_t av = vld1q_f32(ap[r] + p);
+        for (size_t j = 0; j < BN; ++j) acc[r][j] = vfmaq_f32(acc[r][j], av, bv[j]);
+      }
+    }
+    float res[BM][BN];
+    for (size_t r = 0; r < BM; ++r)
+      for (size_t j = 0; j < BN; ++j) res[r][j] = vaddvq_f32(acc[r][j]);
+    for (; p < k; ++p) {
+      for (size_t r = 0; r < BM; ++r) {
+        const float av = ap[r][p];
+        for (size_t j = 0; j < BN; ++j) res[r][j] += av * bp[j][p];
+      }
+    }
+    for (size_t j = 0; j < BN; ++j) {
+      float* col = c + j * ldc + i;
+      if (beta == 0.0f) {
+        for (size_t r = 0; r < BM; ++r) col[r] = alpha * res[r][j];
+      } else if (beta == 1.0f) {
+        for (size_t r = 0; r < BM; ++r) col[r] += alpha * res[r][j];
+      } else {
+        for (size_t r = 0; r < BM; ++r) col[r] = beta * col[r] + alpha * res[r][j];
+      }
+    }
+  }
+  for (; i < end; ++i) {
+    const float* ai = a + i * lda;
+    float32x4_t acc[BN];
+    for (size_t j = 0; j < BN; ++j) acc[j] = vdupq_n_f32(0);
+    size_t p = 0;
+    for (; p + 4 <= k; p += 4) {
+      const float32x4_t av = vld1q_f32(ai + p);
+      for (size_t j = 0; j < BN; ++j) acc[j] = vfmaq_f32(acc[j], av, vld1q_f32(bp[j] + p));
+    }
+    float res[BN];
+    for (size_t j = 0; j < BN; ++j) res[j] = vaddvq_f32(acc[j]);
+    for (; p < k; ++p) {
+      const float av = ai[p];
+      for (size_t j = 0; j < BN; ++j) res[j] += av * bp[j][p];
+    }
+    for (size_t j = 0; j < BN; ++j) {
+      float& dst = c[i + j * ldc];
+      dst = (beta == 0.0f) ? (alpha * res[j]) : (beta * dst + alpha * res[j]);
+    }
+  }
+}
+
+void sgemm_tn_small_n_neon(size_t m, size_t n, size_t k, float alpha, const float* a, size_t lda, const float* b,
+                           size_t ldb, float beta, float* c, size_t ldc) {
+  auto run_range = [&](size_t b0, size_t b1) {
+    switch (n) {
+      case 2: sgemm_tn_small_n_range_neon<4, 2>(b0, b1, k, alpha, a, lda, b, ldb, beta, c, ldc); break;
+      case 3: sgemm_tn_small_n_range_neon<4, 3>(b0, b1, k, alpha, a, lda, b, ldb, beta, c, ldc); break;
+      case 4: sgemm_tn_small_n_range_neon<4, 4>(b0, b1, k, alpha, a, lda, b, ldb, beta, c, ldc); break;
+      case 5: sgemm_tn_small_n_range_neon<3, 5>(b0, b1, k, alpha, a, lda, b, ldb, beta, c, ldc); break;
+      case 6: sgemm_tn_small_n_range_neon<3, 6>(b0, b1, k, alpha, a, lda, b, ldb, beta, c, ldc); break;
+      case 7: sgemm_tn_small_n_range_neon<2, 7>(b0, b1, k, alpha, a, lda, b, ldb, beta, c, ldc); break;
+      case 8: sgemm_tn_small_n_range_neon<2, 8>(b0, b1, k, alpha, a, lda, b, ldb, beta, c, ldc); break;
+      default: break;
+    }
+  };
+  if (!in_parallel() && uint64_t(m) * n * k >= 262144 && m >= 32) {
+    parallel_for_chunks(m, [&](size_t b0, size_t b1, size_t) { run_range(b0, b1); });
+  } else {
+    run_range(0, m);
+  }
+}
+
+template <size_t BM, size_t BN>
+void sgemm_sq8_tn_small_n_range_neon(size_t begin, size_t end, size_t k, const int8_t* codes, size_t lda,
+                                     const float* scales, const float* offsets, const float* b, size_t ldb, float* c,
+                                     size_t ldc) {
+  const float* bp[BN];
+  for (size_t j = 0; j < BN; ++j) bp[j] = b + j * ldb;
+
+  size_t i = begin;
+  for (; i + BM <= end; i += BM) {
+    const int8_t* ap[BM];
+    for (size_t r = 0; r < BM; ++r) ap[r] = codes + (i + r) * lda;
+    float32x4_t acc[BM][BN];
+    for (size_t r = 0; r < BM; ++r)
+      for (size_t j = 0; j < BN; ++j) acc[r][j] = vdupq_n_f32(0);
+
+    size_t p = 0;
+    for (; p + 8 <= k; p += 8) {
+      const float32x4_t sc0 = vld1q_f32(scales + p), off0 = vld1q_f32(offsets + p);
+      const float32x4_t sc1 = vld1q_f32(scales + p + 4), off1 = vld1q_f32(offsets + p + 4);
+      float32x4_t b0[BN], b1[BN];
+      for (size_t j = 0; j < BN; ++j) {
+        b0[j] = vld1q_f32(bp[j] + p);
+        b1[j] = vld1q_f32(bp[j] + p + 4);
+      }
+      for (size_t r = 0; r < BM; ++r) {
+        const int16x8_t s16 = vmovl_s8(vld1_s8(ap[r] + p));
+        const float32x4_t a0 = vfmaq_f32(off0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16))), sc0);
+        const float32x4_t a1 = vfmaq_f32(off1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16))), sc1);
+        for (size_t j = 0; j < BN; ++j) {
+          acc[r][j] = vfmaq_f32(acc[r][j], a0, b0[j]);
+          acc[r][j] = vfmaq_f32(acc[r][j], a1, b1[j]);
+        }
+      }
+    }
+    float res[BM][BN];
+    for (size_t r = 0; r < BM; ++r)
+      for (size_t j = 0; j < BN; ++j) res[r][j] = vaddvq_f32(acc[r][j]);
+    for (; p < k; ++p) {
+      const float sc = scales[p], off = offsets[p];
+      for (size_t r = 0; r < BM; ++r) {
+        const float av = float(ap[r][p]) * sc + off;
+        for (size_t j = 0; j < BN; ++j) res[r][j] += av * bp[j][p];
+      }
+    }
+    for (size_t j = 0; j < BN; ++j) {
+      float* col = c + j * ldc + i;
+      for (size_t r = 0; r < BM; ++r) col[r] = res[r][j];
+    }
+  }
+  for (; i < end; ++i) {
+    const int8_t* ai = codes + i * lda;
+    float32x4_t acc[BN];
+    for (size_t j = 0; j < BN; ++j) acc[j] = vdupq_n_f32(0);
+    size_t p = 0;
+    for (; p + 8 <= k; p += 8) {
+      const float32x4_t sc0 = vld1q_f32(scales + p), off0 = vld1q_f32(offsets + p);
+      const float32x4_t sc1 = vld1q_f32(scales + p + 4), off1 = vld1q_f32(offsets + p + 4);
+      const int16x8_t s16 = vmovl_s8(vld1_s8(ai + p));
+      const float32x4_t a0 = vfmaq_f32(off0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16))), sc0);
+      const float32x4_t a1 = vfmaq_f32(off1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16))), sc1);
+      for (size_t j = 0; j < BN; ++j) {
+        acc[j] = vfmaq_f32(acc[j], a0, vld1q_f32(bp[j] + p));
+        acc[j] = vfmaq_f32(acc[j], a1, vld1q_f32(bp[j] + p + 4));
+      }
+    }
+    float res[BN];
+    for (size_t j = 0; j < BN; ++j) res[j] = vaddvq_f32(acc[j]);
+    for (; p < k; ++p) {
+      const float av = float(ai[p]) * scales[p] + offsets[p];
+      for (size_t j = 0; j < BN; ++j) res[j] += av * bp[j][p];
+    }
+    for (size_t j = 0; j < BN; ++j) c[i + j * ldc] = res[j];
+  }
+}
+
+void sgemm_sq8_tn_small_n_neon(size_t m, size_t n, size_t k, const int8_t* codes, size_t lda, const float* scales,
+                               const float* offsets, const float* b, size_t ldb, float* c, size_t ldc) {
+  auto run_range = [&](size_t b0, size_t b1) {
+    switch (n) {
+      case 1: sgemm_sq8_tn_small_n_range_neon<4, 1>(b0, b1, k, codes, lda, scales, offsets, b, ldb, c, ldc); break;
+      case 2: sgemm_sq8_tn_small_n_range_neon<4, 2>(b0, b1, k, codes, lda, scales, offsets, b, ldb, c, ldc); break;
+      case 3: sgemm_sq8_tn_small_n_range_neon<4, 3>(b0, b1, k, codes, lda, scales, offsets, b, ldb, c, ldc); break;
+      case 4: sgemm_sq8_tn_small_n_range_neon<4, 4>(b0, b1, k, codes, lda, scales, offsets, b, ldb, c, ldc); break;
+      case 5: sgemm_sq8_tn_small_n_range_neon<3, 5>(b0, b1, k, codes, lda, scales, offsets, b, ldb, c, ldc); break;
+      case 6: sgemm_sq8_tn_small_n_range_neon<3, 6>(b0, b1, k, codes, lda, scales, offsets, b, ldb, c, ldc); break;
+      case 7: sgemm_sq8_tn_small_n_range_neon<2, 7>(b0, b1, k, codes, lda, scales, offsets, b, ldb, c, ldc); break;
+      case 8: sgemm_sq8_tn_small_n_range_neon<2, 8>(b0, b1, k, codes, lda, scales, offsets, b, ldb, c, ldc); break;
+      default: break;
+    }
+  };
+  if (!in_parallel() && uint64_t(m) * n * k >= 262144 && m >= 32) {
+    parallel_for_chunks(m, [&](size_t b0, size_t b1, size_t) { run_range(b0, b1); });
+  } else {
+    run_range(0, m);
+  }
+}
+
+// 4x-unrolled 8 x 8 FP32 AArch64 NEON micro-kernel (16 Q-reg accumulators + 4 A/B = 20/32 Q-regs, zero spills).
+template <int BetaMode>
+void sgemm_ukernel_8x8_neon_mode(size_t kc, float alpha, const float* __restrict ap, const float* __restrict bp,
+                                 float beta, float* __restrict c, size_t ldc, size_t mr, size_t nr) {
   float32x4_t c00 = vdupq_n_f32(0), c10 = vdupq_n_f32(0);
   float32x4_t c01 = vdupq_n_f32(0), c11 = vdupq_n_f32(0);
   float32x4_t c02 = vdupq_n_f32(0), c12 = vdupq_n_f32(0);
   float32x4_t c03 = vdupq_n_f32(0), c13 = vdupq_n_f32(0);
-  for (size_t p = 0; p < kc; ++p, ap += 8, bp += 4) {
-    const float32x4_t a0 = vld1q_f32(ap), a1 = vld1q_f32(ap + 4);
-    c00 = vfmaq_n_f32(c00, a0, bp[0]); c10 = vfmaq_n_f32(c10, a1, bp[0]);
-    c01 = vfmaq_n_f32(c01, a0, bp[1]); c11 = vfmaq_n_f32(c11, a1, bp[1]);
-    c02 = vfmaq_n_f32(c02, a0, bp[2]); c12 = vfmaq_n_f32(c12, a1, bp[2]);
-    c03 = vfmaq_n_f32(c03, a0, bp[3]); c13 = vfmaq_n_f32(c13, a1, bp[3]);
+  float32x4_t c04 = vdupq_n_f32(0), c14 = vdupq_n_f32(0);
+  float32x4_t c05 = vdupq_n_f32(0), c15 = vdupq_n_f32(0);
+  float32x4_t c06 = vdupq_n_f32(0), c16 = vdupq_n_f32(0);
+  float32x4_t c07 = vdupq_n_f32(0), c17 = vdupq_n_f32(0);
+
+#define TQ_F32_NEON_STEP(AP, BP)                                                 \
+  do {                                                                           \
+    const float32x4_t a0 = vld1q_f32((AP));                                      \
+    const float32x4_t a1 = vld1q_f32((AP) + 4);                                  \
+    const float32x4_t b0 = vld1q_f32((BP));                                      \
+    const float32x4_t b1 = vld1q_f32((BP) + 4);                                  \
+    c00 = vfmaq_laneq_f32(c00, a0, b0, 0); c10 = vfmaq_laneq_f32(c10, a1, b0, 0); \
+    c01 = vfmaq_laneq_f32(c01, a0, b0, 1); c11 = vfmaq_laneq_f32(c11, a1, b0, 1); \
+    c02 = vfmaq_laneq_f32(c02, a0, b0, 2); c12 = vfmaq_laneq_f32(c12, a1, b0, 2); \
+    c03 = vfmaq_laneq_f32(c03, a0, b0, 3); c13 = vfmaq_laneq_f32(c13, a1, b0, 3); \
+    c04 = vfmaq_laneq_f32(c04, a0, b1, 0); c14 = vfmaq_laneq_f32(c14, a1, b1, 0); \
+    c05 = vfmaq_laneq_f32(c05, a0, b1, 1); c15 = vfmaq_laneq_f32(c15, a1, b1, 1); \
+    c06 = vfmaq_laneq_f32(c06, a0, b1, 2); c16 = vfmaq_laneq_f32(c16, a1, b1, 2); \
+    c07 = vfmaq_laneq_f32(c07, a0, b1, 3); c17 = vfmaq_laneq_f32(c17, a1, b1, 3); \
+  } while (0)
+
+  size_t p = 0;
+  for (; p + 4 <= kc; p += 4, ap += 32, bp += 32) {
+    __builtin_prefetch(ap + 64, 0, 3);
+    __builtin_prefetch(bp + 64, 0, 3);
+    TQ_F32_NEON_STEP(ap + 0, bp + 0);
+    TQ_F32_NEON_STEP(ap + 8, bp + 8);
+    TQ_F32_NEON_STEP(ap + 16, bp + 16);
+    TQ_F32_NEON_STEP(ap + 24, bp + 24);
   }
-  alignas(16) float tmp[4][8];
-  vst1q_f32(tmp[0], vmulq_n_f32(c00, alpha)); vst1q_f32(tmp[0] + 4, vmulq_n_f32(c10, alpha));
-  vst1q_f32(tmp[1], vmulq_n_f32(c01, alpha)); vst1q_f32(tmp[1] + 4, vmulq_n_f32(c11, alpha));
-  vst1q_f32(tmp[2], vmulq_n_f32(c02, alpha)); vst1q_f32(tmp[2] + 4, vmulq_n_f32(c12, alpha));
-  vst1q_f32(tmp[3], vmulq_n_f32(c03, alpha)); vst1q_f32(tmp[3] + 4, vmulq_n_f32(c13, alpha));
+  for (; p < kc; ++p, ap += 8, bp += 8) {
+    TQ_F32_NEON_STEP(ap, bp);
+  }
+#undef TQ_F32_NEON_STEP
+
+  if (alpha != 1.0f) {
+    c00 = vmulq_n_f32(c00, alpha); c10 = vmulq_n_f32(c10, alpha);
+    c01 = vmulq_n_f32(c01, alpha); c11 = vmulq_n_f32(c11, alpha);
+    c02 = vmulq_n_f32(c02, alpha); c12 = vmulq_n_f32(c12, alpha);
+    c03 = vmulq_n_f32(c03, alpha); c13 = vmulq_n_f32(c13, alpha);
+    c04 = vmulq_n_f32(c04, alpha); c14 = vmulq_n_f32(c14, alpha);
+    c05 = vmulq_n_f32(c05, alpha); c15 = vmulq_n_f32(c15, alpha);
+    c06 = vmulq_n_f32(c06, alpha); c16 = vmulq_n_f32(c16, alpha);
+    c07 = vmulq_n_f32(c07, alpha); c17 = vmulq_n_f32(c17, alpha);
+  }
+
+  if (mr == 8 && nr == 8) {
+#define TQ_STORE_F32_NEON(J, V0, V1)                                                \
+  do {                                                                              \
+    float* col = c + (J) * ldc;                                                     \
+    if constexpr (BetaMode == 0) {                                                  \
+      vst1q_f32(col, (V0));                                                         \
+      vst1q_f32(col + 4, (V1));                                                     \
+    } else if constexpr (BetaMode == 1) {                                           \
+      vst1q_f32(col, vaddq_f32(vld1q_f32(col), (V0)));                              \
+      vst1q_f32(col + 4, vaddq_f32(vld1q_f32(col + 4), (V1)));                      \
+    } else {                                                                        \
+      vst1q_f32(col, vfmaq_n_f32((V0), vld1q_f32(col), beta));                      \
+      vst1q_f32(col + 4, vfmaq_n_f32((V1), vld1q_f32(col + 4), beta));              \
+    }                                                                               \
+  } while (0)
+    TQ_STORE_F32_NEON(0, c00, c10); TQ_STORE_F32_NEON(1, c01, c11);
+    TQ_STORE_F32_NEON(2, c02, c12); TQ_STORE_F32_NEON(3, c03, c13);
+    TQ_STORE_F32_NEON(4, c04, c14); TQ_STORE_F32_NEON(5, c05, c15);
+    TQ_STORE_F32_NEON(6, c06, c16); TQ_STORE_F32_NEON(7, c07, c17);
+#undef TQ_STORE_F32_NEON
+    return;
+  }
+
+  alignas(16) float tmp[8][8];
+  vst1q_f32(tmp[0], c00); vst1q_f32(tmp[0] + 4, c10);
+  vst1q_f32(tmp[1], c01); vst1q_f32(tmp[1] + 4, c11);
+  vst1q_f32(tmp[2], c02); vst1q_f32(tmp[2] + 4, c12);
+  vst1q_f32(tmp[3], c03); vst1q_f32(tmp[3] + 4, c13);
+  vst1q_f32(tmp[4], c04); vst1q_f32(tmp[4] + 4, c14);
+  vst1q_f32(tmp[5], c05); vst1q_f32(tmp[5] + 4, c15);
+  vst1q_f32(tmp[6], c06); vst1q_f32(tmp[6] + 4, c16);
+  vst1q_f32(tmp[7], c07); vst1q_f32(tmp[7] + 4, c17);
   for (size_t j = 0; j < nr; ++j) {
     float* col = c + j * ldc;
-    if (beta == 0.0f) {
+    if constexpr (BetaMode == 0) {
       for (size_t i = 0; i < mr; ++i) col[i] = tmp[j][i];
+    } else if constexpr (BetaMode == 1) {
+      for (size_t i = 0; i < mr; ++i) col[i] += tmp[j][i];
     } else {
       for (size_t i = 0; i < mr; ++i) col[i] = beta * col[i] + tmp[j][i];
     }
   }
 }
 
-void dgemm_ukernel_4x4_neon(size_t kc, double alpha, const double* ap, const double* bp, double beta, double* c,
-                            size_t ldc, size_t mr, size_t nr) {
-  float64x2_t c00 = vdupq_n_f64(0), c10 = vdupq_n_f64(0);
-  float64x2_t c01 = vdupq_n_f64(0), c11 = vdupq_n_f64(0);
-  float64x2_t c02 = vdupq_n_f64(0), c12 = vdupq_n_f64(0);
-  float64x2_t c03 = vdupq_n_f64(0), c13 = vdupq_n_f64(0);
-  for (size_t p = 0; p < kc; ++p, ap += 4, bp += 4) {
-    const float64x2_t a0 = vld1q_f64(ap), a1 = vld1q_f64(ap + 2);
-    c00 = vfmaq_n_f64(c00, a0, bp[0]); c10 = vfmaq_n_f64(c10, a1, bp[0]);
-    c01 = vfmaq_n_f64(c01, a0, bp[1]); c11 = vfmaq_n_f64(c11, a1, bp[1]);
-    c02 = vfmaq_n_f64(c02, a0, bp[2]); c12 = vfmaq_n_f64(c12, a1, bp[2]);
-    c03 = vfmaq_n_f64(c03, a0, bp[3]); c13 = vfmaq_n_f64(c13, a1, bp[3]);
+void sgemm_ukernel_8x8_neon(size_t kc, float alpha, const float* __restrict ap, const float* __restrict bp, float beta,
+                            float* __restrict c, size_t ldc, size_t mr, size_t nr) {
+  if (beta == 0.0f) sgemm_ukernel_8x8_neon_mode<0>(kc, alpha, ap, bp, 0.0f, c, ldc, mr, nr);
+  else if (beta == 1.0f) sgemm_ukernel_8x8_neon_mode<1>(kc, alpha, ap, bp, 1.0f, c, ldc, mr, nr);
+  else sgemm_ukernel_8x8_neon_mode<2>(kc, alpha, ap, bp, beta, c, ldc, mr, nr);
+}
+
+// 4x-unrolled 8 x 4 FP64 AArch64 NEON micro-kernel (16 Q-reg accumulators + 6 A/B = 22/32 Q-regs, zero spills).
+template <int BetaMode>
+void dgemm_ukernel_8x4_neon_mode(size_t kc, double alpha, const double* __restrict ap, const double* __restrict bp,
+                                 double beta, double* __restrict c, size_t ldc, size_t mr, size_t nr) {
+  float64x2_t c00 = vdupq_n_f64(0), c10 = vdupq_n_f64(0), c20 = vdupq_n_f64(0), c30 = vdupq_n_f64(0);
+  float64x2_t c01 = vdupq_n_f64(0), c11 = vdupq_n_f64(0), c21 = vdupq_n_f64(0), c31 = vdupq_n_f64(0);
+  float64x2_t c02 = vdupq_n_f64(0), c12 = vdupq_n_f64(0), c22 = vdupq_n_f64(0), c32 = vdupq_n_f64(0);
+  float64x2_t c03 = vdupq_n_f64(0), c13 = vdupq_n_f64(0), c23 = vdupq_n_f64(0), c33 = vdupq_n_f64(0);
+
+#define TQ_F64_NEON_STEP(AP, BP)                                                 \
+  do {                                                                           \
+    const float64x2_t a0 = vld1q_f64((AP) + 0);                                  \
+    const float64x2_t a1 = vld1q_f64((AP) + 2);                                  \
+    const float64x2_t a2 = vld1q_f64((AP) + 4);                                  \
+    const float64x2_t a3 = vld1q_f64((AP) + 6);                                  \
+    const float64x2_t b0 = vld1q_f64((BP) + 0);                                  \
+    const float64x2_t b1 = vld1q_f64((BP) + 2);                                  \
+    c00 = vfmaq_laneq_f64(c00, a0, b0, 0); c10 = vfmaq_laneq_f64(c10, a1, b0, 0); \
+    c20 = vfmaq_laneq_f64(c20, a2, b0, 0); c30 = vfmaq_laneq_f64(c30, a3, b0, 0); \
+    c01 = vfmaq_laneq_f64(c01, a0, b0, 1); c11 = vfmaq_laneq_f64(c11, a1, b0, 1); \
+    c21 = vfmaq_laneq_f64(c21, a2, b0, 1); c31 = vfmaq_laneq_f64(c31, a3, b0, 1); \
+    c02 = vfmaq_laneq_f64(c02, a0, b1, 0); c12 = vfmaq_laneq_f64(c12, a1, b1, 0); \
+    c22 = vfmaq_laneq_f64(c22, a2, b1, 0); c32 = vfmaq_laneq_f64(c32, a3, b1, 0); \
+    c03 = vfmaq_laneq_f64(c03, a0, b1, 1); c13 = vfmaq_laneq_f64(c13, a1, b1, 1); \
+    c23 = vfmaq_laneq_f64(c23, a2, b1, 1); c33 = vfmaq_laneq_f64(c33, a3, b1, 1); \
+  } while (0)
+
+  size_t p = 0;
+  for (; p + 4 <= kc; p += 4, ap += 32, bp += 16) {
+    __builtin_prefetch(ap + 64, 0, 3);
+    TQ_F64_NEON_STEP(ap + 0, bp + 0);
+    TQ_F64_NEON_STEP(ap + 8, bp + 4);
+    TQ_F64_NEON_STEP(ap + 16, bp + 8);
+    TQ_F64_NEON_STEP(ap + 24, bp + 12);
   }
-  alignas(16) double tmp[4][4];
-  vst1q_f64(tmp[0], vmulq_n_f64(c00, alpha)); vst1q_f64(tmp[0] + 2, vmulq_n_f64(c10, alpha));
-  vst1q_f64(tmp[1], vmulq_n_f64(c01, alpha)); vst1q_f64(tmp[1] + 2, vmulq_n_f64(c11, alpha));
-  vst1q_f64(tmp[2], vmulq_n_f64(c02, alpha)); vst1q_f64(tmp[2] + 2, vmulq_n_f64(c12, alpha));
-  vst1q_f64(tmp[3], vmulq_n_f64(c03, alpha)); vst1q_f64(tmp[3] + 2, vmulq_n_f64(c13, alpha));
+  for (; p < kc; ++p, ap += 8, bp += 4) {
+    TQ_F64_NEON_STEP(ap, bp);
+  }
+#undef TQ_F64_NEON_STEP
+
+  if (alpha != 1.0) {
+    c00 = vmulq_n_f64(c00, alpha); c10 = vmulq_n_f64(c10, alpha);
+    c20 = vmulq_n_f64(c20, alpha); c30 = vmulq_n_f64(c30, alpha);
+    c01 = vmulq_n_f64(c01, alpha); c11 = vmulq_n_f64(c11, alpha);
+    c21 = vmulq_n_f64(c21, alpha); c31 = vmulq_n_f64(c31, alpha);
+    c02 = vmulq_n_f64(c02, alpha); c12 = vmulq_n_f64(c12, alpha);
+    c22 = vmulq_n_f64(c22, alpha); c32 = vmulq_n_f64(c32, alpha);
+    c03 = vmulq_n_f64(c03, alpha); c13 = vmulq_n_f64(c13, alpha);
+    c23 = vmulq_n_f64(c23, alpha); c33 = vmulq_n_f64(c33, alpha);
+  }
+
+  if (mr == 8 && nr == 4) {
+#define TQ_STORE_F64_NEON(J, V0, V1, V2, V3)                                      \
+  do {                                                                            \
+    double* col = c + (J) * ldc;                                                  \
+    if constexpr (BetaMode == 0) {                                                \
+      vst1q_f64(col + 0, (V0)); vst1q_f64(col + 2, (V1));                         \
+      vst1q_f64(col + 4, (V2)); vst1q_f64(col + 6, (V3));                         \
+    } else if constexpr (BetaMode == 1) {                                         \
+      vst1q_f64(col + 0, vaddq_f64(vld1q_f64(col + 0), (V0)));                    \
+      vst1q_f64(col + 2, vaddq_f64(vld1q_f64(col + 2), (V1)));                    \
+      vst1q_f64(col + 4, vaddq_f64(vld1q_f64(col + 4), (V2)));                    \
+      vst1q_f64(col + 6, vaddq_f64(vld1q_f64(col + 6), (V3)));                    \
+    } else {                                                                      \
+      vst1q_f64(col + 0, vfmaq_n_f64((V0), vld1q_f64(col + 0), beta));            \
+      vst1q_f64(col + 2, vfmaq_n_f64((V1), vld1q_f64(col + 2), beta));            \
+      vst1q_f64(col + 4, vfmaq_n_f64((V2), vld1q_f64(col + 4), beta));            \
+      vst1q_f64(col + 6, vfmaq_n_f64((V3), vld1q_f64(col + 6), beta));            \
+    }                                                                             \
+  } while (0)
+    TQ_STORE_F64_NEON(0, c00, c10, c20, c30);
+    TQ_STORE_F64_NEON(1, c01, c11, c21, c31);
+    TQ_STORE_F64_NEON(2, c02, c12, c22, c32);
+    TQ_STORE_F64_NEON(3, c03, c13, c23, c33);
+#undef TQ_STORE_F64_NEON
+    return;
+  }
+
+  alignas(16) double tmp[4][8];
+  vst1q_f64(tmp[0] + 0, c00); vst1q_f64(tmp[0] + 2, c10); vst1q_f64(tmp[0] + 4, c20); vst1q_f64(tmp[0] + 6, c30);
+  vst1q_f64(tmp[1] + 0, c01); vst1q_f64(tmp[1] + 2, c11); vst1q_f64(tmp[1] + 4, c21); vst1q_f64(tmp[1] + 6, c31);
+  vst1q_f64(tmp[2] + 0, c02); vst1q_f64(tmp[2] + 2, c12); vst1q_f64(tmp[2] + 4, c22); vst1q_f64(tmp[2] + 6, c32);
+  vst1q_f64(tmp[3] + 0, c03); vst1q_f64(tmp[3] + 2, c13); vst1q_f64(tmp[3] + 4, c23); vst1q_f64(tmp[3] + 6, c33);
   for (size_t j = 0; j < nr; ++j) {
     double* col = c + j * ldc;
-    if (beta == 0.0) {
+    if constexpr (BetaMode == 0) {
       for (size_t i = 0; i < mr; ++i) col[i] = tmp[j][i];
+    } else if constexpr (BetaMode == 1) {
+      for (size_t i = 0; i < mr; ++i) col[i] += tmp[j][i];
     } else {
       for (size_t i = 0; i < mr; ++i) col[i] = beta * col[i] + tmp[j][i];
     }
   }
+}
+
+void dgemm_ukernel_8x4_neon(size_t kc, double alpha, const double* __restrict ap, const double* __restrict bp,
+                            double beta, double* __restrict c, size_t ldc, size_t mr, size_t nr) {
+  if (beta == 0.0) dgemm_ukernel_8x4_neon_mode<0>(kc, alpha, ap, bp, 0.0, c, ldc, mr, nr);
+  else if (beta == 1.0) dgemm_ukernel_8x4_neon_mode<1>(kc, alpha, ap, bp, 1.0, c, ldc, mr, nr);
+  else dgemm_ukernel_8x4_neon_mode<2>(kc, alpha, ap, bp, beta, c, ldc, mr, nr);
 }
 #endif
 
@@ -1401,30 +2765,46 @@ void native_sgemm(const char* transa, const char* transb, const int* m, const in
   const size_t M = size_t(*m), N = size_t(*n), K = size_t(*k);
   const bool ta = is_trans(*transa), tb = is_trans(*transb);
 #ifdef TQ_LINALG_X86
-  if (N == 1 && M > 0 && K > 0 && *alpha != 0.0f && has_avx2_fma()) {
-    sgemv_avx2(ta, M, K, *alpha, a, size_t(*lda), b, tb ? size_t(*ldb) : 1, *beta, c);
-    return;
-  }
-  if (ta && !tb && N >= 2 && N <= 6 && M > 0 && K > 0 && *alpha != 0.0f && has_avx2_fma()) {
-    sgemm_tn_small_n_avx2(M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c, size_t(*ldc));
-    return;
-  }
   if (has_avx512f()) {
+    if (N == 1 && M > 0 && K > 0 && *alpha != 0.0f) {
+      sgemv_avx512(ta, M, K, *alpha, a, size_t(*lda), b, tb ? size_t(*ldb) : 1, *beta, c);
+      return;
+    }
+    if (ta && !tb && N >= 2 && N <= 6 && M > 0 && K > 0 && *alpha != 0.0f) {
+      sgemm_tn_small_n_avx512(M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c, size_t(*ldc));
+      return;
+    }
     gemm_driver<float, 32, 6, 128, 256, 512>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
-                                             size_t(*ldc), pack_a_generic<float, 32>, pack_b_f32_nr6_avx2,
+                                             size_t(*ldc), pack_a_f32_mr32_avx512, pack_b_f32_nr6_avx2,
                                              sgemm_ukernel_32x6_avx512);
     return;
   }
   if (has_avx2_fma()) {
+    if (N == 1 && M > 0 && K > 0 && *alpha != 0.0f) {
+      sgemv_avx2(ta, M, K, *alpha, a, size_t(*lda), b, tb ? size_t(*ldb) : 1, *beta, c);
+      return;
+    }
+    if (ta && !tb && N >= 2 && N <= 6 && M > 0 && K > 0 && *alpha != 0.0f) {
+      sgemm_tn_small_n_avx2(M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c, size_t(*ldc));
+      return;
+    }
     gemm_driver<float, 16, 6, 128, 256, 512>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
                                              size_t(*ldc), pack_a_f32_mr16_avx2, pack_b_f32_nr6_avx2,
                                              sgemm_ukernel_16x6_avx2);
     return;
   }
 #elif defined(TQ_LINALG_NEON)
-  gemm_driver<float, 8, 4, 128, 256, 512>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
-                                          size_t(*ldc), pack_a_generic<float, 8>, pack_b_generic<float, 4>,
-                                          sgemm_ukernel_8x4_neon);
+  if (N == 1 && M > 0 && K > 0 && *alpha != 0.0f) {
+    sgemv_neon(ta, M, K, *alpha, a, size_t(*lda), b, tb ? size_t(*ldb) : 1, *beta, c);
+    return;
+  }
+  if (ta && !tb && N >= 2 && N <= 8 && M > 0 && K > 0 && *alpha != 0.0f) {
+    sgemm_tn_small_n_neon(M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c, size_t(*ldc));
+    return;
+  }
+  gemm_driver<float, 8, 8, 128, 256, 512>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
+                                          size_t(*ldc), pack_a_f32_mr8_neon, pack_b_f32_nr8_neon,
+                                          sgemm_ukernel_8x8_neon);
   return;
 #endif
   gemm_driver<float, 8, 4, 128, 256, 512>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
@@ -1438,26 +2818,34 @@ void native_dgemm(const char* transa, const char* transb, const int* m, const in
   const size_t M = size_t(*m), N = size_t(*n), K = size_t(*k);
   const bool ta = is_trans(*transa), tb = is_trans(*transb);
 #ifdef TQ_LINALG_X86
-  if (N == 1 && M > 0 && K > 0 && *alpha != 0.0 && has_avx2_fma()) {
-    dgemv_avx2(ta, M, K, *alpha, a, size_t(*lda), b, tb ? size_t(*ldb) : 1, *beta, c);
-    return;
-  }
   if (has_avx512f()) {
+    if (N == 1 && M > 0 && K > 0 && *alpha != 0.0) {
+      dgemv_avx512(ta, M, K, *alpha, a, size_t(*lda), b, tb ? size_t(*ldb) : 1, *beta, c);
+      return;
+    }
     gemm_driver<double, 16, 6, 96, 192, 256>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
-                                             size_t(*ldc), pack_a_generic<double, 16>, pack_b_f64_nr6_avx2,
+                                             size_t(*ldc), pack_a_f64_mr16_avx512, pack_b_f64_nr6_avx2,
                                              dgemm_ukernel_16x6_avx512);
     return;
   }
   if (has_avx2_fma()) {
+    if (N == 1 && M > 0 && K > 0 && *alpha != 0.0) {
+      dgemv_avx2(ta, M, K, *alpha, a, size_t(*lda), b, tb ? size_t(*ldb) : 1, *beta, c);
+      return;
+    }
     gemm_driver<double, 8, 6, 96, 192, 256>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
                                             size_t(*ldc), pack_a_f64_mr8_avx2, pack_b_f64_nr6_avx2,
                                             dgemm_ukernel_8x6_avx2);
     return;
   }
 #elif defined(TQ_LINALG_NEON)
-  gemm_driver<double, 4, 4, 96, 192, 256>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
-                                          size_t(*ldc), pack_a_generic<double, 4>, pack_b_generic<double, 4>,
-                                          dgemm_ukernel_4x4_neon);
+  if (N == 1 && M > 0 && K > 0 && *alpha != 0.0) {
+    dgemv_neon(ta, M, K, *alpha, a, size_t(*lda), b, tb ? size_t(*ldb) : 1, *beta, c);
+    return;
+  }
+  gemm_driver<double, 8, 4, 96, 192, 256>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
+                                          size_t(*ldc), pack_a_f64_mr8_neon, pack_b_f64_nr4_neon,
+                                          dgemm_ukernel_8x4_neon);
   return;
 #endif
   gemm_driver<double, 4, 4, 96, 192, 256>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
@@ -1532,6 +2920,59 @@ void native_sgemm_tn_argmax(size_t m, size_t n, size_t k, const float* a, size_t
 }
 
 // Column-major out (m x n) = A_sq8 * B^T with on-the-fly int8 -> float32 decode inside pack_a (zero FP32 tile buffer).
+namespace {
+template <size_t MR, size_t NR, size_t MC, size_t KC, size_t NC, class PackASq8, class PackB, class UKernel0,
+          class UKernel1>
+void sgemm_sq8_tn_blocked_driver(size_t m, size_t n, size_t k, const int8_t* codes, size_t lda, const float* scales,
+                                 const float* offsets, const float* b, size_t ldb, float* out, size_t ldc,
+                                 PackASq8 pack_a_fn, PackB pack_b_fn, UKernel0 uk0, UKernel1 uk1) {
+  auto run_range = [&](size_t m0, size_t m_len, size_t n0, size_t n_len) {
+    thread_local AlignedScratch<float> pack_a_scratch;
+    thread_local AlignedScratch<float> pack_b_scratch;
+    for (size_t jc = 0; jc < n_len; jc += NC) {
+      const size_t nc = std::min(NC, n_len - jc);
+      const size_t b_panels = (nc + NR - 1) / NR;
+      for (size_t pc = 0; pc < k; pc += KC) {
+        const size_t kc = std::min(KC, k - pc);
+        const bool first_k = (pc == 0);
+        float* bp_base = pack_b_scratch.ensure(b_panels * NR * kc);
+        pack_b_fn(false, kc, nc, b, ldb, pc, n0 + jc, bp_base);
+        for (size_t ic = 0; ic < m_len; ic += MC) {
+          const size_t mc = std::min(MC, m_len - ic);
+          const size_t a_panels = (mc + MR - 1) / MR;
+          float* ap_base = pack_a_scratch.ensure(a_panels * MR * kc);
+          pack_a_fn(mc, kc, codes, lda, scales, offsets, m0 + ic, pc, ap_base);
+          for (size_t jr = 0, jb = 0; jr < nc; jr += NR, ++jb) {
+            const size_t nr = std::min(NR, nc - jr);
+            const float* bp = bp_base + jb * NR * kc;
+            for (size_t ir = 0, ib = 0; ir < mc; ir += MR, ++ib) {
+              const size_t mr = std::min(MR, mc - ir);
+              const float* ap = ap_base + ib * MR * kc;
+              float* dst = out + (m0 + ic + ir) + (n0 + jc + jr) * ldc;
+              if (first_k) uk0(kc, 1.0f, ap, bp, 0.0f, dst, ldc, mr, nr);
+              else uk1(kc, 1.0f, ap, bp, 1.0f, dst, ldc, mr, nr);
+            }
+          }
+        }
+      }
+    }
+  };
+  const uint64_t work = uint64_t(m) * uint64_t(n) * uint64_t(k);
+  const size_t threads = in_parallel() ? 1 : max_threads();
+  if (threads > 1 && work >= 262144) {
+    const size_t n_tiles = (n + NR - 1) / NR;
+    if (n_tiles >= threads) {
+      parallel_for_chunks(n_tiles, [&](size_t t0, size_t t1, size_t) {
+        const size_t col0 = t0 * NR, col1 = std::min(n, t1 * NR);
+        if (col0 < col1) run_range(0, m, col0, col1 - col0);
+      });
+      return;
+    }
+  }
+  run_range(0, m, 0, n);
+}
+}  // namespace
+
 void native_sgemm_sq8_tn(size_t m, size_t n, size_t k, const int8_t* codes, size_t lda,
                          const float* scales, const float* offsets, const float* b, size_t ldb,
                          float* out, size_t ldc) {
@@ -1541,62 +2982,35 @@ void native_sgemm_sq8_tn(size_t m, size_t n, size_t k, const int8_t* codes, size
     return;
   }
 #ifdef TQ_LINALG_X86
-  if (n <= 6 && has_avx2_fma()) {
-    sgemm_sq8_tn_small_n_avx2(m, n, k, codes, lda, scales, offsets, b, ldb, out, ldc);
+  if (has_avx512f()) {
+    if (n <= 6) {
+      sgemm_sq8_tn_small_n_avx512(m, n, k, codes, lda, scales, offsets, b, ldb, out, ldc);
+      return;
+    }
+    sgemm_sq8_tn_blocked_driver<32, 6, 128, 256, 512>(
+        m, n, k, codes, lda, scales, offsets, b, ldb, out, ldc, pack_a_sq8_f32_mr32_avx512, pack_b_f32_nr6_avx2,
+        sgemm_ukernel_32x6_avx512_mode<0>, sgemm_ukernel_32x6_avx512_mode<1>);
     return;
   }
   if (has_avx2_fma()) {
-    constexpr size_t MR = 16, NR = 6, MC = 128, KC = 256, NC = 512;
-    auto run_range = [&](size_t m0, size_t m_len, size_t n0, size_t n_len) {
-      thread_local AlignedScratch<float> pack_a_scratch;
-      thread_local AlignedScratch<float> pack_b_scratch;
-      for (size_t jc = 0; jc < n_len; jc += NC) {
-        const size_t nc = std::min(NC, n_len - jc);
-        const size_t b_panels = (nc + NR - 1) / NR;
-        for (size_t pc = 0; pc < k; pc += KC) {
-          const size_t kc = std::min(KC, k - pc);
-          const float cur_beta = (pc == 0) ? 0.0f : 1.0f;
-          float* bp_base = pack_b_scratch.ensure(b_panels * NR * kc);
-          pack_b_f32_nr6_avx2(false, kc, nc, b, ldb, pc, n0 + jc, bp_base);
-          for (size_t ic = 0; ic < m_len; ic += MC) {
-            const size_t mc = std::min(MC, m_len - ic);
-            const size_t a_panels = (mc + MR - 1) / MR;
-            float* ap_base = pack_a_scratch.ensure(a_panels * MR * kc);
-            pack_a_sq8_f32_mr16_avx2(mc, kc, codes, lda, scales, offsets, m0 + ic, pc, ap_base);
-            for (size_t jr = 0, jb = 0; jr < nc; jr += NR, ++jb) {
-              const size_t nr = std::min(NR, nc - jr);
-              const float* bp = bp_base + jb * NR * kc;
-              for (size_t ir = 0, ib = 0; ir < mc; ir += MR, ++ib) {
-                const size_t mr = std::min(MR, mc - ir);
-                const float* ap = ap_base + ib * MR * kc;
-                if (cur_beta == 0.0f) {
-                  sgemm_ukernel_16x6_avx2_mode<0>(kc, 1.0f, ap, bp, 0.0f,
-                                                  out + (m0 + ic + ir) + (n0 + jc + jr) * ldc, ldc, mr, nr);
-                } else {
-                  sgemm_ukernel_16x6_avx2_mode<1>(kc, 1.0f, ap, bp, 1.0f,
-                                                  out + (m0 + ic + ir) + (n0 + jc + jr) * ldc, ldc, mr, nr);
-                }
-              }
-            }
-          }
-        }
-      }
-    };
-    const uint64_t work = uint64_t(m) * uint64_t(n) * uint64_t(k);
-    const size_t threads = in_parallel() ? 1 : max_threads();
-    if (threads > 1 && work >= 262144) {
-      const size_t n_tiles = (n + NR - 1) / NR;
-      if (n_tiles >= threads) {
-        parallel_for_chunks(n_tiles, [&](size_t t0, size_t t1, size_t) {
-          const size_t col0 = t0 * NR, col1 = std::min(n, t1 * NR);
-          if (col0 < col1) run_range(0, m, col0, col1 - col0);
-        });
-        return;
-      }
+    if (n <= 6) {
+      sgemm_sq8_tn_small_n_avx2(m, n, k, codes, lda, scales, offsets, b, ldb, out, ldc);
+      return;
     }
-    run_range(0, m, 0, n);
+    sgemm_sq8_tn_blocked_driver<16, 6, 128, 256, 512>(
+        m, n, k, codes, lda, scales, offsets, b, ldb, out, ldc, pack_a_sq8_f32_mr16_avx2, pack_b_f32_nr6_avx2,
+        sgemm_ukernel_16x6_avx2_mode<0>, sgemm_ukernel_16x6_avx2_mode<1>);
     return;
   }
+#elif defined(TQ_LINALG_NEON)
+  if (n <= 8) {
+    sgemm_sq8_tn_small_n_neon(m, n, k, codes, lda, scales, offsets, b, ldb, out, ldc);
+    return;
+  }
+  sgemm_sq8_tn_blocked_driver<8, 8, 128, 256, 512>(
+      m, n, k, codes, lda, scales, offsets, b, ldb, out, ldc, pack_a_sq8_f32_mr8_neon, pack_b_f32_nr8_neon,
+      sgemm_ukernel_8x8_neon_mode<0>, sgemm_ukernel_8x8_neon_mode<1>);
+  return;
 #endif
   // Portable fallback: decode in small row tiles and delegate to native_sgemm.
   constexpr size_t fallback_tile = 128;

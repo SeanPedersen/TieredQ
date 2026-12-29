@@ -1,6 +1,6 @@
 // Native C++20 LAPACK decompositions and symmetric eigensolvers (column-major Fortran ABI):
 // - Cholesky (dpotrf) & lower-triangular inverse (dtrtri)
-// - Householder QR (dgeqrf, dorgqr) with AVX2 inner loops
+// - Householder QR (dgeqrf, dorgqr) with AVX-512 / AVX2 / NEON inner loops
 // - Blocked Householder tridiagonalization + Cuppen divide-and-conquer (Gu-Eisenstat orthogonal eigenvectors) +
 //   blocked WY back-transform (dsyevd, ssyevd, dsyevr), pushing >95% of flops into native SIMD GEMM.
 #include "tieredq_linalg_native.h"
@@ -17,6 +17,9 @@
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #define TQ_LAPACK_X86 1
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#define TQ_LAPACK_NEON 1
 #endif
 
 namespace tq::tieredq_detail {
@@ -37,9 +40,157 @@ inline void call_gemm(char ta, char tb, int m, int n, int k, double alpha, const
 }
 
 #ifdef TQ_LAPACK_X86
+inline bool lapack_has_avx512() {
+  static const bool supported =
+      __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  return supported;
+}
+
 inline bool lapack_has_avx2() {
   static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
   return supported;
+}
+
+__attribute__((target("avx512f,avx2,fma"))) double dot_f64_avx512(const double* a, const double* b, size_t n) {
+  __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
+  size_t i = 0;
+  for (; i + 16 <= n; i += 16) {
+    s0 = _mm512_fmadd_pd(_mm512_loadu_pd(a + i), _mm512_loadu_pd(b + i), s0);
+    s1 = _mm512_fmadd_pd(_mm512_loadu_pd(a + i + 8), _mm512_loadu_pd(b + i + 8), s1);
+  }
+  s0 = _mm512_add_pd(s0, s1);
+  for (; i + 8 <= n; i += 8) s0 = _mm512_fmadd_pd(_mm512_loadu_pd(a + i), _mm512_loadu_pd(b + i), s0);
+  double sum = _mm512_reduce_add_pd(s0);
+  for (; i < n; ++i) sum += a[i] * b[i];
+  return sum;
+}
+
+__attribute__((target("avx512f,avx2,fma"))) void axpy_f64_avx512(double alpha, const double* x, double* y, size_t n) {
+  const __m512d va = _mm512_set1_pd(alpha);
+  size_t i = 0;
+  for (; i + 16 <= n; i += 16) {
+    _mm512_storeu_pd(y + i, _mm512_fmadd_pd(va, _mm512_loadu_pd(x + i), _mm512_loadu_pd(y + i)));
+    _mm512_storeu_pd(y + i + 8, _mm512_fmadd_pd(va, _mm512_loadu_pd(x + i + 8), _mm512_loadu_pd(y + i + 8)));
+  }
+  for (; i + 8 <= n; i += 8) {
+    _mm512_storeu_pd(y + i, _mm512_fmadd_pd(va, _mm512_loadu_pd(x + i), _mm512_loadu_pd(y + i)));
+  }
+  for (; i < n; ++i) y[i] += alpha * x[i];
+}
+
+__attribute__((target("avx512f,avx2,fma"))) void symv_lower_col_f64_avx512(size_t m, size_t c, const double* a,
+                                                                           size_t lda, const double* x, double* y) {
+  const double* col = a + c * lda;
+  const double xc = x[c];
+  const __m512d vxc = _mm512_set1_pd(xc);
+  __m512d d0 = _mm512_setzero_pd(), d1 = _mm512_setzero_pd();
+  double acc = col[c] * xc;
+  size_t r = c + 1;
+  for (; r + 16 <= m; r += 16) {
+    const __m512d a0 = _mm512_loadu_pd(col + r);
+    const __m512d a1 = _mm512_loadu_pd(col + r + 8);
+    _mm512_storeu_pd(y + r, _mm512_fmadd_pd(a0, vxc, _mm512_loadu_pd(y + r)));
+    _mm512_storeu_pd(y + r + 8, _mm512_fmadd_pd(a1, vxc, _mm512_loadu_pd(y + r + 8)));
+    d0 = _mm512_fmadd_pd(a0, _mm512_loadu_pd(x + r), d0);
+    d1 = _mm512_fmadd_pd(a1, _mm512_loadu_pd(x + r + 8), d1);
+  }
+  d0 = _mm512_add_pd(d0, d1);
+  for (; r + 8 <= m; r += 8) {
+    const __m512d a0 = _mm512_loadu_pd(col + r);
+    _mm512_storeu_pd(y + r, _mm512_fmadd_pd(a0, vxc, _mm512_loadu_pd(y + r)));
+    d0 = _mm512_fmadd_pd(a0, _mm512_loadu_pd(x + r), d0);
+  }
+  acc += _mm512_reduce_add_pd(d0);
+  for (; r < m; ++r) {
+    const double a_rc = col[r];
+    y[r] += a_rc * xc;
+    acc += a_rc * x[r];
+  }
+  y[c] += acc;
+}
+
+__attribute__((target("avx512f,avx2,fma"))) void symv_lower_f64_avx512(size_t m, double alpha, const double* a,
+                                                                       size_t lda, const double* x, double* y) {
+  std::memset(y, 0, m * sizeof(double));
+  for (size_t c = 0; c < m; ++c) symv_lower_col_f64_avx512(m, c, a, lda, x, y);
+  const __m512d va = _mm512_set1_pd(alpha);
+  size_t i = 0;
+  for (; i + 8 <= m; i += 8) _mm512_storeu_pd(y + i, _mm512_mul_pd(va, _mm512_loadu_pd(y + i)));
+  for (; i < m; ++i) y[i] *= alpha;
+}
+
+__attribute__((target("avx512f,avx2,fma"))) void symv_lower_col_f32_avx512(size_t m, size_t c, const float* a,
+                                                                           size_t lda, const float* x, float* y) {
+  const float* col = a + c * lda;
+  const float xc = x[c];
+  const __m512 vxc = _mm512_set1_ps(xc);
+  __m512 d0 = _mm512_setzero_ps(), d1 = _mm512_setzero_ps();
+  float acc = col[c] * xc;
+  size_t r = c + 1;
+  for (; r + 32 <= m; r += 32) {
+    const __m512 a0 = _mm512_loadu_ps(col + r);
+    const __m512 a1 = _mm512_loadu_ps(col + r + 16);
+    _mm512_storeu_ps(y + r, _mm512_fmadd_ps(a0, vxc, _mm512_loadu_ps(y + r)));
+    _mm512_storeu_ps(y + r + 16, _mm512_fmadd_ps(a1, vxc, _mm512_loadu_ps(y + r + 16)));
+    d0 = _mm512_fmadd_ps(a0, _mm512_loadu_ps(x + r), d0);
+    d1 = _mm512_fmadd_ps(a1, _mm512_loadu_ps(x + r + 16), d1);
+  }
+  d0 = _mm512_add_ps(d0, d1);
+  for (; r + 16 <= m; r += 16) {
+    const __m512 a0 = _mm512_loadu_ps(col + r);
+    _mm512_storeu_ps(y + r, _mm512_fmadd_ps(a0, vxc, _mm512_loadu_ps(y + r)));
+    d0 = _mm512_fmadd_ps(a0, _mm512_loadu_ps(x + r), d0);
+  }
+  acc += _mm512_reduce_add_ps(d0);
+  for (; r < m; ++r) {
+    const float a_rc = col[r];
+    y[r] += a_rc * xc;
+    acc += a_rc * x[r];
+  }
+  y[c] += acc;
+}
+
+__attribute__((target("avx512f,avx2,fma"))) void symv_lower_f32_avx512(size_t m, float alpha, const float* a,
+                                                                       size_t lda, const float* x, float* y) {
+  std::memset(y, 0, m * sizeof(float));
+  for (size_t c = 0; c < m; ++c) symv_lower_col_f32_avx512(m, c, a, lda, x, y);
+  const __m512 va = _mm512_set1_ps(alpha);
+  size_t i = 0;
+  for (; i + 16 <= m; i += 16) _mm512_storeu_ps(y + i, _mm512_mul_ps(va, _mm512_loadu_ps(y + i)));
+  for (; i < m; ++i) y[i] *= alpha;
+}
+
+__attribute__((target("avx2,fma"))) void symv_lower_col_f64_avx2(size_t m, size_t c, const double* a, size_t lda,
+                                                                 const double* x, double* y) {
+  const double* col = a + c * lda;
+  const double xc = x[c];
+  const __m256d vxc = _mm256_set1_pd(xc);
+  __m256d d0 = _mm256_setzero_pd(), d1 = _mm256_setzero_pd();
+  double acc = col[c] * xc;
+  size_t r = c + 1;
+  for (; r + 8 <= m; r += 8) {
+    const __m256d a0 = _mm256_loadu_pd(col + r);
+    const __m256d a1 = _mm256_loadu_pd(col + r + 4);
+    _mm256_storeu_pd(y + r, _mm256_fmadd_pd(a0, vxc, _mm256_loadu_pd(y + r)));
+    _mm256_storeu_pd(y + r + 4, _mm256_fmadd_pd(a1, vxc, _mm256_loadu_pd(y + r + 4)));
+    d0 = _mm256_fmadd_pd(a0, _mm256_loadu_pd(x + r), d0);
+    d1 = _mm256_fmadd_pd(a1, _mm256_loadu_pd(x + r + 4), d1);
+  }
+  d0 = _mm256_add_pd(d0, d1);
+  for (; r + 4 <= m; r += 4) {
+    const __m256d a0 = _mm256_loadu_pd(col + r);
+    _mm256_storeu_pd(y + r, _mm256_fmadd_pd(a0, vxc, _mm256_loadu_pd(y + r)));
+    d0 = _mm256_fmadd_pd(a0, _mm256_loadu_pd(x + r), d0);
+  }
+  alignas(32) double t[4];
+  _mm256_store_pd(t, d0);
+  acc += (t[0] + t[2]) + (t[1] + t[3]);
+  for (; r < m; ++r) {
+    const double a_rc = col[r];
+    y[r] += a_rc * xc;
+    acc += a_rc * x[r];
+  }
+  y[c] += acc;
 }
 
 __attribute__((target("avx2,fma"))) double dot_f64_avx2(const double* a, const double* b, size_t n) {
@@ -150,23 +301,122 @@ __attribute__((target("avx2,fma"))) void symv_lower_f32_avx2(size_t m, float alp
   for (; i + 8 <= m; i += 8) _mm256_storeu_ps(y + i, _mm256_mul_ps(va, _mm256_loadu_ps(y + i)));
   for (; i < m; ++i) y[i] *= alpha;
 }
+#elif defined(TQ_LAPACK_NEON)
+inline double dot_f64_neon(const double* a, const double* b, size_t n) {
+  float64x2_t s0 = vdupq_n_f64(0), s1 = vdupq_n_f64(0);
+  size_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    s0 = vfmaq_f64(s0, vld1q_f64(a + i), vld1q_f64(b + i));
+    s1 = vfmaq_f64(s1, vld1q_f64(a + i + 2), vld1q_f64(b + i + 2));
+  }
+  s0 = vaddq_f64(s0, s1);
+  for (; i + 2 <= n; i += 2) s0 = vfmaq_f64(s0, vld1q_f64(a + i), vld1q_f64(b + i));
+  double sum = vaddvq_f64(s0);
+  for (; i < n; ++i) sum += a[i] * b[i];
+  return sum;
+}
+
+inline void axpy_f64_neon(double alpha, const double* x, double* y, size_t n) {
+  size_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    vst1q_f64(y + i, vfmaq_n_f64(vld1q_f64(y + i), vld1q_f64(x + i), alpha));
+    vst1q_f64(y + i + 2, vfmaq_n_f64(vld1q_f64(y + i + 2), vld1q_f64(x + i + 2), alpha));
+  }
+  for (; i + 2 <= n; i += 2) {
+    vst1q_f64(y + i, vfmaq_n_f64(vld1q_f64(y + i), vld1q_f64(x + i), alpha));
+  }
+  for (; i < n; ++i) y[i] += alpha * x[i];
+}
+
+inline void symv_lower_col_f64_neon(size_t m, size_t c, const double* a, size_t lda, const double* x, double* y) {
+  const double* col = a + c * lda;
+  const double xc = x[c];
+  float64x2_t d0 = vdupq_n_f64(0), d1 = vdupq_n_f64(0);
+  double acc = col[c] * xc;
+  size_t r = c + 1;
+  for (; r + 4 <= m; r += 4) {
+    const float64x2_t a0 = vld1q_f64(col + r);
+    const float64x2_t a1 = vld1q_f64(col + r + 2);
+    vst1q_f64(y + r, vfmaq_n_f64(vld1q_f64(y + r), a0, xc));
+    vst1q_f64(y + r + 2, vfmaq_n_f64(vld1q_f64(y + r + 2), a1, xc));
+    d0 = vfmaq_f64(d0, a0, vld1q_f64(x + r));
+    d1 = vfmaq_f64(d1, a1, vld1q_f64(x + r + 2));
+  }
+  d0 = vaddq_f64(d0, d1);
+  for (; r + 2 <= m; r += 2) {
+    const float64x2_t a0 = vld1q_f64(col + r);
+    vst1q_f64(y + r, vfmaq_n_f64(vld1q_f64(y + r), a0, xc));
+    d0 = vfmaq_f64(d0, a0, vld1q_f64(x + r));
+  }
+  acc += vaddvq_f64(d0);
+  for (; r < m; ++r) {
+    const double a_rc = col[r];
+    y[r] += a_rc * xc;
+    acc += a_rc * x[r];
+  }
+  y[c] += acc;
+}
+
+inline void symv_lower_f64_neon(size_t m, double alpha, const double* a, size_t lda, const double* x, double* y) {
+  std::memset(y, 0, m * sizeof(double));
+  for (size_t c = 0; c < m; ++c) symv_lower_col_f64_neon(m, c, a, lda, x, y);
+  size_t i = 0;
+  for (; i + 2 <= m; i += 2) vst1q_f64(y + i, vmulq_n_f64(vld1q_f64(y + i), alpha));
+  for (; i < m; ++i) y[i] *= alpha;
+}
+
+inline void symv_lower_col_f32_neon(size_t m, size_t c, const float* a, size_t lda, const float* x, float* y) {
+  const float* col = a + c * lda;
+  const float xc = x[c];
+  float32x4_t d0 = vdupq_n_f32(0), d1 = vdupq_n_f32(0);
+  float acc = col[c] * xc;
+  size_t r = c + 1;
+  for (; r + 8 <= m; r += 8) {
+    const float32x4_t a0 = vld1q_f32(col + r);
+    const float32x4_t a1 = vld1q_f32(col + r + 4);
+    vst1q_f32(y + r, vfmaq_n_f32(vld1q_f32(y + r), a0, xc));
+    vst1q_f32(y + r + 4, vfmaq_n_f32(vld1q_f32(y + r + 4), a1, xc));
+    d0 = vfmaq_f32(d0, a0, vld1q_f32(x + r));
+    d1 = vfmaq_f32(d1, a1, vld1q_f32(x + r + 4));
+  }
+  d0 = vaddq_f32(d0, d1);
+  for (; r + 4 <= m; r += 4) {
+    const float32x4_t a0 = vld1q_f32(col + r);
+    vst1q_f32(y + r, vfmaq_n_f32(vld1q_f32(y + r), a0, xc));
+    d0 = vfmaq_f32(d0, a0, vld1q_f32(x + r));
+  }
+  acc += vaddvq_f32(d0);
+  for (; r < m; ++r) {
+    const float a_rc = col[r];
+    y[r] += a_rc * xc;
+    acc += a_rc * x[r];
+  }
+  y[c] += acc;
+}
+
+inline void symv_lower_f32_neon(size_t m, float alpha, const float* a, size_t lda, const float* x, float* y) {
+  std::memset(y, 0, m * sizeof(float));
+  for (size_t c = 0; c < m; ++c) symv_lower_col_f32_neon(m, c, a, lda, x, y);
+  size_t i = 0;
+  for (; i + 4 <= m; i += 4) vst1q_f32(y + i, vmulq_n_f32(vld1q_f32(y + i), alpha));
+  for (; i < m; ++i) y[i] *= alpha;
+}
 #endif
 
 inline void symv_lower_range_f64(size_t m, size_t c0, size_t c1, const double* a, size_t lda, const double* x,
                                  double* y) {
 #ifdef TQ_LAPACK_X86
+  if (lapack_has_avx512() && m >= 16) {
+    for (size_t c = c0; c < c1; ++c) symv_lower_col_f64_avx512(m, c, a, lda, x, y);
+    return;
+  }
   if (lapack_has_avx2() && m >= 8) {
-    // Process [c0, c1) columns into zeroed y[0..m-1].
-    for (size_t c = c0; c < c1; ++c) {
-      const double* col = a + c * lda;
-      const double xc = x[c];
-      double acc = col[c] * xc;
-      if (c + 1 < m) {
-        axpy_f64_avx2(xc, col + c + 1, y + c + 1, m - (c + 1));
-        acc += dot_f64_avx2(col + c + 1, x + c + 1, m - (c + 1));
-      }
-      y[c] += acc;
-    }
+    for (size_t c = c0; c < c1; ++c) symv_lower_col_f64_avx2(m, c, a, lda, x, y);
+    return;
+  }
+#elif defined(TQ_LAPACK_NEON)
+  if (m >= 4) {
+    for (size_t c = c0; c < c1; ++c) symv_lower_col_f64_neon(m, c, a, lda, x, y);
     return;
   }
 #endif
@@ -201,8 +451,17 @@ inline void symv_lower(size_t m, double alpha, const double* a, size_t lda, cons
     return;
   }
 #ifdef TQ_LAPACK_X86
+  if (lapack_has_avx512() && m >= 16) {
+    symv_lower_f64_avx512(m, alpha, a, lda, x, y);
+    return;
+  }
   if (lapack_has_avx2() && m >= 8) {
     symv_lower_f64_avx2(m, alpha, a, lda, x, y);
+    return;
+  }
+#elif defined(TQ_LAPACK_NEON)
+  if (m >= 4) {
+    symv_lower_f64_neon(m, alpha, a, lda, x, y);
     return;
   }
 #endif
@@ -254,10 +513,17 @@ inline void symv_lower(size_t m, float alpha, const float* a, size_t lda, const 
       float* yl = partials.data() + wid * m;
       for (size_t c = wid; c < m; c += workers) {
 #ifdef TQ_LAPACK_X86
+        if (lapack_has_avx512()) {
+          symv_lower_col_f32_avx512(m, c, a, lda, x, yl);
+          continue;
+        }
         if (lapack_has_avx2()) {
           symv_lower_col_f32_avx2(m, c, a, lda, x, yl);
           continue;
         }
+#elif defined(TQ_LAPACK_NEON)
+        symv_lower_col_f32_neon(m, c, a, lda, x, yl);
+        continue;
 #endif
         const float* col = a + c * lda;
         const float xc = x[c];
@@ -279,8 +545,17 @@ inline void symv_lower(size_t m, float alpha, const float* a, size_t lda, const 
     return;
   }
 #ifdef TQ_LAPACK_X86
+  if (lapack_has_avx512() && m >= 32) {
+    symv_lower_f32_avx512(m, alpha, a, lda, x, y);
+    return;
+  }
   if (lapack_has_avx2() && m >= 16) {
     symv_lower_f32_avx2(m, alpha, a, lda, x, y);
+    return;
+  }
+#elif defined(TQ_LAPACK_NEON)
+  if (m >= 8) {
+    symv_lower_f32_neon(m, alpha, a, lda, x, y);
     return;
   }
 #endif
@@ -301,7 +576,10 @@ inline void symv_lower(size_t m, float alpha, const float* a, size_t lda, const 
 
 inline double dot_f64(const double* a, const double* b, size_t n) {
 #ifdef TQ_LAPACK_X86
+  if (lapack_has_avx512() && n >= 16) return dot_f64_avx512(a, b, n);
   if (lapack_has_avx2() && n >= 8) return dot_f64_avx2(a, b, n);
+#elif defined(TQ_LAPACK_NEON)
+  if (n >= 4) return dot_f64_neon(a, b, n);
 #endif
   double sum = 0.0;
   for (size_t i = 0; i < n; ++i) sum += a[i] * b[i];
@@ -310,8 +588,17 @@ inline double dot_f64(const double* a, const double* b, size_t n) {
 
 inline void axpy_f64(double alpha, const double* x, double* y, size_t n) {
 #ifdef TQ_LAPACK_X86
+  if (lapack_has_avx512() && n >= 16) {
+    axpy_f64_avx512(alpha, x, y, n);
+    return;
+  }
   if (lapack_has_avx2() && n >= 8) {
     axpy_f64_avx2(alpha, x, y, n);
+    return;
+  }
+#elif defined(TQ_LAPACK_NEON)
+  if (n >= 4) {
+    axpy_f64_neon(alpha, x, y, n);
     return;
   }
 #endif
