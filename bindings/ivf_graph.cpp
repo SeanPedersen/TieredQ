@@ -43,8 +43,7 @@ tq::TieredQKernel parse_kernel(const std::string& name) {
 nb::dict params_dict(const tq::IVFGraphSearch& p) {
   nb::dict out;
   out["shortlist"] = p.shortlist; out["fine_cells"] = p.fine_cells; out["rerank"] = p.rerank;
-  out["refine"] = p.refine; out["hops"] = p.hops; out["expand_from"] = p.expand_from;
-  out["expand_k"] = p.expand_k; out["expand_exact"] = p.expand_exact; out["ef"] = p.ef;
+  out["refine"] = p.refine; out["ef"] = p.ef;
   return out;
 }
 }  // namespace
@@ -82,18 +81,13 @@ class PythonIVFGraphIndex {
   }
 
   tq::IVFGraphSearch params(double effort, OptionalWidth shortlist, OptionalWidth fine_cells,
-                                OptionalWidth rerank, OptionalWidth refine, OptionalWidth hops,
-                                OptionalWidth expand_from, OptionalWidth expand_k, OptionalWidth expand_exact,
+                                OptionalWidth rerank, OptionalWidth refine,
                                 OptionalWidth ef, const std::string& kernel) const {
     auto p = index_.search_params(effort);
     p.shortlist = shortlist.value_or(p.shortlist);
     p.fine_cells = fine_cells.value_or(p.fine_cells);
     p.rerank = rerank.value_or(p.rerank);
     p.refine = refine.value_or(p.refine);
-    p.hops = hops.value_or(p.hops);
-    p.expand_from = expand_from.value_or(p.expand_from);
-    p.expand_k = expand_k.value_or(p.expand_k);
-    p.expand_exact = expand_exact.value_or(p.expand_exact);
     p.ef = ef.value_or(p.ef);
     p.kernel = parse_kernel(kernel);
     return p;
@@ -158,13 +152,10 @@ void bind_ivf_graph(nb::module_& module) {
       }, "effort"_a = 1.0, "Search widths search() uses at this effort.")
       .def("search", [](const PythonIVFGraphIndex& self, const FloatArray& queries, size_t k, double effort,
                         OptionalWidth shortlist, OptionalWidth fine_cells, OptionalWidth rerank, OptionalWidth refine,
-                        OptionalWidth hops, OptionalWidth expand_from, OptionalWidth expand_k,
-                        OptionalWidth expand_exact, OptionalWidth ef, const std::string& kernel) {
-        return self.search(queries, k, self.params(effort, shortlist, fine_cells, rerank, refine, hops, expand_from,
-                                                   expand_k, expand_exact, ef, kernel));
+                        OptionalWidth ef, const std::string& kernel) {
+        return self.search(queries, k, self.params(effort, shortlist, fine_cells, rerank, refine, ef, kernel));
       }, "queries"_a.noconvert(), "k"_a = 10, nb::kw_only(), "effort"_a = 1.0, "shortlist"_a = nb::none(),
-         "fine_cells"_a = nb::none(), "rerank"_a = nb::none(), "refine"_a = nb::none(), "hops"_a = nb::none(),
-         "expand_from"_a = nb::none(), "expand_k"_a = nb::none(), "expand_exact"_a = nb::none(), "ef"_a = nb::none(),
+         "fine_cells"_a = nb::none(), "rerank"_a = nb::none(), "refine"_a = nb::none(), "ef"_a = nb::none(),
          "kernel"_a = "automatic",
          "(scores, ids) of the k nearest rows per query (float32, 1-D or rows x dimensions), best first; missing\n"
          "slots hold id 2**32-1 and score -inf. effort scales the default widths (1: about the prototype's\n"

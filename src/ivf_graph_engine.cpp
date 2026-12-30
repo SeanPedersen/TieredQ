@@ -747,66 +747,6 @@ void QueryEngine::append_final(const float* query, const uint32_t* records, size
   for (size_t i = 0; i < count; ++i) best_.emplace_back(scores_[i], records[i]);
 }
 
-void QueryEngine::expand(const float* query) {
-  const auto& s = state_;
-  const size_t fan = params_.expand_k;
-  touched_words_.clear();
-  auto first_visit = [&](uint32_t rec) {
-    const uint32_t w = rec >> 6;
-    uint64_t& word = seen_[w];
-    const uint64_t bit = uint64_t{1} << (rec & 63);
-    if (word & bit) return false;
-    if (word == 0) touched_words_.push_back(w);
-    word |= bit;
-    return true;
-  };
-  for (const auto& b : best_) first_visit(b.second & record_mask);
-  for (uint32_t hop = 0; hop < params_.hops; ++hop) {
-    const size_t from = std::min<size_t>(params_.expand_from, best_.size());
-    std::partial_sort(best_.begin(), best_.begin() + std::ptrdiff_t(from), best_.end());
-    positions_.clear();
-    for (size_t i = 0; i < from; ++i) {
-      if (best_[i].second & expanded_bit) continue;
-      const uint32_t rec = best_[i].second;
-      best_[i].second = rec | expanded_bit;
-      const uint32_t begin = s.graph_offsets[rec];
-      const uint32_t end = std::min<uint32_t>(s.graph_offsets[rec + 1], begin + uint32_t(fan));
-      for (uint32_t e = begin; e < end; ++e)
-        if (first_visit(s.graph[e])) positions_.push_back(s.graph[e]);
-    }
-    if (positions_.empty()) break;
-    const size_t count = positions_.size();
-    if (s.sketch_suffix.empty()) {
-      scores_.resize(count);
-      if (s.has_nav()) {
-        for (size_t i = 0; i < count; ++i) scores_[i] = score_nav(positions_[i]);
-      } else {
-        for (size_t i = 0; i < count; ++i) scores_[i] = score_final_fast(query, positions_[i]);
-      }
-    } else {
-      hi_dots_.resize(count);
-      suffix_dots_.resize(count);
-      kernels_.plane_rows(sketch_w_.data(), s.sketch_hi.data(), plane_bytes, positions_.data(), count, hi_dots_.data());
-      kernels_.suffix_rows(sketch_w_.data(), tail_blocks_, s.sketch_suffix.data(), suffix_bytes_, positions_.data(),
-                           count, suffix_dots_.data());
-      scores_.resize(count);
-      const float full_t0_step = s.sketch_full_affine.step[0];
-      const float full_resid_step = resid_weight_ * s.sketch_full_affine.step[1];
-      const float full_eff_offset = sketch_offset_ + s.sketch_full_affine.lo[0] - resid_weight_ * s.sketch_full_affine.lo[1];
-      for (size_t i = 0; i < count; ++i) {
-        const uint32_t rec = positions_[i];
-        const uint16_t* terms = s.sketch_full_terms.data() + 2 * size_t(rec);
-        scores_[i] = float(terms[0]) * full_t0_step + full_eff_offset + cell_score(s.record_cell[rec]) +
-                     sketch_scale_ * float(4 * hi_dots_[i] + suffix_dots_[i]) - full_resid_step * float(terms[1]);
-      }
-    }
-    select_smallest(scores_.data(), count, params_.expand_exact, selection_, select_);
-    for (auto& sel : selection_) sel = positions_[sel];
-    append_final(query, selection_.data(), selection_.size(), false);
-  }
-  for (const uint32_t w : touched_words_) seen_[w] = 0;
-}
-
 void QueryEngine::walk_graph(const float* query, uint32_t ef, bool use_nav) {
   const auto& s = state_;
   const size_t dims = s.dimensions();
@@ -937,7 +877,7 @@ void QueryEngine::finish(size_t slot, const float* query, size_t k, std::vector<
 
   best_.clear();
   const bool use_walk = params_.ef > 0 && s.graph_k > 0;
-  const bool use_nav = (use_walk || nav_only_ || (params_.hops > 0 && s.sketch_suffix.empty())) && s.has_nav();
+  const bool use_nav = (use_walk || nav_only_) && s.has_nav();
   if (use_nav) prepare_nav(z, resid_[slot]);
   if (!nav_only_) prepare_final(slot, query);
 
@@ -953,8 +893,6 @@ void QueryEngine::finish(size_t slot, const float* query, size_t k, std::vector<
     const uint32_t beam = use_nav ? std::max({params_.ef, params_.rerank, uint32_t(k)})
                                   : std::max<uint32_t>(params_.ef, uint32_t(k));
     walk_graph(query, beam, use_nav);
-  } else if (params_.hops > 0 && s.graph_k > 0 && !best_.empty()) {
-    expand(query);
   }
 
   if (nav_only_) {

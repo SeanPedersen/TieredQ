@@ -403,7 +403,6 @@ IVFGraphSearch IVFGraphConfig::automatic_graph_search(uint32_t lists) {
   p.fine_cells = 2 * p.shortlist;
   p.rerank = 48;
   p.refine = 0;
-  p.hops = 0;
   p.ef = 0;
   return p;
 }

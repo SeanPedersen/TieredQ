@@ -264,7 +264,7 @@ void low_dims_without_graph() {
   config.dimensions = dims;
   config.graph_k = 0;
   const auto index = IVFGraphIndex::build(config, data.data(), rows);
-  require(index.config().pca_dims == 128 && index.graph_k() == 0 && index.search_params().hops == 0 &&
+  require(index.config().pca_dims == 128 && index.graph_k() == 0 &&
               index.search_params().ef == 0,
           "no graph");
   // Data seeds gave 0.909-0.960; the bound sits below that spread.

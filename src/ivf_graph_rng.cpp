@@ -138,7 +138,6 @@ void build_graph(IVFGraphIndex::State& state, const float* rows, const HeldProje
   const size_t pca = state.pca_dims, dims = state.dimensions(), block = QueryEngine::block_queries;
   const size_t cand_k = std::min<size_t>(n, std::max<size_t>(48, 2 * max_deg) + 1);
   IVFGraphSearch self = params;
-  self.hops = 0;
   self.ef = 0;
   self.rerank = std::max<uint32_t>(self.rerank, uint32_t(cand_k));
   self.refine = state.sketch_suffix.empty() ? 0u : std::max<uint32_t>(self.refine, uint32_t(cand_k) * 2);

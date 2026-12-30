@@ -50,7 +50,6 @@ class QueryEngine {
   void fill_centroids_of(const uint32_t* records, size_t count);
   void fill_centroid_tile(uint8_t cid) const;
   void append_final(const float* query, const uint32_t* records, size_t count, bool use_nav);
-  void expand(const float* query);
   void walk_graph(const float* query, uint32_t ef, bool use_nav);
 
   const IVFGraphIndex::State& state_;

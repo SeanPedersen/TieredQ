@@ -82,8 +82,6 @@ void check_index(const State& s) {
 
 void check_search(const IVFGraphSearch& p) {
   if (!p.shortlist || !p.fine_cells || !p.rerank) throw std::invalid_argument("IVFGraphSearch: widths must be positive");
-  if (p.hops && (!p.expand_from || !p.expand_k || !p.expand_exact))
-    throw std::invalid_argument("IVFGraphSearch: graph hops need positive expand widths");
 }
 }  // namespace
 
@@ -117,7 +115,6 @@ IVFGraphSearch IVFGraphIndex::search_params(double effort) const {
     } else {
       p.rerank = scaled(16.0 * root_e);
     }
-    p.hops = 0;
     p.ef = scaled(32.0 * effort);
     // Sparse cells benefit from a broader set of seeds more than from expanding a wider graph beam.
     constexpr double sparse_cell_rows = 4.0;
@@ -137,7 +134,6 @@ IVFGraphSearch IVFGraphIndex::search_params(double effort) const {
   p.fine_cells = std::min(scaled(2.5 * list_scale * effort), uint32_t(p.shortlist * state_->fine_per_coarse));
   p.refine = scaled(140.0 * effort);
   p.rerank = scaled(20.0 * std::sqrt(effort));
-  p.hops = 0;
   p.ef = 0;
   return p;
 }

@@ -34,11 +34,7 @@ struct IVFGraphSearch {
   uint32_t fine_cells = 80;   // fine cells whose sketches are scanned
   uint32_t rerank = 20;       // sketch survivors scored by the final store
   uint32_t refine = 140;      // MSB-pass survivors completed to exact 4-bit sketch scores (0: rank on the MSB pass)
-  uint32_t hops = 1;          // graph expansion rounds (ignored without a graph)
-  uint32_t expand_from = 16;  // best results whose neighbours are expanded per round
-  uint32_t expand_k = 16;     // neighbours per expanded result
-  uint32_t expand_exact = 8;  // expanded neighbours scored by the final store per round
-  uint32_t ef = 0;            // best-first graph search beam width (> 0 replaces fixed-hop expand when a graph exists)
+  uint32_t ef = 0;            // best-first graph search beam width (0, or no graph: IVF only)
   TieredQKernel kernel = TieredQKernel::automatic;  // automatic, scalar, avx2, avx512 or neon
 };
 
