@@ -494,6 +494,8 @@ void flat_three_bit_split_regression_test() {
     require(FastFine::candidate_depth_for(10,100'000,0.11)==192,"high-residual split inflated 100K candidate depth");
     const size_t depth_1m=FastFine::candidate_depth_for(10,1'000'000,0.11);
     require(depth_1m>=450 && depth_1m<=550,"high-residual 1M candidate depth out of expected range");
+    require(FastFine::candidate_depth_for(10,1'000'000,0.11,64)==depth_1m,"low-dimensional prefixes lost candidates");
+    require(FastFine::candidate_depth_for(10,1'000'000,0.11,768)==192,"wide prefixes scan more candidates than they need");
     require(FastFine::candidate_depth_for(10,100'000'000,0.11)==tq::tieredq_detail::split_max_auto_candidates,
             "high-residual candidate depth exceeded auto cap");
     require(FastFine::candidate_depth_for(400,100'000'000,0.11)==1600,"large-k candidate depth dropped below 4k");

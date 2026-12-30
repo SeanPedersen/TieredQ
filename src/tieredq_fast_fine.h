@@ -30,6 +30,10 @@ constexpr size_t split_candidates_per_k_multiplier=4;
 constexpr double split_depth_residual_floor=0.05;
 constexpr double split_depth_residual_scale=8.0;
 constexpr size_t split_max_auto_candidates=1024;
+// The variance a dropped residual adds to a prefix score falls with 1 / dimensions, so above this width refitted
+// prefixes need fewer extra candidates (#54: Landmark, d = 768, loses no recall@10 at 192 of the 435 it scanned;
+// GloVe, d = 100, still gains at 1,024). Prefixes sharing the full code's metadata keep the full depth.
+constexpr size_t split_depth_reference_dimensions=128;
 // Automatic prefix planner targets <= 12% residual variance and rejects/relaxes plans above 15% (#89).
 constexpr double split_target_residual=0.12;
 constexpr double split_max_acceptable_residual=0.15;
@@ -109,11 +113,13 @@ struct FastFine {
     size_t stride;
   };
 
-  static size_t candidate_depth_for(size_t k,size_t documents,double residual) {
+  static size_t candidate_depth_for(size_t k,size_t documents,double residual,
+                                    size_t dimensions=split_depth_reference_dimensions) {
     size_t depth=std::max(split_min_candidates,k*split_candidates_per_k_multiplier);
     if (residual>split_depth_residual_floor && documents>depth) {
       const double excess=residual-split_depth_residual_floor;
-      const double scaled=std::sqrt(double(documents))*excess*split_depth_residual_scale;
+      const double narrowing=std::min(1.0,double(split_depth_reference_dimensions)/double(dimensions));
+      const double scaled=std::sqrt(double(documents))*excess*split_depth_residual_scale*narrowing;
       const size_t adaptive=std::min(split_max_auto_candidates,size_t(std::ceil(scaled)));
       depth=std::max(depth,adaptive);
     }
@@ -121,7 +127,8 @@ struct FastFine {
   }
 
   size_t candidate_depth(size_t k,size_t documents) const {
-    return candidate_depth_for(k,documents,prefix_residual);
+    return candidate_depth_for(k,documents,prefix_residual,
+                               refitted ? prefix.config().dimensions : split_depth_reference_dimensions);
   }
 
   static double compute_prefix_residual(const std::vector<Tier>& tiers,
