@@ -16,8 +16,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <istream>
 #include <limits>
+#include <memory>
+#include <span>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <vector>
 namespace tq::tieredq_detail {
@@ -113,19 +117,40 @@ template<class Write> void install_file(const std::string& path,const Write& wri
 }
 // Header: magic[8], version, kind, model offset/length, payload offset/length,
 // row count, model checksum, payload checksum (80 bytes).
-inline void save_file(const std::string& path, const std::vector<uint8_t>& model,
+inline void write_container(std::ostream& out, const std::vector<uint8_t>& model,
                const std::vector<uint8_t>& payload, uint64_t rows, uint32_t kind) {
   Writer w; for (char c: std::array<char,8>{'T','I','E','R','E','D','Q','\0'}) w.data.push_back(uint8_t(c));
   // The container version and codec recipe have independent version numbers.
   w.u32(1); w.u32(kind); w.u64(80); w.u64(model.size()); w.u64(80+model.size()); w.u64(payload.size());
   w.u64(rows); w.u64(checksum(model.data(),model.size())); w.u64(checksum(payload.data(),payload.size())); w.u64(0);
-  install_file(path,[&](std::ostream& out) {
-    for (const std::vector<uint8_t>* part:{&std::as_const(w.data),&model,&payload}) out.write(reinterpret_cast<const char*>(part->data()),std::streamsize(part->size()));
-  });
+  for (const std::vector<uint8_t>* part:{&std::as_const(w.data),&model,&payload}) out.write(reinterpret_cast<const char*>(part->data()),std::streamsize(part->size()));
 }
+inline void save_file(const std::string& path, const std::vector<uint8_t>& model,
+               const std::vector<uint8_t>& payload, uint64_t rows, uint32_t kind) {
+  install_file(path,[&](std::ostream& out) { write_container(out,model,payload,rows,kind); });
+}
+// Streams over bytes in memory, without copying them; the bytes outlive the stream.
+struct AppendBuffer final : std::streambuf {
+  std::vector<uint8_t>& bytes;
+  explicit AppendBuffer(std::vector<uint8_t>& target) : bytes(target) {}
+  std::streamsize xsputn(const char* data,std::streamsize count) override {
+    bytes.insert(bytes.end(),data,data+count);
+    return count;
+  }
+  int_type overflow(int_type value) override {
+    if (!traits_type::eq_int_type(value,traits_type::eof())) bytes.push_back(uint8_t(value));
+    return traits_type::not_eof(value);
+  }
+};
+struct ByteStream final : private std::streambuf, public std::istream {
+  explicit ByteStream(std::span<const uint8_t> bytes) : std::istream(static_cast<std::streambuf*>(this)) {
+    auto* first=const_cast<char*>(reinterpret_cast<const char*>(bytes.data()));  // only read
+    setg(first,first,first+bytes.size());
+  }
+};
 constexpr size_t header_bytes=80;
 struct Header { uint64_t model_length,payload_length,rows,model_hash,payload_hash; uint32_t kind; };
-inline Header read_header(std::ifstream& in, size_t file_bytes, uint32_t kind) {
+inline Header read_header(std::istream& in, size_t file_bytes, uint32_t kind) {
   if (file_bytes<header_bytes) bad("truncated header");
   std::vector<uint8_t> data(header_bytes);
   in.read(reinterpret_cast<char*>(data.data()),data.size()); if (!in) bad("read failed");
@@ -138,23 +163,27 @@ inline Header read_header(std::ifstream& in, size_t file_bytes, uint32_t kind) {
   return {ml,pl,rows,mh,ph,actual_kind};
 }
 // Checked header and model; the stream is left at the payload for in-place parsing.
-struct OpenFile { std::ifstream in; Header header; std::vector<uint8_t> model; };
-inline OpenFile open_file(const std::string& path, uint32_t kind) {
-  OpenFile file{std::ifstream(path,std::ios::binary|std::ios::ate),{},{}};
-  if (!file.in) bad("cannot open "+path);
-  const auto end=file.in.tellg(); file.in.seekg(0);
-  file.header=read_header(file.in,static_cast<size_t>(end),kind);
+struct OpenFile { std::unique_ptr<std::istream> in; Header header; std::vector<uint8_t> model; };
+inline OpenFile open_container(std::unique_ptr<std::istream> in,size_t bytes,uint32_t kind) {
+  OpenFile file{std::move(in),{},{}};
+  file.header=read_header(*file.in,bytes,kind);
   file.model.resize(file.header.model_length);
-  file.in.read(reinterpret_cast<char*>(file.model.data()),file.model.size()); if (!file.in) bad("read failed");
+  file.in->read(reinterpret_cast<char*>(file.model.data()),file.model.size()); if (!*file.in) bad("read failed");
   if (file.header.model_hash!=checksum(file.model.data(),file.model.size())) bad("checksum mismatch");
   return file;
+}
+inline OpenFile open_file(const std::string& path, uint32_t kind) {
+  auto in=std::make_unique<std::ifstream>(path,std::ios::binary|std::ios::ate);
+  if (!*in) bad("cannot open "+path);
+  const auto end=in->tellg(); in->seekg(0);
+  return open_container(std::move(in),static_cast<size_t>(end),kind);
 }
 // Buffered payload reader that checksums every byte it consumes; finish() verifies the whole payload.
 struct StreamReader {
   static constexpr size_t buffer_bytes=size_t(1)<<20;
-  std::ifstream& in; size_t left; uint64_t hash=checksum_seed;
+  std::istream& in; size_t left; uint64_t hash=checksum_seed;
   std::vector<uint8_t> buffer; size_t pos=0,end=0;
-  StreamReader(std::ifstream& stream,size_t length) : in(stream),left(length),buffer(std::min(length,buffer_bytes)) {}
+  StreamReader(std::istream& stream,size_t length) : in(stream),left(length),buffer(std::min(length,buffer_bytes)) {}
   size_t remaining() const { return end-pos+left; }
   void bytes(void* out,size_t n) {
     if (n>remaining()) bad("truncated metadata");
@@ -223,7 +252,7 @@ struct File { std::vector<uint8_t> model,payload; uint64_t rows; uint32_t kind; 
 inline File load_file(const std::string& path, uint32_t kind) {
   auto file=open_file(path,kind);
   std::vector<uint8_t> payload(file.header.payload_length);
-  file.in.read(reinterpret_cast<char*>(payload.data()),payload.size()); if (!file.in) bad("read failed");
+  file.in->read(reinterpret_cast<char*>(payload.data()),payload.size()); if (!*file.in) bad("read failed");
   if (file.header.payload_hash!=checksum(payload.data(),payload.size())) bad("checksum mismatch");
   return {std::move(file.model),std::move(payload),file.header.rows,file.header.kind};
 }

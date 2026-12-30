@@ -6,10 +6,12 @@
 #include "arrays.h"
 #include "live_rows.h"
 #include "training.h"
+#include <nanobind/stl/filesystem.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/unique_ptr.h>
 #include <algorithm>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -27,6 +29,9 @@ tq::TieredQIndexMode parse_index_mode(const std::string& mode) {
 
 class PythonIndex {
  public:
+  using Index = tq::TieredQIndex;
+  explicit PythonIndex(tq::TieredQIndex index)
+      : config_(index.codec().config()), mode_(index.mode()), index_(std::move(index)) {}
   PythonIndex(uint32_t dimensions, uint32_t code_bits, const std::string& mode, const std::string& metric,
               std::optional<double> allocation_power, uint32_t max_scan_bits,
               bool fine_tiers, uint32_t max_tier_bits, uint32_t scale_search_stride, uint32_t manifolds)
@@ -132,12 +137,12 @@ class PythonIndex {
     index.search_batch(queries.data(), shape.rows, k, result.scores.data(), result.ids.data(), options);
     return result;
   }
-  void save(const std::string& path) const {
+  void save(const std::filesystem::path& path) const {
     std::shared_lock lock(mutex_);
-    trained().save(path);
+    trained().save(path.string());
   }
-  static std::unique_ptr<PythonIndex> load(const std::string& path) {
-    return std::unique_ptr<PythonIndex>(new PythonIndex(tq::TieredQIndex::load(path)));
+  static std::unique_ptr<PythonIndex> load(const std::filesystem::path& path) {
+    return std::unique_ptr<PythonIndex>(new PythonIndex(tq::TieredQIndex::load(path.string())));
   }
   void set_query_decoder(Matrix basis, Matrix centroids, Matrix corr_dirs, FloatArray scale, FloatArray offset) {
     std::unique_lock lock(mutex_);
@@ -149,8 +154,6 @@ class PythonIndex {
   }
 
  private:
-  explicit PythonIndex(tq::TieredQIndex index)
-      : config_(index.codec().config()), mode_(index.mode()), index_(std::move(index)) {}
   const tq::TieredQIndex& trained() const {
     if (!index_) throw std::runtime_error("add() at least 2 rows before searching");
     return *index_;
@@ -235,12 +238,20 @@ void bind_index(nb::module_& module) {
            nb::call_guard<nb::gil_scoped_release>(), query_decoder_doc)
       .def("clear_query_decoder", &PythonIndex::clear_query_decoder, nb::call_guard<nb::gil_scoped_release>())
       .def("save", &PythonIndex::save, "path"_a, nb::call_guard<nb::gil_scoped_release>())
-      .def_static("load", [](const std::string& path) {
+      .def_static("load", [](const std::filesystem::path& path) {
         std::unique_ptr<PythonIndex> index;
         { nb::gil_scoped_release release; index=PythonIndex::load(path); }
         index->warn_if_scalar();
         return index;
-      }, "path"_a);
+      }, "path"_a)
+      .def_static("from_bytes", [](const nb::bytes& data) {
+        const auto bytes = byte_vector(data);
+        std::unique_ptr<PythonIndex> index;
+        { nb::gil_scoped_release release; index = std::make_unique<PythonIndex>(tq::TieredQIndex::deserialize(bytes)); }
+        index->warn_if_scalar();
+        return index;
+      }, "data"_a);
+  bind_bytes(index, "The bytes save() writes, for from_bytes(). Pickling uses them.");
   bind_live_rows(index);
 }
 }  // namespace tieredq_python

@@ -16,7 +16,8 @@
 // - Encoded rows (encode, score, decode): code_bytes() packed code bytes, then metadata_bytes: the centroid id (one
 //   byte), the scale and the centroid correction (little-endian binary16 each). bytes_per_vector() is their sum.
 // - Persistence: save/load files carry checksums and are fully validated (format, shapes, trailing bytes) before load
-//   returns. serialize/deserialize bytes are validated the same way but carry no checksum; an engine embedding them
+//   returns. TieredQ and TieredQIVFIndex
+//   serialize/deserialize bytes are validated the same way but carry no checksum; an engine embedding them
 //   checks integrity in its own container.
 // - Seeding: a seed reproduces training for one toolchain and BLAS backend. Library distributions and BLAS differ across
 //   platforms, so persist trained models instead of retraining to share them.
@@ -79,7 +80,7 @@ class AtomicSharedPtr {
 
 struct FastFine; class FastRowReader; class StageProfile; struct FastScanCache; struct FastQueryBasis; struct PackedQueryDecoder; struct DecodeRows; struct DecodeScratch; struct EncoderData; class LazyEncoder;
                            struct TrainingRows;
-                           struct CoarseQuantizer; struct CoarseRouter; struct Writer; struct Reader; struct TieredQAccess; }
+                           struct CoarseQuantizer; struct CoarseRouter; struct Writer; struct Reader; struct OpenFile; struct TieredQAccess; }
 enum class TieredQIndexMode { fast, full };
 enum class TieredQKernel { automatic, scalar, avx2, avx512, neon };
 // Similarity an index serves; scores are always larger-is-better. Cosine normalizes rows and queries. L2 lifts rows
@@ -471,9 +472,15 @@ class TieredQIndex {
   // representations unsupported by local native kernels; absent exact-mode caches fall back.
   void search_batch_fast(const float* queries, size_t rows, size_t k,
                          float* scores, uint32_t* ids) const;
+  // The bytes that save() writes, checksum included.
+  std::vector<uint8_t> serialize() const;
+  static TieredQIndex deserialize(const std::vector<uint8_t>& bytes);
   void save(const std::string& path) const;
   static TieredQIndex load(const std::string& path);
  private:
+  using ContainerSink=std::function<void(const std::vector<uint8_t>& model,const std::vector<uint8_t>& payload,uint32_t kind)>;
+  void write_container(const ContainerSink& sink) const;
+  static TieredQIndex read_container(tieredq_detail::OpenFile file);
   std::vector<uint8_t> rows_payload() const;
   // Model-space searches; the public searches lift queries once and map the scores they return.
   // allowed: the documents a search may return, one entry per manifold; empty for all.
@@ -839,7 +846,8 @@ class TieredQIVFIndex {
   void document_rows(const uint32_t* documents, size_t count, uint8_t* rows) const;
   // Self-contained bytes (model, lists and fast payload) for an engine's own storage container.
   std::vector<uint8_t> serialize() const;
-  static TieredQIVFIndex deserialize(const std::vector<uint8_t>& bytes);
+  // tier_path as for load(), which also looks next to its file.
+  static TieredQIVFIndex deserialize(const std::vector<uint8_t>& bytes, const std::string& tier_path = {});
   void save(const std::string& path) const;
   // An external tier attached from a file is attached again: from tier_path, or else from a file of its name next to
   // path or where it was. Without such a file the index loads without its tier; one that does not match throws.

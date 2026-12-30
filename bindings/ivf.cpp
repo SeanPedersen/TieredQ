@@ -194,6 +194,15 @@ void bind_ivf(nb::module_& module) {
                   "next to path or where it was. Without such a file the index loads without them; a file written for\n"
                   "another index or build raises RuntimeError.",
                   nb::call_guard<nb::gil_scoped_release>());
+  index.def_static("from_bytes", [](const nb::bytes& data, const std::optional<std::filesystem::path>& refine_path) {
+    const auto bytes = byte_vector(data);
+    nb::gil_scoped_release release;
+    return std::make_unique<PythonIVFIndex>(
+        tq::TieredQIVFIndex::deserialize(bytes, refine_path ? refine_path->string() : std::string()));
+  }, "data"_a, nb::kw_only(), "refine_path"_a = nb::none(),
+     "Index from to_bytes(). A refine file is attached again from where it was, or from refine_path.");
+  bind_bytes(index, "The index as bytes for from_bytes(), without a checksum. A refine_path file is named in them, not\n"
+                    "included, and refine rows attached from RAM are left out. Pickling uses the same bytes.");
   bind_ivf_tier(index);
   bind_ivf_live(module, index);
 }

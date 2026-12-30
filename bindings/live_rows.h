@@ -1,10 +1,11 @@
-// The id API that indexes share in Python: add_with_ids, contains, remove and prepare_filter. Self offers
+// What indexes share in Python: to_bytes and pickling, and the id API add_with_ids, contains, remove and prepare_filter. Self offers
 // add(rows, ids), read(action) and change(action) over an index with that API.
 #pragma once
 #include "arrays.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 #include <stdexcept>
+#include <vector>
 
 namespace tieredq_python {
 using IdVector = nb::ndarray<nb::numpy, const uint64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
@@ -31,6 +32,30 @@ struct AllowList {
     return ids ? &own.emplace(index.make_filter(ids->data(), ids->shape(0))) : prepared;
   }
 };
+
+inline std::vector<uint8_t> byte_vector(const nb::bytes& data) {
+  const auto* begin = static_cast<const uint8_t*>(data.data());
+  return {begin, begin + data.size()};
+}
+
+// to_bytes and pickling. Self names its library Index and is constructible from one.
+template<class Self> void bind_bytes(nb::class_<Self>& index, const char* doc) {
+  const auto to_bytes = [](const Self& self) {
+    std::vector<uint8_t> bytes;
+    {
+      nb::gil_scoped_release release;
+      bytes = self.read([](const auto& i) { return i.serialize(); });
+    }
+    return nb::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+  };
+  index.def("to_bytes", to_bytes, doc)
+      .def("__getstate__", to_bytes)
+      .def("__setstate__", [](Self& self, const nb::bytes& data) {
+        const auto bytes = byte_vector(data);
+        nb::gil_scoped_release release;
+        new (&self) Self(Self::Index::deserialize(bytes));
+      });
+}
 
 template<class Self> void bind_live_rows(nb::class_<Self>& index) {
   using namespace nb::literals;

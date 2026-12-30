@@ -153,9 +153,10 @@ void TieredQIVFIndex::attach_saved_tier(const std::string& index_path,const std:
   if (saved.path.empty()) return;
   const auto name=std::filesystem::path(saved.path).filename();
   std::string mismatch;
-  for (const auto& path:{(std::filesystem::path(index_path).parent_path()/name).string(),saved.path}) {
+  const std::string beside=index_path.empty() ? std::string() : (std::filesystem::path(index_path).parent_path()/name).string();
+  for (const auto& path:{beside,saved.path}) {
     std::error_code ignored;
-    if (!std::filesystem::exists(path,ignored)) continue;
+    if (path.empty() || !std::filesystem::exists(path,ignored)) continue;
     try { attach(path); return; }
     catch (const std::exception& error) { mismatch=path+": "+error.what(); }
   }

@@ -1069,14 +1069,16 @@ void TieredQIVFIndex::read_router(Reader& reader) {
   router_=std::make_shared<const CoarseRouter>(CoarseRouter::deserialize(*coarse_,searchable_rows(),*router_config_,bytes));
 }
 
-TieredQIVFIndex TieredQIVFIndex::deserialize(const std::vector<uint8_t>& bytes) {
+TieredQIVFIndex TieredQIVFIndex::deserialize(const std::vector<uint8_t>& bytes,const std::string& tier_path) {
   tieredq_detail::Reader reader{bytes};
   const uint64_t model_length=reader.u64();
   reject_nested_payload(uint32_t(model_length),uint32_t(model_length>>32));
   if (model_length>reader.remaining()) bad("truncated IVF model");
   std::vector<uint8_t> model(model_length);
   reader.bytes(model.data(),model.size());
-  return read_payload(TieredQ::deserialize(model),reader);
+  auto index=read_payload(TieredQ::deserialize(model),reader);
+  index.attach_saved_tier({},tier_path);
+  return index;
 }
 
 void TieredQIVFIndex::save(const std::string& path) const {
@@ -1097,7 +1099,7 @@ TieredQIVFIndex TieredQIVFIndex::load(const std::string& path,const std::string&
   }
   auto loaded = [&] {
     auto file=tieredq_detail::open_file(path,tieredq_detail::ivf_index_file_kind);
-    tieredq_detail::StreamReader reader(file.in,size_t(file.header.payload_length));
+    tieredq_detail::StreamReader reader(*file.in,size_t(file.header.payload_length));
     auto parse=[&] {
       auto model=TieredQ::deserialize(file.model);
       file.model=std::vector<uint8_t>();

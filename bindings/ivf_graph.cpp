@@ -5,8 +5,10 @@
 #include "live_rows.h"
 #include "training.h"
 #include <tieredq/ivf_graph.h>
+#include <nanobind/stl/filesystem.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -54,6 +56,7 @@ nb::dict params_dict(const tq::IVFGraphSearch& p) {
 
 class PythonIVFGraphIndex {
  public:
+  using Index = tq::IVFGraphIndex;
   explicit PythonIVFGraphIndex(tq::IVFGraphIndex index) : index_(std::move(index)) {}
 
   static PythonIVFGraphIndex build(Matrix rows, std::optional<uint32_t> coarse_lists, uint32_t fine_per_coarse,
@@ -91,12 +94,6 @@ class PythonIVFGraphIndex {
     std::unique_lock lock(*mutex_);
     action(index_);
   }
-  static PythonIVFGraphIndex deserialize(nb::bytes data) {
-    const auto* begin = static_cast<const uint8_t*>(data.data());
-    std::vector<uint8_t> bytes(begin, begin + data.size());
-    nb::gil_scoped_release release;
-    return PythonIVFGraphIndex(tq::IVFGraphIndex::deserialize(bytes));
-  }
 
   tq::IVFGraphSearch params(double effort, OptionalWidth shortlist, OptionalWidth fine_cells,
                                 OptionalWidth rerank, OptionalWidth refine,
@@ -127,15 +124,6 @@ class PythonIVFGraphIndex {
       }
       return result_tuple(std::move(result));
     });
-  }
-  nb::bytes serialize() const {
-    std::vector<uint8_t> bytes;
-    {
-      nb::gil_scoped_release release;
-      std::shared_lock lock(*mutex_);
-      bytes = index_.serialize();
-    }
-    return nb::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size());
   }
   nb::dict build_stats() const {
     const auto s = read([](const auto& i) { return i.build_stats(); });
@@ -173,14 +161,18 @@ void bind_ivf_graph(nb::module_& module) {
                   "projections: how the build keeps the rows' PCA projections, 'fp32', 'fp16' (half the RAM) or\n"
                   "'stream' (re-projected per stage, lowest RAM); fp16 and stream give a slightly different partition.\n"
                   "None: 'stream' when dimensions <= 2 x pca_dims, else 'fp16'.")
-      .def_static("deserialize", &PythonIVFGraphIndex::deserialize, "data"_a,
-                  "Index from serialize() bytes (checksummed).")
-      .def("serialize", &PythonIVFGraphIndex::serialize)
-      .def("save", [](const PythonIVFGraphIndex& self, const std::string& path) {
-        self.read([&](const auto& i) { i.save(path); });
+      .def_static("from_bytes", [](const nb::bytes& data) {
+        const auto bytes = byte_vector(data);
+        nb::gil_scoped_release release;
+        return PythonIVFGraphIndex(tq::IVFGraphIndex::deserialize(bytes));
+      }, "data"_a)
+      .def("save", [](const PythonIVFGraphIndex& self, const std::filesystem::path& path) {
+        self.read([&](const auto& i) { i.save(path.string()); });
       }, "path"_a, "Writes the index in pieces and replaces path once it is complete and on disk.",
          nb::call_guard<nb::gil_scoped_release>())
-      .def_static("load", [](const std::string& path) { return PythonIVFGraphIndex(tq::IVFGraphIndex::load(path)); },
+      .def_static("load", [](const std::filesystem::path& path) {
+        return PythonIVFGraphIndex(tq::IVFGraphIndex::load(path.string()));
+      },
                   "path"_a, nb::call_guard<nb::gil_scoped_release>())
       .def("add", [](PythonIVFGraphIndex& self, const Matrix& rows) { self.add(rows, std::nullopt); },
            "rows"_a.noconvert(),
@@ -223,6 +215,7 @@ void bind_ivf_graph(nb::module_& module) {
       .def_prop_ro("storage_bytes", [](const PythonIVFGraphIndex& self) { return self.read([](const auto& i) { return i.storage_bytes(); }); })
       .def_prop_ro("build_stats", &PythonIVFGraphIndex::build_stats,
                    "Wall seconds per build stage (zeros once deserialized).");
+  bind_bytes(index, "The bytes save() writes, for from_bytes(). Pickling uses them.");
   bind_live_rows(index);
 }
 }  // namespace tieredq_python

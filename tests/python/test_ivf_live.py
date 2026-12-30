@@ -1,4 +1,6 @@
 """TieredQIVFIndex as an application store: caller ids, deletion and allow lists, kept by save and load."""
+import pickle
+
 import numpy as np
 import pytest
 
@@ -58,12 +60,12 @@ def test_allowlist(index):
 
 
 def test_build_rejects_bad_ids(index):
-    before = index.serialize()
+    before = index.to_bytes()
     with pytest.raises(ValueError, match="repeated"):
         index.build(VECTORS, ids=np.zeros(ROWS, np.uint64))
     with pytest.raises(ValueError, match="one value per row"):
         index.build(VECTORS, ids=IDS[:-1])
-    assert index.serialize() == before
+    assert index.to_bytes() == before
 
 
 @pytest.mark.parametrize("options", [{}, {"store_refine": False}, {"manifolds": 2}])
@@ -85,11 +87,11 @@ def test_add(options, tmp_path):
         loaded.attach_refine(tmp_path / "tier.rows")
     for actual, wanted in zip(loaded.search(QUERIES, k=K, nprobe=4), index.search(QUERIES, k=K, nprobe=4)):
         np.testing.assert_array_equal(actual, wanted)
-    before = index.serialize()
+    before = index.to_bytes()
     for ids in (expected[:2], np.array([5000, 5000], np.uint64), np.array([5000], np.uint64)):
         with pytest.raises(ValueError):
             index.add_with_ids(VECTORS[:2], ids)
-    assert index.serialize() == before
+    assert index.to_bytes() == before
     if "store_refine" in options:
         tier = tmp_path / "tier.rows"  # the file the attached tier reads
         assert loaded.compact(refine_path=tier) is None
@@ -232,3 +234,27 @@ def test_refine_path_needs_no_other_call(first, tmp_path):
     loaded.add(VECTORS)
     assert loaded.refine_path == str(tmp_path / "refine.3.rows")
     assert loaded.search(VECTORS[:1], k=1, nprobe=16)[1][0, 0] == ROWS
+
+
+def test_bytes_and_pickle(tmp_path):
+    flat = TieredQIndex(DIMENSIONS, 4 * DIMENSIONS, metric="l2")
+    ivf = TieredQIVFIndex(DIMENSIONS, 4 * DIMENSIONS, metric="l2", lists=16)
+    stored = TieredQIVFIndex(DIMENSIONS, 4 * DIMENSIONS, metric="l2", lists=16, refine_path=tmp_path / "refine.rows")
+    graph = IVFGraphIndex.build(VECTORS[:700], coarse_lists=4)
+    for index, options in ((flat, {}), (ivf, {"nprobe": 16}), (stored, {"nprobe": 16}), (graph, {})):
+        index.add_with_ids(VECTORS[700:], IDS[700:])
+        index.remove(IDS[700:710])
+        results = index.search(QUERIES, k=K, **options)
+        for copy in (type(index).from_bytes(index.to_bytes()), pickle.loads(pickle.dumps(index))):
+            assert len(copy) == len(index) and copy.to_bytes() == index.to_bytes()
+            for actual, wanted in zip(copy.search(QUERIES, k=K, **options), results):
+                np.testing.assert_array_equal(actual, wanted)
+        damaged = bytearray(index.to_bytes())
+        with pytest.raises(RuntimeError):
+            type(index).from_bytes(bytes(damaged[: len(damaged) // 2]))
+        if index in (flat, graph):
+            index.save(tmp_path / "index.tq")
+            assert (tmp_path / "index.tq").read_bytes() == index.to_bytes()
+            damaged[len(damaged) // 2] ^= 1
+            with pytest.raises(RuntimeError, match="checksum"):
+                type(index).from_bytes(bytes(damaged))

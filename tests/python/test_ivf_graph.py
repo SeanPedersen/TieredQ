@@ -78,13 +78,13 @@ def test_ivf_graph_tieredq_high_dim_and_serialization():
     scores, ids = index.search(queries, k=k, effort=4.0)
     assert recall_at_k(ids, truth) >= 0.80
 
-    blob = index.serialize()
-    loaded = IVFGraphIndex.deserialize(blob)
+    blob = index.to_bytes()
+    loaded = IVFGraphIndex.from_bytes(blob)
     assert loaded.final == "tieredq"
     assert loaded.final_code_bits == 2 * dims
     assert loaded.final_metric == "cosine"
     assert loaded.storage_bytes == index.storage_bytes
-    assert loaded.serialize() == blob
+    assert loaded.to_bytes() == blob
 
     loaded_scores, loaded_ids = loaded.search(queries, k=k, effort=4.0)
     np.testing.assert_array_equal(loaded_ids, ids)

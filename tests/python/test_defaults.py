@@ -65,7 +65,7 @@ def test_nested_sq8_build_and_write_tier_equal_the_float_ones(tmp_path):
     from_float = external(build=dict(rows=rows))
     from_sq8 = external(build=dict(codes=base, scales=scales, offsets=offsets))
     from_loader = external(build=dict(loader=lambda ids: rows[ids], count=len(rows)))
-    assert from_float.serialize() == from_sq8.serialize() == from_loader.serialize()
+    assert from_float.to_bytes() == from_sq8.to_bytes() == from_loader.to_bytes()
 
     from_float.write_refine(tmp_path / "float.rows", rows)
     from_sq8.write_refine(tmp_path / "sq8.rows", codes=base, scales=scales, offsets=offsets)
@@ -91,7 +91,7 @@ def test_nested_defaults_and_round_trip(tmp_path):
 
     index.save(tmp_path / "nested.tq")
     loaded = TieredQIVFIndex.load(tmp_path / "nested.tq")
-    assert loaded.serialize() == index.serialize() and loaded.refine_rows == "suffix"
+    assert loaded.to_bytes() == index.to_bytes() and loaded.refine_rows == "suffix"
     loaded.attach_refine(tmp_path / "tier.rows")
     np.testing.assert_array_equal(loaded.search(probes, k=10, nprobe=8)[1], defaulted[1])
 

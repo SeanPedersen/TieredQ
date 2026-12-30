@@ -200,17 +200,6 @@ void bind_ivf_tier(nb::class_<PythonIVFIndex>& index) {
         return result_tuple(std::move(result));
       }, "queries"_a.noconvert(), "ids"_a.noconvert(), "refine_rows"_a.noconvert(), "k"_a = 10,
          "Second step: rescores candidates() ids with their refine rows (one encode_refine() row per id; rows of\n"
-         "padded ids are ignored). Needs no attached refine rows.")
-      .def("serialize", [](const PythonIVFIndex& self) {
-        std::vector<uint8_t> bytes;
-        { nb::gil_scoped_release release; bytes = self.serialize(); }
-        return nb::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-      }, "The index as save() stores it; refine rows outside the index are attached separately after deserializing.")
-      .def_static("deserialize", [](nb::bytes data) {
-        const auto* begin = reinterpret_cast<const uint8_t*>(data.c_str());
-        const std::vector<uint8_t> bytes(begin, begin + data.size());
-        nb::gil_scoped_release release;
-        return PythonIVFIndex::deserialize(bytes);
-      }, "data"_a);
+         "padded ids are ignored). Needs no attached refine rows.");
 }
 }  // namespace tieredq_python

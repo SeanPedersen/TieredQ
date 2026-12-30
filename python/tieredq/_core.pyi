@@ -95,10 +95,20 @@ class TieredQIndex:
 
     def clear_query_decoder(self) -> None: ...
 
-    def save(self, path: str) -> None: ...
+    def save(self, path: str | os.PathLike) -> None: ...
 
     @staticmethod
-    def load(path: str) -> TieredQIndex: ...
+    def load(path: str | os.PathLike) -> TieredQIndex: ...
+
+    @staticmethod
+    def from_bytes(data: bytes) -> TieredQIndex: ...
+
+    def to_bytes(self) -> bytes:
+        """The bytes save() writes, for from_bytes(). Pickling uses them."""
+
+    def __getstate__(self) -> bytes: ...
+
+    def __setstate__(self, arg: bytes, /) -> None: ...
 
     def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> None:
         """
@@ -419,6 +429,22 @@ class TieredQIVFIndex:
         another index or build raises RuntimeError.
         """
 
+    @staticmethod
+    def from_bytes(data: bytes, *, refine_path: str | os.PathLike | None = None) -> TieredQIVFIndex:
+        """
+        Index from to_bytes(). A refine file is attached again from where it was, or from refine_path.
+        """
+
+    def to_bytes(self) -> bytes:
+        """
+        The index as bytes for from_bytes(), without a checksum. A refine_path file is named in them, not
+        included, and refine rows attached from RAM are left out. Pickling uses the same bytes.
+        """
+
+    def __getstate__(self) -> bytes: ...
+
+    def __setstate__(self, arg: bytes, /) -> None: ...
+
     @property
     def scan_bits(self) -> int:
         """Code bits the scan reads."""
@@ -508,14 +534,6 @@ class TieredQIVFIndex:
         padded ids are ignored). Needs no attached refine rows.
         """
 
-    def serialize(self) -> bytes:
-        """
-        The index as save() stores it; refine rows outside the index are attached separately after deserializing.
-        """
-
-    @staticmethod
-    def deserialize(data: bytes) -> TieredQIVFIndex: ...
-
     def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> None:
         """
         Adds rows under uint64 ids. An id that is in the index or repeated raises ValueError and nothing is added.
@@ -590,18 +608,15 @@ class IVFGraphIndex:
         """
 
     @staticmethod
-    def deserialize(data: bytes) -> IVFGraphIndex:
-        """Index from serialize() bytes (checksummed)."""
+    def from_bytes(data: bytes) -> IVFGraphIndex: ...
 
-    def serialize(self) -> bytes: ...
-
-    def save(self, path: str) -> None:
+    def save(self, path: str | os.PathLike) -> None:
         """
         Writes the index in pieces and replaces path once it is complete and on disk.
         """
 
     @staticmethod
-    def load(path: str) -> IVFGraphIndex: ...
+    def load(path: str | os.PathLike) -> IVFGraphIndex: ...
 
     def add(self, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)]) -> None:
         """
@@ -667,6 +682,13 @@ class IVFGraphIndex:
     @property
     def build_stats(self) -> dict:
         """Wall seconds per build stage (zeros once deserialized)."""
+
+    def to_bytes(self) -> bytes:
+        """The bytes save() writes, for from_bytes(). Pickling uses them."""
+
+    def __getstate__(self) -> bytes: ...
+
+    def __setstate__(self, arg: bytes, /) -> None: ...
 
     def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> None:
         """

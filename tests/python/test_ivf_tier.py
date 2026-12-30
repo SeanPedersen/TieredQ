@@ -186,7 +186,7 @@ def test_nested_tier_sources_and_round_trips_answer_identically(data, layout, tm
         index.attach_refine(path, reads=reads, queue_depth=8)
         assert_same(index.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES), expected)
 
-    restored = TieredQIVFIndex.deserialize(index.serialize())
+    restored = TieredQIVFIndex.from_bytes(index.to_bytes())
     restored.attach_refine(str(path))
     assert_same(restored.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES), expected)
     saved = tmp_path / "index.tqnested"
@@ -332,7 +332,7 @@ def test_nested_multi_manifold_metrics(data, tmp_path, metric, manifolds):
 
     path = tmp_path / "tier.rows"
     index.write_refine(path, vectors)
-    restored = TieredQIVFIndex.deserialize(index.serialize())
+    restored = TieredQIVFIndex.from_bytes(index.to_bytes())
     for reads in ("cached", "direct"):
         restored.attach_refine(path, reads=reads, queue_depth=8)
         assert_same(restored.search(queries, **options), expected)
@@ -346,7 +346,7 @@ def test_nested_multi_manifold_metrics(data, tmp_path, metric, manifolds):
 @pytest.mark.parametrize("version", [2, 3, 4])
 def test_nested_rejects_retired_payloads(version):
     with pytest.raises(RuntimeError, match=f"version {version}"):
-        TieredQIVFIndex.deserialize(version.to_bytes(8, "little"))
+        TieredQIVFIndex.from_bytes(version.to_bytes(8, "little"))
 
 
 def test_nested_rejects_bad_inputs(data, tmp_path):
@@ -380,7 +380,7 @@ def test_nested_fine_suffix_round_trips(tmp_path, layout, metric, scan_bits):
     expected = fine.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES)
     assert np.isfinite(expected[0]).all()
     assert_same(fine.rescore(queries, ids, tier[ids], k=K), expected)
-    restored = TieredQIVFIndex.deserialize(fine.serialize())
+    restored = TieredQIVFIndex.from_bytes(fine.to_bytes())
     assert restored.max_refinement_bits == fine.max_refinement_bits
     np.testing.assert_array_equal(restored.encode_refine(vectors), tier)
     restored.attach_refine(tier)
@@ -405,7 +405,7 @@ def test_inline_split_and_candidates(data):
     options = dict(k=K, nprobe=LISTS)
     exact = index.search(queries, candidates=ROWS, **options)
     assert recall(exact[1], vectors, queries) >= recall(index.search(queries, candidates=K, **options)[1], vectors, queries)
-    restored = TieredQIVFIndex.deserialize(index.serialize())
+    restored = TieredQIVFIndex.from_bytes(index.to_bytes())
     assert_same(restored.search(queries, candidates=CANDIDATES, **options),
                 index.search(queries, candidates=CANDIDATES, **options))
     with pytest.raises(ValueError, match="candidates"):

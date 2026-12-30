@@ -226,7 +226,7 @@ void serving_test(TieredQMetric metric,TieredQTierRows layout,uint32_t manifolds
 
   const auto payload=index.serialize();
   auto loaded=TieredQIVFIndex::deserialize(payload);
-  require(loaded.serialize()==payload && loaded.tier_rows()==layout && !loaded.has_tier(),"external-tier round trip failed");
+  require(loaded.serialize()==payload && loaded.tier_rows()==layout && loaded.tier_path()==path && loaded.has_tier(),"external-tier round trip failed");
   index.save(path+".index");
   require(TieredQIVFIndex::load(path+".index").serialize()==payload,"external-tier file round trip failed");
   // Files of the removed nested class: version, tier layout, then its IVF.

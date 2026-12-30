@@ -47,6 +47,14 @@ inline std::string next_free_path(const std::filesystem::path& path) {
 
 class PythonIVFIndex {
  public:
+  using Index = tq::TieredQIVFIndex;
+  explicit PythonIVFIndex(tq::TieredQIVFIndex index)
+      : config_(index.codec().config()), lists_(uint32_t(index.lists())) {
+    tier_.external = index.has_external_tier();
+    tier_.path = index.tier_path();
+    refine_file_written_ = true;
+    index_.emplace(std::move(index));
+  }
   // lists unset: TieredQIVFIndex::automatic_lists() of the first build's rows.
   PythonIVFIndex(uint32_t dimensions, uint32_t code_bits, std::optional<uint32_t> lists, const std::string& metric,
                  bool fine_tiers, uint32_t max_scan_bits,
@@ -206,13 +214,6 @@ class PythonIVFIndex {
     std::shared_lock lock(mutex_);
     trained().save(path.string());
   }
-  std::vector<uint8_t> serialize() const {
-    std::shared_lock lock(mutex_);
-    return trained().serialize();
-  }
-  static std::unique_ptr<PythonIVFIndex> deserialize(const std::vector<uint8_t>& bytes) {
-    return std::unique_ptr<PythonIVFIndex>(new PythonIVFIndex(tq::TieredQIVFIndex::deserialize(bytes)));
-  }
   // The trained index under a shared lock, or under the lock that attaching and detaching rows take.
   template<class Read> auto read(Read action) const {
     std::shared_lock lock(mutex_);
@@ -237,13 +238,6 @@ class PythonIVFIndex {
   }
 
  private:
-  explicit PythonIVFIndex(tq::TieredQIVFIndex index)
-      : config_(index.codec().config()), lists_(uint32_t(index.lists())) {
-    tier_.external = index.has_external_tier();
-    tier_.path = index.tier_path();
-    refine_file_written_ = true;
-    index_.emplace(std::move(index));
-  }
   // Where the next build writes the refine rows. Only the first one uses the given path: a saved index may still need the
   // file of an earlier build.
   std::string new_refine_file() const {

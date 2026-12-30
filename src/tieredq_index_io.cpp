@@ -61,29 +61,47 @@ std::vector<uint8_t> TieredQIndex::rows_payload() const {
     rows[i*stride+byte]=payload_[(i/16)*16*stride+byte*16+i%16];
   return rows;
 }
-void TieredQIndex::save(const std::string& path) const {
+void TieredQIndex::write_container(const ContainerSink& sink) const {
   const uint32_t kind=fast_mode_ ? tieredq_detail::fast_index_file_kind : tieredq_detail::exact_index_file_kind;
   auto payload=rows_payload();
   if (rows_.ids.plain()) {
-    save_file(path,codec_.serialize(),payload,size(),kind);
+    sink(codec_.serialize(),payload,kind);
     return;
   }
   tieredq_detail::Writer writer;
   rows_.ids.write(writer);
   writer.data.insert(writer.data.end(),payload.begin(),payload.end());
   payload=std::vector<uint8_t>();
-  save_file(path,codec_.serialize(),writer.data,size(),kind|tieredq_detail::live_rows_file_kind);
+  sink(codec_.serialize(),writer.data,kind|tieredq_detail::live_rows_file_kind);
+}
+void TieredQIndex::save(const std::string& path) const {
+  write_container([&](const std::vector<uint8_t>& model,const std::vector<uint8_t>& payload,uint32_t kind) {
+    save_file(path,model,payload,size(),kind);
+  });
+}
+std::vector<uint8_t> TieredQIndex::serialize() const {
+  std::vector<uint8_t> bytes;
+  write_container([&](const std::vector<uint8_t>& model,const std::vector<uint8_t>& payload,uint32_t kind) {
+    bytes.reserve(tieredq_detail::header_bytes+model.size()+payload.size());
+    tieredq_detail::AppendBuffer buffer(bytes);
+    std::ostream out(&buffer);
+    tieredq_detail::write_container(out,model,payload,size(),kind);
+  });
+  return bytes;
 }
 // Parses the payload straight from the file into its final layout, so peak memory stays near
 // the loaded index size. Payload corruption reports as a checksum failure, as with buffered loads.
-TieredQIndex TieredQIndex::load(const std::string& path) {
+TieredQIndex TieredQIndex::load(const std::string& path) { return read_container(tieredq_detail::open_file(path,0)); }
+TieredQIndex TieredQIndex::deserialize(const std::vector<uint8_t>& bytes) {
+  return read_container(tieredq_detail::open_container(std::make_unique<tieredq_detail::ByteStream>(bytes),bytes.size(),0));
+}
+TieredQIndex TieredQIndex::read_container(tieredq_detail::OpenFile file) {
   auto loaded = [&] {
-    auto file=tieredq_detail::open_file(path,0);
     const auto& header=file.header;
     const uint32_t kind=header.kind&~tieredq_detail::live_rows_file_kind;
     if (kind!=tieredq_detail::exact_index_file_kind && kind!=tieredq_detail::fast_index_file_kind) bad("wrong index file kind");
     if (header.rows>UINT32_MAX) bad("index exceeds uint32 document ids");
-    tieredq_detail::StreamReader reader(file.in,size_t(header.payload_length));
+    tieredq_detail::StreamReader reader(*file.in,size_t(header.payload_length));
     std::optional<tieredq_detail::LiveRows> live;
     auto parse=[&] {
       if (header.kind!=kind) live=tieredq_detail::LiveRows::read(reader);
