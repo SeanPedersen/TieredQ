@@ -3,7 +3,7 @@
 #include <iterator>
 #include <string>
 #include "portable_normal.h"
-#include "tieredq/tieredq_nested.h"
+#include "tieredq/tieredq_rows.h"
 #include "tieredq_layout.h"
 #include <algorithm>
 #include <cmath>
@@ -76,9 +76,9 @@ float exact(TieredQMetric metric,const float* q,const float* x) {
   if (metric==TieredQMetric::cosine) return float(dot/std::sqrt(qq*xx));
   return float(metric==TieredQMetric::l2 ? -distance : dot);
 }
-std::vector<std::vector<TieredQHit>> answers(const TieredQNestedIVFIndex& index,const std::vector<float>& probes) {
+std::vector<std::vector<TieredQHit>> answers(const TieredQIVFIndex& index,const std::vector<float>& probes) {
   std::vector<std::vector<TieredQHit>> out;
-  for (size_t q=0;q<queries;++q) out.push_back(index.search(probes.data()+q*dimensions,k,nprobe,candidates));
+  for (size_t q=0;q<queries;++q) out.push_back(index.search(probes.data()+q*dimensions,k,nprobe,{},{},candidates));
   return out;
 }
 bool same(const std::vector<std::vector<TieredQHit>>& a,const std::vector<std::vector<TieredQHit>>& b) {
@@ -96,13 +96,10 @@ void prefix_coverage_test(TieredQMetric metric,uint32_t manifolds) {
   constexpr size_t probes_count=200,shortlist=15;
   constexpr double max_loss=0.02;
   const auto data=clustered_rows(rows,seed),probes=clustered_rows(probes_count,seed+1);
-  TieredQNestedConfig config;
-  config.dimensions=dimensions; config.metric=metric; config.manifolds=manifolds; config.lists=0; config.seed=seed;
-  config.prefix_bits=prefix_bits; config.total_bits=8*dimensions;
-  const auto nested=TieredQNestedIVFIndex::build(config,
-      [&](const uint32_t* ids,size_t count,float* out) {
-        for (size_t i=0;i<count;++i) std::copy_n(data.data()+size_t(ids[i])*dimensions,dimensions,out+i*dimensions);
-      },rows);
+  auto shared_config=TieredQConfig::target_code_bits(dimensions,8*dimensions);
+  shared_config.metric=metric; shared_config.manifolds=manifolds;
+  auto nested=TieredQIVFIndex::with_external_tier(TieredQ::train(shared_config,data.data(),rows,seed),0,seed,prefix_bits);
+  nested.build(data.data(),rows);
   // The nibble cap keeps the standalone model to one pass, as the prefix scan is; wider tiers would rescore.
   constexpr uint32_t nibble_bits=4;
   auto narrow_config=TieredQConfig::target_code_bits(dimensions,prefix_bits);
@@ -157,7 +154,7 @@ std::vector<uint8_t> file_bytes(const std::string& path) {
   return {std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>()};
 }
 
-void exact_stage_test(TieredQNestedIVFIndex& index,TieredQMetric metric,const std::vector<float>& data,
+void exact_stage_test(TieredQIVFIndex& index,TieredQMetric metric,const std::vector<float>& data,
                       const std::vector<float>& probes,const std::vector<uint32_t>& found) {
   const auto store=sq8(data);
   auto exact_rows=std::make_shared<TieredQSQ8Rows>(std::make_shared<TieredQMemoryRows>(store.codes,dimensions),
@@ -171,7 +168,7 @@ void exact_stage_test(TieredQNestedIVFIndex& index,TieredQMetric metric,const st
   require(index.has_exact() && index.finals()==candidates,"exact stage not attached");
   for (size_t q=0;q<queries;++q) {
     const float* query=probes.data()+q*dimensions;
-    const auto hits=index.search(query,k,nprobe,candidates);
+    const auto hits=index.search(query,k,nprobe,{},{},candidates);
     std::vector<TieredQHit> scanned;
     for (size_t i=0;i<candidates;++i) {
       const auto id=found[q*candidates+i];
@@ -190,7 +187,7 @@ void exact_stage_test(TieredQNestedIVFIndex& index,TieredQMetric metric,const st
   }
   const auto single=answers(index,probes);
   std::vector<float> scores(queries*k); std::vector<uint32_t> ids(queries*k);
-  index.search_batch(probes.data(),queries,k,nprobe,candidates,scores.data(),ids.data());
+  index.search_batch(probes.data(),queries,k,nprobe,scores.data(),ids.data(),{},{},candidates);
   for (size_t q=0;q<queries;++q) for (size_t i=0;i<single[q].size();++i)
     require(ids[q*k+i]==single[q][i].id && scores[q*k+i]==single[q][i].score,"exact stage batch differs from search");
 
@@ -203,42 +200,49 @@ void serving_test(TieredQMetric metric,TieredQTierRows layout,uint32_t manifolds
   const TieredQIVFIndex::RowLoader loader=[&](const uint32_t* ids,size_t count,float* out) {
     for (size_t i=0;i<count;++i) std::copy_n(data.data()+size_t(ids[i])*dimensions,dimensions,out+i*dimensions);
   };
-  TieredQNestedConfig config;
-  config.dimensions=dimensions;
-  config.prefix_bits=prefix_bits;
-  config.total_bits=total_bits;
-  config.metric=metric;
-  config.tier_rows=layout;
-  config.manifolds=manifolds;
-  config.lists=lists;
-  config.seed=seed;
-  auto index=TieredQNestedIVFIndex::build(config,loader,rows);
-  require(index.manifolds()==manifolds && index.tier_rows()==layout,"unexpected nested model");
-  const auto path=(std::filesystem::temp_directory_path()/("tieredq_nested_"+std::to_string(getpid()))).string();
-  const auto bytes=index.storage_bytes();
-  require(bytes==index.index().storage_bytes()+manifolds*sizeof(uint32_t),"nested index retains a document map");
+  auto config=TieredQConfig::target_code_bits(dimensions,total_bits);
+  config.metric=metric; config.manifolds=manifolds;
+  const auto codec=TieredQ::train(config,data.data(),rows,seed);
+  const auto unbuilt=[&](uint32_t prefix) {
+    return TieredQIVFIndex::with_external_tier(codec,lists,seed,prefix,layout);
+  };
+  auto index=unbuilt(prefix_bits);
+  index.build(loader,rows);
+  require(index.codec().manifolds()==manifolds && index.tier_rows()==layout,"unexpected external-tier model");
+  const auto path=(std::filesystem::temp_directory_path()/("tieredq_tier_"+std::to_string(getpid()))).string();
   index.write_tier(path,loader);
   index.attach_tier(std::make_shared<TieredQFileRows>(path));
   const auto expected=answers(index,probes);
   for (const auto& hits:expected) require(hits.size()==k,"missing nested hits");
-  require(index.storage_bytes()==index.index().storage_bytes()+manifolds*sizeof(uint32_t),
-          "stored tier search allocated a document map");
-
-  auto payload=index.serialize();
-  require(payload.size()>=4 && payload[0]==4,"expected nested version 4");
-  auto loaded=TieredQNestedIVFIndex::deserialize(payload);
-  require(loaded.serialize()==payload && !loaded.has_tier(),"nested round trip failed");
-  for (const char version:{2,3}) {
-    payload[0]=uint8_t(version);
-    const std::string label="version "+std::to_string(int(version));
-    try {
-      TieredQNestedIVFIndex::deserialize(payload);
-    } catch (const std::runtime_error& error) {
-      require(std::string(error.what()).find(label)!=std::string::npos,"missing retired version diagnostic");
-      continue;
-    }
-    throw std::logic_error("accepted nested "+label);
+  // Searches over a stored tier keep no id map: the first rescore_batch() still has to build it.
+  {
+    const auto mapped=index;
+    const auto before=mapped.storage_bytes();
+    const std::vector<uint8_t> tier_row(mapped.tier_bytes_per_vector());
+    const uint32_t id=0; float score; uint32_t ranked;
+    mapped.rescore_batch(probes.data(),1,&id,1,tier_row.data(),1,&score,&ranked);
+    require(mapped.storage_bytes()-before>=rows*2*sizeof(uint32_t),"stored tier search allocated a document map");
   }
+
+  const auto payload=index.serialize();
+  auto loaded=TieredQIVFIndex::deserialize(payload);
+  require(loaded.serialize()==payload && loaded.tier_rows()==layout && !loaded.has_tier(),"external-tier round trip failed");
+  index.save(path+".index");
+  require(TieredQIVFIndex::load(path+".index").serialize()==payload,"external-tier file round trip failed");
+  // Files of the removed nested class: version, tier layout, then its IVF.
+  for (const uint8_t version:{2,3,4}) {
+    const std::vector<uint8_t> retired{version,0,0,0,1,0,0,0,9,9,9,9};
+    std::ofstream(path+".index",std::ios::binary).write(reinterpret_cast<const char*>(retired.data()),retired.size());
+    const auto diagnosed=[&](auto load) {
+      try { load(); } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("rebuild the index")!=std::string::npos;
+      }
+      return false;
+    };
+    require(diagnosed([&] { TieredQIVFIndex::deserialize(retired); }) &&
+            diagnosed([&] { TieredQIVFIndex::load(path+".index"); }),"missing retired nested version diagnostic");
+  }
+  std::filesystem::remove(path+".index");
   for (auto reads:{TieredQFileReads::cached,TieredQFileReads::direct}) for (size_t depth:{1,8}) {
     loaded.attach_tier(std::make_shared<TieredQFileRows>(path,reads,depth));
     require(same(answers(loaded,probes),expected),"restored file tier differs");
@@ -270,13 +274,13 @@ void serving_test(TieredQMetric metric,TieredQTierRows layout,uint32_t manifolds
     require(scratch==expected_bytes,"stale CQE or corrupted bytes after concurrent read failure");
   }
   if (manifolds==1) {
-    config.tier_path=path+".single";
-    auto streamed=TieredQNestedIVFIndex::build(config,loader,rows);
-    require(file_bytes(path)==file_bytes(config.tier_path),"single-pass tier bytes differ");
-    streamed.attach_tier(std::make_shared<TieredQFileRows>(config.tier_path));
+    const auto single_path=path+".single";
+    auto streamed=unbuilt(prefix_bits);
+    streamed.build(loader,rows,single_path);
+    require(file_bytes(path)==file_bytes(single_path),"single-pass tier bytes differ");
+    streamed.attach_tier(std::make_shared<TieredQFileRows>(single_path));
     require(same(answers(streamed,probes),expected),"single-pass search differs");
-    std::filesystem::remove(config.tier_path);
-    config.tier_path.clear();
+    std::filesystem::remove(single_path);
   }
   std::filesystem::remove(path);
 
@@ -287,7 +291,7 @@ void serving_test(TieredQMetric metric,TieredQTierRows layout,uint32_t manifolds
   index.encode_tier(data.data(),0,rows,tier.data());
   std::vector<float> scores(queries*k),prefix_scores(queries*candidates),rescored(queries*k);
   std::vector<uint32_t> ids(queries*k),found(queries*candidates),ranked(queries*k);
-  index.search_batch(probes.data(),queries,k,nprobe,candidates,scores.data(),ids.data());
+  index.search_batch(probes.data(),queries,k,nprobe,scores.data(),ids.data(),{},{},candidates);
   index.candidates_batch(probes.data(),queries,candidates,nprobe,prefix_scores.data(),found.data());
   std::vector<uint8_t> gathered(found.size()*stride);
   for (size_t i=0;i<found.size();++i) {
@@ -297,7 +301,7 @@ void serving_test(TieredQMetric metric,TieredQTierRows layout,uint32_t manifolds
   index.rescore_batch(probes.data(),queries,found.data(),candidates,gathered.data(),k,rescored.data(),ranked.data());
   require(ids==ranked && scores==rescored,"external candidate rescoring differs");
   if (manifolds>1) {
-    const auto& model=index.index().codec();
+    const auto& model=index.codec();
     const auto first=model.nearest_manifold(data.data()+found.front()*dimensions);
     require(std::any_of(found.begin(),found.end(),[&](uint32_t id) {
       return model.nearest_manifold(data.data()+id*dimensions)!=first;
@@ -314,23 +318,27 @@ void serving_test(TieredQMetric metric,TieredQTierRows layout,uint32_t manifolds
 
   if (metric==TieredQMetric::inner_product && manifolds==1) {
     rejects([&] { index.attach_tier(nullptr); },"null tier accepted");
+    rejects([&] { TieredQIVFIndex(codec).tier_bytes_per_vector(); },"an inline index has tier rows");
+    auto rebuilt=index;
+    rebuilt.build(loader,rows);
+    require(!rebuilt.has_tier() && !rebuilt.has_exact() && index.has_tier(),"a rebuild keeps the old tier");
+    rejects([&] { rebuilt.search(probes.data(),k,nprobe); },"searched without its tier");
     rejects([&] { index.attach_tier(std::make_shared<TieredQMemoryRows>(std::vector<uint8_t>(rows),1)); },
             "wrong tier width accepted");
     rejects([&] { index.attach_tier(std::make_shared<TieredQMemoryRows>(std::vector<uint8_t>(stride),stride)); },
             "wrong tier count accepted");
-    rejects([&] { index.search(probes.data(),k,nprobe,k-1); },"too few candidates accepted");
+    rejects([&] { index.search(probes.data(),k,nprobe,{},{},k-1); },"too few candidates accepted");
     found[0]=rows;
     rejects([&] { index.rescore_batch(probes.data(),1,found.data(),candidates,gathered.data(),k,rescored.data(),ranked.data()); },
             "out-of-range candidate accepted");
     for (auto bits:{total_bits,total_bits+1}) {
-      config.prefix_bits=bits;
-      rejects([&] { TieredQNestedIVFIndex::build(config,loader,rows); },"invalid prefix budget accepted");
+      rejects([&] { unbuilt(bits); },"invalid prefix budget accepted");
     }
   }
 }
 } // namespace
 
-void tieredq_nested_tests() {
+void tieredq_ivf_tier_tests() {
   constexpr uint32_t narrow_bits=48,additive_bits=144,wide_bits=288;
   document_rows_test(narrow_bits,TieredQIndexMode::fast);
   document_rows_test(additive_bits,TieredQIndexMode::fast);

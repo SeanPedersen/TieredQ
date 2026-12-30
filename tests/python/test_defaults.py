@@ -4,7 +4,7 @@ candidates) hold, and the fast list training and router switch on at their thres
 import numpy as np
 import pytest
 
-from tieredq import TieredQCoarseTraining, TieredQIVFIndex, TieredQNestedIVFIndex, TieredQRouterConfig
+from tieredq import TieredQCoarseTraining, TieredQIVFIndex, TieredQRouterConfig
 
 DIMENSIONS = 16
 FAST_TRAINING = TieredQCoarseTraining(iterations=4, assignment_supers=256, assignment_probes=16, sample_rows_per_list=256,
@@ -34,6 +34,12 @@ def memmapped(tmp_path, codes):
     return np.memmap(path, dtype=np.int8, mode="r", shape=codes.shape)
 
 
+def external(code_bits=8 * DIMENSIONS, build=None, **options):
+    index = TieredQIVFIndex(DIMENSIONS, code_bits, tier="external", **options)
+    index.build(**build)
+    return index
+
+
 def queries(count=8, seed=11):
     return np.random.default_rng(seed).standard_normal((count, DIMENSIONS)).astype(np.float32) * 0.1
 
@@ -56,9 +62,9 @@ def test_nested_sq8_build_and_write_tier_equal_the_float_ones(tmp_path):
     codes, scales, offsets = sq8_store(6000)
     rows = decoded(codes, scales, offsets)
     base = memmapped(tmp_path, codes)
-    from_float = TieredQNestedIVFIndex.build(rows)
-    from_sq8 = TieredQNestedIVFIndex.build(codes=base, scales=scales, offsets=offsets)
-    from_loader = TieredQNestedIVFIndex.build(loader=lambda ids: rows[ids], count=len(rows), dimensions=DIMENSIONS)
+    from_float = external(build=dict(rows=rows))
+    from_sq8 = external(build=dict(codes=base, scales=scales, offsets=offsets))
+    from_loader = external(build=dict(loader=lambda ids: rows[ids], count=len(rows)))
     assert from_float.serialize() == from_sq8.serialize() == from_loader.serialize()
 
     from_float.write_tier(tmp_path / "float.rows", rows)
@@ -70,10 +76,10 @@ def test_nested_sq8_build_and_write_tier_equal_the_float_ones(tmp_path):
 def test_nested_defaults_and_round_trip(tmp_path):
     codes, scales, offsets = sq8_store(6000)
     rows = decoded(codes, scales, offsets)
-    index = TieredQNestedIVFIndex.build(rows)
+    index = external(build=dict(rows=rows))
     assert index.tier_rows == "suffix"
     assert 0 < index.prefix_bits <= DIMENSIONS
-    assert 7 * DIMENSIONS <= index.total_bits <= 9 * DIMENSIONS
+    assert 7 * DIMENSIONS <= index.code_bits <= 9 * DIMENSIONS
     assert 0 < index.lists <= 256 and not index.has_router
     index.write_tier(tmp_path / "tier.rows", codes=codes, scales=scales, offsets=offsets)
     index.attach_tier(tmp_path / "tier.rows")
@@ -84,15 +90,15 @@ def test_nested_defaults_and_round_trip(tmp_path):
     np.testing.assert_array_equal(defaulted[0], given[0])
 
     index.save(tmp_path / "nested.tq")
-    loaded = TieredQNestedIVFIndex.load(tmp_path / "nested.tq")
+    loaded = TieredQIVFIndex.load(tmp_path / "nested.tq")
     assert loaded.serialize() == index.serialize() and loaded.tier_rows == "suffix"
     loaded.attach_tier(tmp_path / "tier.rows")
     np.testing.assert_array_equal(loaded.search(probes, k=10, nprobe=8)[1], defaulted[1])
 
-    explicit = TieredQNestedIVFIndex.build(rows, prefix_bits=2 * DIMENSIONS, total_bits=4 * DIMENSIONS, lists=32,
-                                           tier_rows="prefix_and_suffix", fine_tiers=False)
+    explicit = external(4 * DIMENSIONS, dict(rows=rows), prefix_bits=2 * DIMENSIONS, lists=32,
+                        tier_rows="prefix_and_suffix", fine_tiers=False)
     assert explicit.tier_rows == "prefix_and_suffix" and explicit.lists == 32
-    assert 0 < explicit.prefix_bits <= 2 * DIMENSIONS and explicit.total_bits <= 4 * DIMENSIONS
+    assert 0 < explicit.prefix_bits <= 2 * DIMENSIONS and explicit.code_bits <= 4 * DIMENSIONS
 
 
 def test_coarse_training_switches_at_the_threshold():
@@ -154,21 +160,13 @@ def test_ivf_lists_are_automatic_until_given():
     assert TieredQIVFIndex(DIMENSIONS, 2 * DIMENSIONS, lists=0).lists == 0
 
 
-def test_nested_many_lists_route_by_default(many_rows):
-    routed = TieredQNestedIVFIndex.build(many_rows, lists=MANY_LISTS)
-    assert routed.has_router
-    unrouted = TieredQNestedIVFIndex.build(many_rows, lists=MANY_LISTS, router=False,
-                                           coarse_training=TieredQCoarseTraining(iterations=2))
-    assert not unrouted.has_router
-
-
 def test_build_input_validation():
     codes, scales, offsets = sq8_store(100)
     with pytest.raises(ValueError):
-        TieredQNestedIVFIndex.build(decoded(codes, scales, offsets), codes=codes, scales=scales, offsets=offsets)
+        TieredQIVFIndex(DIMENSIONS, 32).build(decoded(codes, scales, offsets), codes=codes, scales=scales, offsets=offsets)
     with pytest.raises(ValueError):
-        TieredQNestedIVFIndex.build(codes=codes, scales=scales)
+        TieredQIVFIndex(DIMENSIONS, 32).build(codes=codes, scales=scales)
     with pytest.raises(ValueError):
-        TieredQNestedIVFIndex.build(loader=lambda ids: None, count=100)
+        TieredQIVFIndex(DIMENSIONS, 32).build(loader=lambda ids: None)
     with pytest.raises(ValueError):
         TieredQIVFIndex(DIMENSIONS, 32).build(codes=codes, scales=scales[:4], offsets=offsets[:4])

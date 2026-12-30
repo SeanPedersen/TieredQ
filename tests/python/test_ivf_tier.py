@@ -1,9 +1,9 @@
-"""IVF and nested IVF bindings: training from one seeded sample, parity with the flat engine and across tier sources,
+"""IVF bindings, inline and over an external tier: training from one seeded sample, parity with the flat engine and across tier sources,
 the two-step external-tier search, persistence and input validation."""
 import numpy as np
 import pytest
 
-from tieredq import TieredQIndex, TieredQIVFIndex, TieredQNestedIVFIndex, TieredQPruning
+from tieredq import TieredQIndex, TieredQIVFIndex, TieredQPruning
 
 DIMENSIONS = 32
 CODE_BITS = 64
@@ -34,8 +34,16 @@ def data():
 
 
 def nested(vectors, layout, **options):
-    return TieredQNestedIVFIndex.build(vectors, prefix_bits=PREFIX_BITS, total_bits=TOTAL_BITS, lists=LISTS,
-                                       tier_rows=layout, **options)
+    return external(vectors, **{"prefix_bits": PREFIX_BITS, "code_bits": TOTAL_BITS, "lists": LISTS,
+                                "tier_rows": layout, **options})
+
+
+def external(vectors, code_bits, sample=None, tier_path=None, **options):
+    index = TieredQIVFIndex(vectors.shape[1], code_bits, tier="external", **options)
+    if sample is not None:
+        index.train_lists(sample)
+    index.build(vectors, tier_path=tier_path)
+    return index
 
 
 def assert_same(actual, expected):
@@ -156,7 +164,7 @@ def test_nested_tier_sources_and_round_trips_answer_identically(data, layout, tm
     vectors, queries = data
     index = nested(vectors, layout)
     assert index.tier_rows == layout and not index.has_tier
-    assert index.prefix_bits <= index.total_bits and index.lists == LISTS
+    assert index.prefix_bits <= index.code_bits and index.lists == LISTS
     with pytest.raises(RuntimeError, match="tier"):
         index.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES)
 
@@ -177,12 +185,12 @@ def test_nested_tier_sources_and_round_trips_answer_identically(data, layout, tm
         index.attach_tier(path, reads=reads, queue_depth=8)
         assert_same(index.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES), expected)
 
-    restored = TieredQNestedIVFIndex.deserialize(index.serialize())
+    restored = TieredQIVFIndex.deserialize(index.serialize())
     restored.attach_tier(str(path))
     assert_same(restored.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES), expected)
     saved = tmp_path / "index.tqnested"
     index.save(saved)
-    loaded = TieredQNestedIVFIndex.load(saved)
+    loaded = TieredQIVFIndex.load(saved)
     assert loaded.tier_rows == layout and not loaded.has_tier
     loaded.attach_tier(tier)
     assert_same(loaded.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES), expected)
@@ -241,7 +249,7 @@ def test_exact_stage_ranks_the_candidates_exactly_from_ram_and_file(data, tmp_pa
         np.testing.assert_allclose(scores[row], exact[order], rtol=1e-5, atol=1e-5)
 
     path = tmp_path / "sq8.rows"
-    TieredQNestedIVFIndex.write_sq8_rows(path, codes)
+    TieredQIVFIndex.write_sq8_rows(path, codes)
     for reads in ("cached", "direct"):
         index.attach_exact(path, scales, offsets, finals=CANDIDATES, reads=reads, queue_depth=8)
         assert_same(index.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES), (scores, ids))
@@ -322,7 +330,7 @@ def test_nested_multi_manifold_metrics(data, tmp_path, metric, manifolds):
 
     path = tmp_path / "tier.rows"
     index.write_tier(path, vectors)
-    restored = TieredQNestedIVFIndex.deserialize(index.serialize())
+    restored = TieredQIVFIndex.deserialize(index.serialize())
     for reads in ("cached", "direct"):
         restored.attach_tier(path, reads=reads, queue_depth=8)
         assert_same(restored.search(queries, **options), expected)
@@ -333,10 +341,10 @@ def test_nested_multi_manifold_metrics(data, tmp_path, metric, manifolds):
     assert_same(restored.search(queries, **options), index.search(queries, **options))
 
 
-@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("version", [2, 3, 4])
 def test_nested_rejects_retired_payloads(version):
     with pytest.raises(RuntimeError, match=f"version {version}"):
-        TieredQNestedIVFIndex.deserialize(version.to_bytes(4, "little"))
+        TieredQIVFIndex.deserialize(version.to_bytes(8, "little"))
 
 
 def test_nested_rejects_bad_inputs(data, tmp_path):
@@ -359,10 +367,10 @@ def test_nested_fine_suffix_round_trips(tmp_path, layout, metric, prefix_bits):
     rng = np.random.default_rng(3)
     vectors = (rng.normal(size=(ROWS, DIMENSIONS)) * 0.85 ** np.arange(DIMENSIONS)).astype(np.float32)
     queries = (rng.normal(size=(QUERIES, DIMENSIONS)) * 0.85 ** np.arange(DIMENSIONS)).astype(np.float32)
-    options = dict(prefix_bits=prefix_bits, total_bits=8 * DIMENSIONS, lists=LISTS,
+    options = dict(prefix_bits=prefix_bits, code_bits=8 * DIMENSIONS, lists=LISTS,
                    tier_rows=layout, metric=metric, manifolds=1)
-    baseline = TieredQNestedIVFIndex.build(vectors, fine_tiers=False, **options)
-    fine = TieredQNestedIVFIndex.build(vectors, fine_tiers=True, **options)
+    baseline = external(vectors, fine_tiers=False, **options)
+    fine = external(vectors, fine_tiers=True, **options)
     assert baseline.max_refinement_bits <= 8 < fine.max_refinement_bits <= 12
     ids = fine.candidates(queries, k=CANDIDATES, nprobe=NPROBE)
     tier = fine.encode_tier(vectors)
@@ -370,7 +378,7 @@ def test_nested_fine_suffix_round_trips(tmp_path, layout, metric, prefix_bits):
     expected = fine.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES)
     assert np.isfinite(expected[0]).all()
     assert_same(fine.rescore(queries, ids, tier[ids], k=K), expected)
-    restored = TieredQNestedIVFIndex.deserialize(fine.serialize())
+    restored = TieredQIVFIndex.deserialize(fine.serialize())
     assert restored.max_refinement_bits == fine.max_refinement_bits
     np.testing.assert_array_equal(restored.encode_tier(vectors), tier)
     restored.attach_tier(tier)
@@ -385,3 +393,22 @@ def test_nested_fine_suffix_round_trips(tmp_path, layout, metric, prefix_bits):
 def test_nested_fine_suffix_rejects_invalid_cap(data, cap):
     with pytest.raises(RuntimeError, match="max tier bits"):
         nested(data[0], "suffix", fine_tiers=True, max_tier_bits=cap)
+
+
+def test_inline_split_and_candidates(data):
+    vectors, queries = data
+    index = TieredQIVFIndex(DIMENSIONS, TOTAL_BITS, lists=LISTS, prefix_bits=PREFIX_BITS)
+    index.build(vectors)
+    assert index.tier == "inline" and index.prefix_bits < index.code_bits
+    options = dict(k=K, nprobe=LISTS)
+    exact = index.search(queries, candidates=ROWS, **options)
+    assert recall(exact[1], vectors, queries) >= recall(index.search(queries, candidates=K, **options)[1], vectors, queries)
+    restored = TieredQIVFIndex.deserialize(index.serialize())
+    assert_same(restored.search(queries, candidates=CANDIDATES, **options),
+                index.search(queries, candidates=CANDIDATES, **options))
+    with pytest.raises(ValueError, match="candidates"):
+        index.search(queries, candidates=K - 1, **options)
+    with pytest.raises(RuntimeError, match="inline"):
+        index.encode_tier(vectors)
+    with pytest.raises(ValueError, match="tier_path"):
+        index.build(vectors, tier_path="unused.rows")

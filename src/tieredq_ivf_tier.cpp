@@ -1,5 +1,8 @@
+// TieredQIVFIndex over an external tier: the IVF scans prefixes in RAM, candidates are rescored with fine rows read from
+// a RAM or SSD TieredQRowSource, and optionally with their exact rows.
 #include "tieredq_parallel.h"
-#include "tieredq/tieredq_nested.h"
+#include "tieredq/tieredq_rows.h"
+#include "tieredq_heap.h"
 #include "tieredq_io.h"
 #include <algorithm>
 #include <cmath>
@@ -17,7 +20,7 @@ using tieredq_detail::bad;
 using tieredq_detail::product;
 namespace {
 constexpr uint32_t padding_id=UINT32_MAX;
-constexpr uint32_t nested_payload_version=4;
+constexpr size_t tier_encode_chunk=16384;
 
 // Propagate file and decoder failures on the calling thread.
 template<class Work>
@@ -48,45 +51,42 @@ uint8_t* tier_buffer(size_t bytes) {
 }
 }
 
-TieredQNestedIVFIndex::TieredQNestedIVFIndex(TieredQIVFIndex index,TieredQTierRows layout)
-    : index_(std::move(index)),tier_rows_(layout) {
-  if (!index_.external_fine_) bad("nested index requires external fine storage");
-  if (layout!=TieredQTierRows::suffix && layout!=TieredQTierRows::prefix_and_suffix) bad("invalid tier layout");
-  manifold_offsets_=index_.manifold_doc_offsets();
-}
-
-std::shared_ptr<const TieredQNestedIVFIndex::Locations> TieredQNestedIVFIndex::ensure_locations() const {
+std::shared_ptr<const TieredQIVFIndex::Locations> TieredQIVFIndex::ensure_locations() const {
   auto map=lazy_locations_.load();
   if (!map) {
-    map=std::make_shared<Locations>(index_.id_locations());
+    map=std::make_shared<Locations>(id_locations());
     lazy_locations_.store(map);
   }
   return map;
 }
 
-size_t TieredQNestedIVFIndex::storage_bytes() const {
-  const auto map=lazy_locations_.load();
-  return index_.storage_bytes()+manifold_offsets_.capacity()*sizeof(uint32_t)
-      +(map ? map->capacity()*sizeof(TieredQIVFIndex::StoredLocation) : 0);
+void TieredQIVFIndex::require_external() const {
+  if (!external_fine_) bad("the index keeps its codes inline; build it with_external_tier()");
 }
 
-size_t TieredQNestedIVFIndex::tier_bytes_per_vector() const {
-  return index_.external_tier_row_bytes(tier_rows_==TieredQTierRows::prefix_and_suffix);
+void TieredQIVFIndex::detach_tiers() {
+  tier_.reset(); exact_.reset(); finals_=0;
+  lazy_locations_.store(nullptr);
 }
 
-void TieredQNestedIVFIndex::encode_tier(const float* rows,size_t first,size_t count,uint8_t* out) const {
+size_t TieredQIVFIndex::tier_bytes_per_vector() const {
+  require_external();
+  return external_tier_row_bytes(tier_rows_==TieredQTierRows::prefix_and_suffix);
+}
+
+void TieredQIVFIndex::encode_tier(const float* rows,size_t first,size_t count,uint8_t* out) const {
   if (first>size() || count>size()-first) bad("tier range out of bounds");
   if (!count) return;
   if (!rows || !out) bad("null tier buffer");
-  const auto map=manifolds()>1 ? ensure_locations() : nullptr;
-  index_.encode_external_tier_by_id(rows,first,count,tier_rows_==TieredQTierRows::prefix_and_suffix,
+  const auto map=codec().manifolds()>1 ? ensure_locations() : nullptr;
+  encode_external_tier_by_id(rows,first,count,tier_rows_==TieredQTierRows::prefix_and_suffix,
                                     out,tier_bytes_per_vector(),map.get());
 }
 
-std::vector<uint8_t> TieredQNestedIVFIndex::reorder_tier_to_stored(const uint8_t* input,size_t count) const {
+std::vector<uint8_t> TieredQIVFIndex::reorder_tier_to_stored(const uint8_t* input,size_t count) const {
   if (count!=size() || (count && !input)) bad("expected one tier row per input vector");
   const auto cached=lazy_locations_.load();
-  const auto local=cached ? Locations{} : index_.id_locations();
+  const auto local=cached ? Locations{} : id_locations();
   const auto& map=cached ? *cached : local;
   const size_t stride=tier_bytes_per_vector();
   std::vector<uint8_t> data(product(count,stride));
@@ -95,7 +95,7 @@ std::vector<uint8_t> TieredQNestedIVFIndex::reorder_tier_to_stored(const uint8_t
   return data;
 }
 
-void TieredQNestedIVFIndex::attach_tier(std::shared_ptr<const TieredQRowSource> tier,TieredQTierOrder order) {
+void TieredQIVFIndex::attach_tier(std::shared_ptr<const TieredQRowSource> tier,TieredQTierOrder order) {
   if (order!=TieredQTierOrder::stored && order!=TieredQTierOrder::input) bad("invalid tier order");
   if (!tier) bad("null tier source");
   if (tier->row_bytes()!=tier_bytes_per_vector()) bad("tier row size does not match the index");
@@ -105,14 +105,14 @@ void TieredQNestedIVFIndex::attach_tier(std::shared_ptr<const TieredQRowSource> 
 }
 
 
-const uint8_t* TieredQNestedIVFIndex::read_tier(const uint32_t* ids,size_t found) const {
+const uint8_t* TieredQIVFIndex::read_tier(const uint32_t* ids,size_t found) const {
   auto* data=tier_buffer(product(found,tier_bytes_per_vector()));
   if (found) tier_->read(ids,found,data);
   return data;
 }
 
-void TieredQNestedIVFIndex::rank(const float* query,const TieredQIVFIndex::ExternalQueryWeights* weights,
-    const TieredQIVFIndex::ExternalCandidate* pool,size_t found,const uint32_t* input_ids,
+void TieredQIVFIndex::rank(const float* query,const ExternalQueryWeights* weights,
+    const ExternalCandidate* pool,size_t found,const uint32_t* input_ids,
     const uint8_t* data,size_t width,float* scores,uint32_t* ids) const {
   const size_t kept=std::min(width,found);
   pad(scores,ids,kept,width);
@@ -121,7 +121,7 @@ void TieredQNestedIVFIndex::rank(const float* query,const TieredQIVFIndex::Exter
   thread_local std::vector<uint32_t> order;
   refined.resize(found);
   order.resize(found);
-  index_.external_rescore_query(query,weights,pool,found,data,tier_bytes_per_vector(),
+  external_rescore_query(query,weights,pool,found,data,tier_bytes_per_vector(),
                                 tier_rows_==TieredQTierRows::prefix_and_suffix,refined.data());
   const size_t staged=exact_ ? std::min(std::max(width,finals_),found) : kept;
   std::iota(order.begin(),order.end(),0u);
@@ -135,10 +135,10 @@ void TieredQNestedIVFIndex::rank(const float* query,const TieredQIVFIndex::Exter
   if (input_ids) {
     for (size_t i=0;i<staged;++i) winners[i]=input_ids[order[i]];
   } else {
-    thread_local std::vector<TieredQIVFIndex::ExternalCandidate> selected;
+    thread_local std::vector<ExternalCandidate> selected;
     selected.resize(staged);
     for (size_t i=0;i<staged;++i) selected[i]=pool[order[i]];
-    index_.candidate_input_ids(selected.data(),staged,winners.data());
+    candidate_input_ids(selected.data(),staged,winners.data());
   }
   if (exact_) {
     std::iota(order.begin(),order.begin()+staged,0u);
@@ -151,10 +151,10 @@ void TieredQNestedIVFIndex::rank(const float* query,const TieredQIVFIndex::Exter
   }
 }
 
-size_t TieredQNestedIVFIndex::rescore_exact(const float* query,const uint32_t* candidates,const uint32_t* order,
+size_t TieredQIVFIndex::rescore_exact(const float* query,const uint32_t* candidates,const uint32_t* order,
                                             size_t staged,size_t kept,float* scores,uint32_t* ids) const {
-  const size_t d=index_.codec().config().dimensions;
-  const TieredQMetric metric=index_.codec().config().metric;
+  const size_t d=codec().config().dimensions;
+  const TieredQMetric metric=codec().config().metric;
   thread_local std::vector<uint32_t> staged_ids;
   thread_local std::vector<float> rows,exact;
   staged_ids.resize(staged); rows.resize(staged*d); exact.resize(staged);
@@ -201,68 +201,58 @@ size_t TieredQNestedIVFIndex::rescore_exact(const float* query,const uint32_t* c
   return kept;
 }
 
-void TieredQNestedIVFIndex::attach_exact(std::shared_ptr<const TieredQExactRows> exact,size_t finals) {
+void TieredQIVFIndex::attach_exact(std::shared_ptr<const TieredQExactRows> exact,size_t finals) {
+  require_external();
   if (!exact) { exact_.reset(); finals_=0; return; }
-  if (exact->dimensions()!=index_.codec().config().dimensions) bad("exact row width does not match the index");
+  if (exact->dimensions()!=codec().config().dimensions) bad("exact row width does not match the index");
   if (exact->rows()!=size()) bad("exact row count does not match the index");
   if (!finals) bad("the exact stage needs at least one final candidate");
   exact_=std::move(exact); finals_=finals;
 }
 
-std::vector<TieredQHit> TieredQNestedIVFIndex::search(const float* query,size_t k,size_t nprobe,size_t candidates,
-                                                      TieredQPruning pruning) const {
+void TieredQIVFIndex::search_tier(const float* queries,size_t rows,size_t k,size_t nprobe,float* scores,uint32_t* ids,
+    TieredQPruning pruning,TieredQRouting routing,size_t candidates) const {
   if (!tier_) bad("no tier rows attached");
-  if (candidates<k) bad("rescoring needs at least k candidates");
-  if (!k || !size()) return {};
-  const size_t width=std::min(k,size());
-  std::vector<float> scores(width);
-  std::vector<uint32_t> ids(width);
-  search_batch(query,1,k,nprobe,candidates,scores.data(),ids.data(),pruning);
-  std::vector<TieredQHit> hits;
-  for (size_t i=0;i<width && ids[i]!=padding_id;++i) hits.push_back({scores[i],ids[i]});
-  return hits;
-}
-
-void TieredQNestedIVFIndex::search_batch(const float* queries,size_t rows,size_t k,size_t nprobe,size_t candidates,
-                                         float* scores,uint32_t* ids,TieredQPruning pruning) const {
-  if (!tier_) bad("no tier rows attached");
+  if (!candidates) candidates=tier_candidates(k);
   if (candidates<k) bad("rescoring needs at least k candidates");
   if (!rows || !k || !size()) return;
   if (!queries || !scores || !ids) bad("null search buffer");
-  std::vector<std::vector<TieredQIVFIndex::ExternalCandidate>> pools;
-  std::vector<TieredQIVFIndex::ExternalQueryWeights> weights;
-  index_.scan_external_candidates(queries,rows,candidates,nprobe,pruning,{},pools,&weights);
-  const size_t width=std::min(k,size()),d=index_.codec().config().dimensions;
+  std::vector<std::vector<ExternalCandidate>> pools;
+  std::vector<ExternalQueryWeights> weights;
+  scan_external_candidates(queries,rows,candidates,nprobe,pruning,routing,pools,&weights);
+  const auto offsets=manifold_doc_offsets();
+  const size_t width=std::min(k,size()),d=codec().config().dimensions;
   parallel_queries(rows,[&](size_t q) {
     const auto& pool=pools[q];
     thread_local std::vector<uint32_t> read_ids;
     read_ids.resize(pool.size());
     const bool input=tier_order_==TieredQTierOrder::input;
-    if (input && !pool.empty()) index_.candidate_input_ids(pool.data(),pool.size(),read_ids.data());
+    if (input && !pool.empty()) candidate_input_ids(pool.data(),pool.size(),read_ids.data());
     else for (size_t i=0;i<pool.size();++i)
-      read_ids[i]=manifold_offsets_[pool[i].manifold]+pool[i].local_doc;
+      read_ids[i]=offsets[pool[i].manifold]+pool[i].local_doc;
     const auto* data=read_tier(read_ids.data(),pool.size());
     rank(queries+q*d,&weights[q],pool.data(),pool.size(),input ? read_ids.data() : nullptr,
          data,width,scores+q*width,ids+q*width);
   });
 }
 
-void TieredQNestedIVFIndex::candidates_batch(const float* queries,size_t rows,size_t candidates,size_t nprobe,
-    float* scores,uint32_t* ids,TieredQPruning pruning) const {
+void TieredQIVFIndex::candidates_batch(const float* queries,size_t rows,size_t candidates,size_t nprobe,
+    float* scores,uint32_t* ids,TieredQPruning pruning,TieredQRouting routing) const {
+  require_external();
   const size_t width=std::min(candidates,size());
   if (!rows || !width) return;
   if (!queries || !scores || !ids) bad("null candidate buffer");
-  std::vector<std::vector<TieredQIVFIndex::ExternalCandidate>> pools;
-  index_.scan_external_candidates(queries,rows,candidates,nprobe,pruning,{},pools);
+  std::vector<std::vector<ExternalCandidate>> pools;
+  scan_external_candidates(queries,rows,candidates,nprobe,pruning,routing,pools);
   for (size_t q=0;q<rows;++q) {
     const auto& pool=pools[q];
-    if (!pool.empty()) index_.candidate_input_ids(pool.data(),pool.size(),ids+q*width);
+    if (!pool.empty()) candidate_input_ids(pool.data(),pool.size(),ids+q*width);
     for (size_t i=0;i<pool.size();++i) scores[q*width+i]=pool[i].score;
     pad(scores+q*width,ids+q*width,pool.size(),width);
   }
 }
 
-void TieredQNestedIVFIndex::rescore_batch(const float* queries,size_t rows,const uint32_t* candidates,size_t depth,
+void TieredQIVFIndex::rescore_batch(const float* queries,size_t rows,const uint32_t* candidates,size_t depth,
                                           const uint8_t* tier_rows,size_t k,float* scores,uint32_t* ids) const {
   const size_t width=std::min(k,size()),stride=tier_bytes_per_vector();
   if (!rows || !width) return;
@@ -276,12 +266,12 @@ void TieredQNestedIVFIndex::rescore_batch(const float* queries,size_t rows,const
   product(product(rows,depth),stride);
   const auto map=ensure_locations();
   std::vector<TieredQQuery> gemm;
-  if (manifolds()==1) gemm=index_.codec().query_weights_gemm(queries,rows);
-  const size_t d=index_.codec().config().dimensions;
+  if (codec().manifolds()==1) gemm=codec().query_weights_gemm(queries,rows);
+  const size_t d=codec().config().dimensions;
   parallel_queries(rows,[&](size_t q) {
     const auto* row=candidates+q*depth;
     const size_t found=std::find(row,row+depth,padding_id)-row;
-    thread_local std::vector<TieredQIVFIndex::ExternalCandidate> pool;
+    thread_local std::vector<ExternalCandidate> pool;
     pool.resize(found);
     for (size_t i=0;i<found;++i) {
       const auto& loc=map->at(row[i]);
@@ -290,35 +280,32 @@ void TieredQNestedIVFIndex::rescore_batch(const float* queries,size_t rows,const
     const size_t bytes=product(found,stride);
     auto* data=tier_buffer(bytes);
     std::memcpy(data,tier_rows+q*depth*stride,bytes);
-    TieredQIVFIndex::ExternalQueryWeights weights;
+    ExternalQueryWeights weights;
     if (!gemm.empty()) weights.by_manifold.push_back(std::move(gemm[q]));
     rank(queries+q*d,gemm.empty() ? nullptr : &weights,pool.data(),found,row,data,width,scores+q*width,ids+q*width);
   });
 }
 
-std::vector<uint8_t> TieredQNestedIVFIndex::serialize() const {
-  tieredq_detail::Writer writer;
-  writer.u32(nested_payload_version);
-  writer.u32(uint32_t(tier_rows_));
-  const auto index=index_.serialize();
-  writer.u64(index.size());
-  writer.data.insert(writer.data.end(),index.begin(),index.end());
-  return std::move(writer.data);
+void TieredQIVFIndex::write_tier(const std::string& path,const RowLoader& rows) const {
+  require_external();
+  if (!rows) bad("null row loader");
+  write_external_tier(path,rows,tier_rows_==TieredQTierRows::prefix_and_suffix);
+  tieredq_detail::release_freed_heap();
 }
 
-TieredQNestedIVFIndex TieredQNestedIVFIndex::deserialize(const std::vector<uint8_t>& bytes) {
-  tieredq_detail::Reader reader{bytes};
-  const auto version=reader.u32();
-  if (version==2) bad("unsupported nested index version 2 (legacy TieredQRefinement removed in #88)");
-  if (version==3) bad("unsupported nested index version 3 (its prefix metadata lowered recall); rebuild the index and tier");
-  if (version!=nested_payload_version) bad("unsupported nested index version");
-  const auto layout=TieredQTierRows(reader.u32());
-  const auto length=reader.u64();
-  if (length>reader.remaining()) bad("truncated nested index");
-  std::vector<uint8_t> data(length);
-  reader.bytes(data.data(),data.size());
-  auto index=TieredQIVFIndex::deserialize(data);
-  if (reader.remaining()) bad("trailing nested index bytes");
-  return TieredQNestedIVFIndex(std::move(index),layout);
+std::shared_ptr<const TieredQMemoryRows> TieredQIVFIndex::build_tier(const RowLoader& rows) const {
+  if (!rows) bad("null row loader");
+  const size_t stride=tier_bytes_per_vector(),d=codec().config().dimensions;
+  std::vector<uint8_t> data(product(size(),stride));
+  const size_t chunk=std::min(size(),tier_encode_chunk);
+  std::vector<uint32_t> ids(chunk);
+  std::vector<float> batch(product(chunk,d));
+  for (size_t first=0;first<size();first+=chunk) {
+    const size_t n=std::min(chunk,size()-first);
+    std::iota(ids.begin(),ids.begin()+n,uint32_t(first));
+    rows(ids.data(),n,batch.data());
+    encode_tier(batch.data(),first,n,data.data()+first*stride);
+  }
+  return std::make_shared<TieredQMemoryRows>(reorder_tier_to_stored(data.data(),size()),stride);
 }
 } // namespace tq

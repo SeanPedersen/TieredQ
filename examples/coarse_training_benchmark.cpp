@@ -1,12 +1,12 @@
 // Train-only coarse list benchmark (#45): trains lists on a seeded sample of an SQ8 store (memory-mapped, decoded per
-// read as TieredQNestedIVFIndex builds do) with Lloyd or e-means, and reports the training time, the peak anonymous
+// read as TieredQIVFIndex builds do) with Lloyd or e-means, and reports the training time, the peak anonymous
 // RSS while training (file-backed store pages excluded), and the held-out objective and list balance of exact
 // assignment to the trained (binary16-rounded) centroids. Minutes at 8.84M x 1024 and 64K lists, not a full build.
 //
 // Usage: tieredq_coarse_training_benchmark BASE.i8 SCALES.f32 OFFSETS.f32 DIMENSIONS LISTS ROWS_PER_LIST
 //        lloyd|emeans BUDGET SUPERS PROBES SEED [HELDOUT_ROWS]
 // ROWS_PER_LIST 0 trains on every row; BUDGET is Lloyd iterations or e-means epochs; SUPERS 0 assigns exactly.
-#include "tieredq/tieredq_nested.h"
+#include "tieredq/tieredq_rows.h"
 #include "tieredq_train_emeans.h"
 #include "training_rng.h"
 #include <atomic>

@@ -2,10 +2,9 @@
 #include "arrays.h"
 #include "lists.h"
 NB_MODULE(_core, module) {
-  module.doc() = "Trained TieredQ flat, IVF and nested indexes and IVFGraphIndex";
+  module.doc() = "Trained TieredQ flat and IVF indexes and IVFGraphIndex";
   tieredq_python::bind_index(module);
   tieredq_python::bind_lists(module);
   tieredq_python::bind_ivf(module);
-  tieredq_python::bind_nested(module);
   tieredq_python::bind_ivf_graph(module);
 }

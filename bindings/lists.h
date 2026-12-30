@@ -1,4 +1,4 @@
-// Coarse list options shared by the IVF and nested adapters: TieredQCoarseTraining and TieredQRouterConfig as Python
+// Coarse list options of the IVF adapter: TieredQCoarseTraining and TieredQRouterConfig as Python
 // classes, and the router argument (None: automatic for many lists; True/False; or a TieredQRouterConfig to build).
 #pragma once
 #include "arrays.h"

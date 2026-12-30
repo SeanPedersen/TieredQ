@@ -353,7 +353,7 @@ void tieredq_ivf_tests();
 void tieredq_ivf_router_tests();
 void tieredq_emeans_tests();
 void tieredq_ivf_training_tests();
-void tieredq_nested_tests();
+void tieredq_ivf_tier_tests();
 void tieredq_fast_fine_tests();
 void tieredq_defaults_tests();
 void tieredq_manifolds_tests();
@@ -377,7 +377,7 @@ int main() {
     tieredq_ivf_router_tests();
     tieredq_ivf_training_tests();
     tieredq_emeans_tests();
-    tieredq_nested_tests();
+    tieredq_ivf_tier_tests();
     tieredq_fast_fine_tests();
     tieredq_defaults_tests();
     tieredq_manifolds_tests();

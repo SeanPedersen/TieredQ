@@ -27,7 +27,16 @@ using tieredq_detail::selection_block;
 using tieredq_detail::fast_list_alignment;
 using tieredq_detail::CoarseQuantizer;
 using tieredq_detail::CoarseRouter;
-constexpr uint32_t packed_payload_version=6,multi_manifold_payload_version=7;
+// An external tier's payload is the external version and the tier layout before the version 6 or 7 payload.
+constexpr uint32_t packed_payload_version=6,multi_manifold_payload_version=7,external_tier_payload_version=8;
+constexpr uint32_t oldest_nested_version=2,newest_nested_version=4;
+constexpr uint32_t narrowest_fine_tier_bits=8,widest_scan_bits=8;
+
+// TieredQNestedIVFIndex payloads (removed in #54) open with their version and tier layout.
+void reject_nested_payload(uint32_t version,uint32_t layout) {
+  if (version<oldest_nested_version || version>newest_nested_version || layout>uint32_t(TieredQTierRows::suffix)) return;
+  bad("nested index version "+std::to_string(version)+" is no longer supported; rebuild the index and its tier");
+}
 constexpr uint32_t padding_id=UINT32_MAX;
 // Scored documents per scan call at most; calls start on aligned list heads or chunk multiples, and chunk multiples are
 // whole lookup blocks.
@@ -252,13 +261,21 @@ void TieredQIVFIndex::build(const float* rows,size_t count) {
   },count);
 }
 
-TieredQIVFIndex TieredQIVFIndex::make_external_fine(TieredQ model,uint32_t lists,uint64_t seed,uint32_t target,uint32_t cap) {
+TieredQIVFIndex TieredQIVFIndex::with_external_tier(TieredQ model,uint32_t lists,uint64_t seed,uint32_t prefix_bits,
+                                                    TieredQTierRows tier_rows,uint32_t max_scan_bits) {
+  const auto& config=model.config();
+  if (config.fine_tiers && config.max_tier_bits<narrowest_fine_tier_bits) bad("max tier bits must be in [8, 12]");
+  if (max_scan_bits>widest_scan_bits) bad("max_scan_bits must be at most 8");
+  if (tier_rows!=TieredQTierRows::suffix && tier_rows!=TieredQTierRows::prefix_and_suffix) bad("invalid tier layout");
+  const uint32_t prefix=prefix_bits ? prefix_bits : config.dimensions;
+  if (prefix>=config.code_bits) bad("prefix_bits must be less than the code bits");
   TieredQIVFIndex index(std::move(model),lists,seed);
   index.external_fine_=true;
-  index.target_prefix_bits_=target;
-  index.max_prefix_width_=cap;
+  index.tier_rows_=tier_rows;
+  index.target_prefix_bits_=prefix;
+  index.max_prefix_width_=max_scan_bits;
   if (index.codec().manifolds()==1)
-    index.documents_=TieredQIndex::make_external_fine(index.codec(),target,cap);
+    index.documents_=TieredQIndex::make_external_fine(index.codec(),prefix,max_scan_bits);
   return index;
 }
 
@@ -291,8 +308,9 @@ size_t TieredQIVFIndex::external_tier_row_bytes(bool full) const {
   return width;
 }
 
-uint32_t TieredQIVFIndex::external_prefix_bits() const {
+uint32_t TieredQIVFIndex::prefix_bits() const {
   if (codec().manifolds()==1) return documents_.prefix_code_bits();
+  if (manifold_docs_.empty() && !external_fine_) return 0;
   if (manifold_docs_.empty())
     return TieredQIndex::make_external_fine(codec().manifold(0),target_prefix_bits_,max_prefix_width_).prefix_code_bits();
   if (!size_) return manifold_docs_.front().prefix_code_bits();
@@ -302,7 +320,7 @@ uint32_t TieredQIVFIndex::external_prefix_bits() const {
   return uint32_t((bits+size_/2)/size_);
 }
 
-uint32_t TieredQIVFIndex::max_model_tier_bits() const {
+uint32_t TieredQIVFIndex::max_refinement_bits() const {
   uint32_t width=0;
   for (size_t m=0;m<codec().manifolds();++m)
     for (const auto& t:codec().manifold(m).tiers()) width=std::max<uint32_t>(width,t.bits);
@@ -447,15 +465,6 @@ void TieredQIVFIndex::external_rescore_query(const float* query,const ExternalQu
   }
 }
 
-void TieredQIVFIndex::build_with_tier(const RowLoader& rows,size_t count,const std::string& path,bool full) {
-  const size_t stride=external_tier_row_bytes(full);
-  TieredQRowFileWriter writer(path,stride);
-  if (codec().manifolds()>1) build_multi_manifold(rows,count,&writer,full,stride);
-  else encode_lists(rows,count,&writer,full,stride);
-  writer.finish();
-  tieredq_detail::release_freed_heap();
-}
-
 void TieredQIVFIndex::scan_external_candidates(const float* queries,size_t rows,size_t depth,size_t probes,
     TieredQPruning pruning,TieredQRouting routing,std::vector<std::vector<ExternalCandidate>>& out,
     std::vector<ExternalQueryWeights>* weights) const {
@@ -471,13 +480,16 @@ void TieredQIVFIndex::scan_external_candidates(const float* queries,size_t rows,
     (*weights)[r].by_manifold.push_back(std::move(single[r]));
 }
 
-void TieredQIVFIndex::build(const RowLoader& rows,size_t count) {
-  if (codec().manifolds()>1) {
-    build_multi_manifold(rows,count);
-    tieredq_detail::release_freed_heap();
-    return;
-  }
-  encode_lists(rows,count);
+void TieredQIVFIndex::build(const RowLoader& rows,size_t count,const std::string& tier_path) {
+  if (!tier_path.empty()) require_external();
+  detach_tiers();
+  const bool full=tier_rows_==TieredQTierRows::prefix_and_suffix;
+  const size_t stride=tier_path.empty() ? 0 : tier_bytes_per_vector();
+  std::optional<TieredQRowFileWriter> writer;
+  if (stride) writer.emplace(tier_path,stride);
+  if (codec().manifolds()>1) build_multi_manifold(rows,count,writer ? &*writer : nullptr,full,stride);
+  else encode_lists(rows,count,writer ? &*writer : nullptr,full,stride);
+  if (writer) writer->finish();
   // After encode_lists has freed its buffers: trimming inside it left them resident (#43: 37 MiB on VIBE arxiv at
   // 2,048 lists).
   tieredq_detail::release_freed_heap();
@@ -595,14 +607,16 @@ size_t TieredQIVFIndex::stored_documents() const {
 // The codec counts too (its encoder state once built), as the router counts its members' codec: about 5 MB at
 // d = 768, which USS growth includes (#43).
 size_t TieredQIVFIndex::storage_bytes() const {
+  const auto locations=lazy_locations_.load();
+  const size_t location_bytes=locations ? locations->capacity()*sizeof(StoredLocation) : 0;
   if (codec().manifolds()>1) {
-    size_t bytes=codec().memory_bytes()+(list_begin_.capacity()+list_rows_.capacity())*sizeof(uint32_t)+
+    size_t bytes=location_bytes+codec().memory_bytes()+(list_begin_.capacity()+list_rows_.capacity())*sizeof(uint32_t)+
         list_manifold_.capacity()+list_local_cid_.capacity()+
         ids_.allocated_bytes()+(coarse_ ? coarse_->allocated_bytes() : 0)+router_bytes();
     for (const auto& docs:manifold_docs_) bytes+=docs.storage_bytes();
     return bytes;
   }
-  return documents_.storage_bytes()+codec().memory_bytes()+(list_begin_.capacity()+list_rows_.capacity())*sizeof(uint32_t)+
+  return location_bytes+documents_.storage_bytes()+codec().memory_bytes()+(list_begin_.capacity()+list_rows_.capacity())*sizeof(uint32_t)+
       ids_.allocated_bytes()+(coarse_ ? coarse_->allocated_bytes() : 0)+router_bytes();
 }
 
@@ -665,6 +679,11 @@ void TieredQIVFIndex::search_batch(const float* queries,const TieredQQuery* weig
 void TieredQIVFIndex::search_rows(const float* queries,const TieredQQuery* weights,size_t rows,size_t k,size_t nprobe,
     float* scores,uint32_t* ids,TieredQPruning pruning,TieredQRouting routing,size_t shortlist,
     std::vector<std::vector<ExternalCandidate>>* pass,std::vector<ExternalQueryWeights>* pass_weights) const {
+  // The tier's scan prepares its own weights: rescoring needs one set per manifold.
+  if (external_fine_ && !pass) {
+    search_tier(queries,rows,k,nprobe,scores,ids,pruning,routing,shortlist);
+    return;
+  }
   if (shortlist && shortlist<k) bad("rescoring needs at least k candidates");
   if (codec().manifolds()>1) {
     search_rows_multi_manifold(queries,rows,k,nprobe,scores,ids,pruning,routing,shortlist,pass,pass_weights);
@@ -700,7 +719,7 @@ void TieredQIVFIndex::search_rows(const float* queries,const TieredQQuery* weigh
   // Fine-tier models scan their prefix view, which shares the model's projection, so one set of query weights serves
   // the list scans and the rescoring of their candidates.
   const TieredQ& scan_model=documents_.scan_codec();
-  const bool fine=bool(documents_.fine_tiers_) && (!external_fine_ || pass);
+  const bool fine=bool(documents_.fine_tiers_);
   std::vector<TieredQQuery> fine_weights;
   if (fine && !weights) fine_weights=documents_.fine_query_weights(model_queries,rows);
   const TieredQQuery* query_weights=fine && !weights ? fine_weights.data() : weights;
@@ -816,27 +835,47 @@ void TieredQIVFIndex::write_lists(tieredq_detail::Writer& writer) const {
   writer.data.insert(writer.data.end(),router.begin(),router.end());
 }
 
+void TieredQIVFIndex::write_payload(tieredq_detail::Writer& writer) const {
+  if (external_fine_) {
+    writer.u32(external_tier_payload_version);
+    writer.u32(uint32_t(tier_rows_));
+  }
+  if (codec().manifolds()>1) {
+    write_multi_manifold(writer);
+    return;
+  }
+  write_lists(writer);
+  const auto fast=documents_.fast_payload();
+  writer.data.insert(writer.data.end(),fast.begin(),fast.end());
+}
+
 std::vector<uint8_t> TieredQIVFIndex::serialize() const {
   tieredq_detail::Writer writer;
   const auto model=codec().serialize();
   writer.u64(model.size());
   writer.data.insert(writer.data.end(),model.begin(),model.end());
-  if (codec().manifolds()>1) {
-    write_multi_manifold(writer);
-    return std::move(writer.data);
-  }
-  write_lists(writer);
-  const auto fast=documents_.fast_payload();
-  writer.data.insert(writer.data.end(),fast.begin(),fast.end());
+  write_payload(writer);
   return std::move(writer.data);
+}
+
+template<class Reader>
+TieredQIVFIndex TieredQIVFIndex::read_payload(TieredQ model,Reader& reader) {
+  uint32_t version=reader.u32();
+  const bool external=version==external_tier_payload_version;
+  const uint32_t layout=external ? reader.u32() : uint32_t(TieredQTierRows::suffix);
+  if (layout>uint32_t(TieredQTierRows::suffix)) bad("invalid tier layout");
+  if (external) version=reader.u32();
+  auto index=version==multi_manifold_payload_version ? read_multi_manifold(std::move(model),reader)
+                                                     : read_lists(std::move(model),reader,version);
+  if (index.external_fine_ && !external) bad("missing IVF tier layout");
+  index.external_fine_=external;
+  index.tier_rows_=TieredQTierRows(layout);
+  return index;
 }
 
 // Reads the list section into an index built from the payload's model and validates it.
 template<class Reader>
-TieredQIVFIndex TieredQIVFIndex::read_lists(TieredQ model,Reader& reader) {
-  const uint32_t version=reader.u32();
-  if (version==multi_manifold_payload_version)
-    return read_multi_manifold(std::move(model),reader);
+TieredQIVFIndex TieredQIVFIndex::read_lists(TieredQ model,Reader& reader,uint32_t version) {
   if (version!=packed_payload_version) bad("unsupported IVF payload version");
   const uint32_t lists=reader.u32(),coarse=reader.u32();
   if (coarse>1 || (!coarse && lists!=model.config().num_centroids) || !lists) bad("invalid IVF list count");
@@ -894,33 +933,36 @@ void TieredQIVFIndex::read_router(Reader& reader) {
 TieredQIVFIndex TieredQIVFIndex::deserialize(const std::vector<uint8_t>& bytes) {
   tieredq_detail::Reader reader{bytes};
   const uint64_t model_length=reader.u64();
+  reject_nested_payload(uint32_t(model_length),uint32_t(model_length>>32));
   if (model_length>reader.remaining()) bad("truncated IVF model");
   std::vector<uint8_t> model(model_length);
   reader.bytes(model.data(),model.size());
-  return read_lists(TieredQ::deserialize(model),reader);
+  return read_payload(TieredQ::deserialize(model),reader);
 }
 
 void TieredQIVFIndex::save(const std::string& path) const {
   tieredq_detail::Writer writer;
-  if (codec().manifolds()>1) {
-    write_multi_manifold(writer);
-    tieredq_detail::save_file(path,codec().serialize(),writer.data,size_,tieredq_detail::ivf_index_file_kind);
-    return;
-  }
-  write_lists(writer);
-  const auto fast=documents_.fast_payload();
-  writer.data.insert(writer.data.end(),fast.begin(),fast.end());
-  tieredq_detail::save_file(path,codec().serialize(),writer.data,stored_documents(),tieredq_detail::ivf_index_file_kind);
+  write_payload(writer);
+  tieredq_detail::save_file(path,codec().serialize(),writer.data,codec().manifolds()>1 ? size_ : stored_documents(),
+                            tieredq_detail::ivf_index_file_kind);
 }
 
 TieredQIVFIndex TieredQIVFIndex::load(const std::string& path) {
+  if (std::ifstream file(path,std::ios::binary); file) {
+    std::vector<uint8_t> head(2*sizeof(uint32_t));
+    if (file.read(reinterpret_cast<char*>(head.data()),std::streamsize(head.size()))) {
+      tieredq_detail::Reader reader{head};
+      const uint32_t version=reader.u32();
+      reject_nested_payload(version,reader.u32());
+    }
+  }
   auto loaded = [&] {
     auto file=tieredq_detail::open_file(path,tieredq_detail::ivf_index_file_kind);
     tieredq_detail::StreamReader reader(file.in,size_t(file.header.payload_length));
     auto parse=[&] {
       auto model=TieredQ::deserialize(file.model);
       file.model=std::vector<uint8_t>();
-      auto index=read_lists(std::move(model),reader);
+      auto index=read_payload(std::move(model),reader);
       const size_t expected_rows=index.codec().manifolds()>1 ? index.size() : index.stored_documents();
       if (expected_rows!=file.header.rows) bad("IVF row count mismatch");
       return index;

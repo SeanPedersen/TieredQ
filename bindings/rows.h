@@ -1,11 +1,11 @@
-// Build inputs shared by the IVF and nested adapters, as one row loader: a float32 matrix, an SQ8 store (int8 codes,
+// Build inputs shared by the IVF adapter, as one row loader: a float32 matrix, an SQ8 store (int8 codes,
 // e.g. a numpy memmap, with per-dimension float32 scales and offsets; row = codes * scales + offsets, decoded in the
 // library a chunk at a time, so a large base needs no float copy), or a Python callable returning rows by id.
 // Loaders run on the building thread with the GIL released; the callable reacquires it per chunk.
 #pragma once
 #include "arrays.h"
 #include <nanobind/stl/optional.h>
-#include <tieredq/tieredq_nested.h>
+#include <tieredq/tieredq_rows.h>
 #include <algorithm>
 #include <optional>
 #include <stdexcept>

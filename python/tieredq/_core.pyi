@@ -1,6 +1,4 @@
-"""
-Trained TieredQ flat, IVF and nested indexes, the unquantized IVF-Flat, and IVFGraphIndex
-"""
+"""Trained TieredQ flat and IVF indexes and IVFGraphIndex"""
 
 from collections.abc import Callable
 import os
@@ -235,9 +233,11 @@ class TieredQPruning:
     def prefix_tiers(self, arg: int, /) -> None: ...
 
 class TieredQIVFIndex:
-    """Fast-mode inverted-file vector index."""
+    """
+    Inverted-file vector index with its codes in RAM, or a prefix in RAM and the rest in a tier on SSD.
+    """
 
-    def __init__(self, dimensions: int, code_bits: int, *, lists: int | None = None, metric: str = 'ip', fine_tiers: bool = False, max_scan_bits: int = 0, coarse_training: TieredQCoarseTraining | None = None, router: object | None = None, seed: int = 0, scale_search_stride: int = 1, manifolds: int = 0) -> None:
+    def __init__(self, dimensions: int, code_bits: int, *, lists: int | None = None, metric: str = 'ip', fine_tiers: bool | None = None, max_scan_bits: int = 0, coarse_training: TieredQCoarseTraining | None = None, router: object | None = None, seed: int = 0, scale_search_stride: int = 1, manifolds: int = 0, prefix_bits: int | None = None, tier: str = 'inline', tier_rows: str = 'suffix', max_tier_bits: int = 12) -> None:
         """
         lists None (default) picks the count from the first build's rows (2K at 1M rows, 64K at 8.84M; one
         list per codec centroid below about 143K rows); lists 0 makes one list per codec centroid at no extra
@@ -246,11 +246,15 @@ class TieredQIVFIndex:
         router (True, False or a TieredQRouterConfig) override them. metric is 'ip', 'cosine' or 'l2' (scores
         are -squared distances). Tiers wider than 4 bits per coordinate automatically split into a nibble
         prefix of up to 4 bits and a fine suffix for exact second-pass candidate rescoring. fine_tiers
-        controls 9-12 bit fine-tier training (off by default). max_scan_bits caps scan width (0: automatic).
+        trains codes up to max_tier_bits (12) wide (None: only for external tiers). max_scan_bits caps scan width (0: automatic).
         train_lists, set_lists and set_coarse_training before the first build need an explicit lists. seed
         seeds the list sample and training (the partition alone moves recall@10 by up to 0.0045 at 8.84M).
         scale_search_stride > 1 is a fast build: each row's scale search reads every stride-th rank of each tier
         (4: 1.7x faster encode-heavy builds for about -0.15 to -0.4 pt recall@10; not saved with the index). See TieredQIndex.
+        prefix_bits scans about that many leading bits of each code and rescores search()'s candidates with all of
+        them (None: automatic). tier 'external' keeps only that prefix (None: 1 bit per dimension) in RAM; the rest
+        is a tier of rows that build(tier_path=), write_tier() or encode_tier() produce and attach_tier() serves
+        from RAM or SSD. tier_rows 'suffix' stores the bits past the prefix, 'prefix_and_suffix' whole codes.
         """
 
     def __len__(self) -> int: ...
@@ -287,16 +291,19 @@ class TieredQIVFIndex:
         e.g. a partition trained elsewhere; build() then only assigns rows.
         """
 
-    def build(self, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, *, codes: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, scales: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, offsets: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, loader: Callable | None = None, count: int | None = None) -> None:
+    def build(self, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, *, codes: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, scales: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, offsets: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, loader: Callable | None = None, count: int | None = None, tier_path: str | os.PathLike | None = None) -> None:
         """
         Replaces the content with rows (float32, rows x dimensions), an SQ8 store (codes= int8 rows x dimensions,
         e.g. a numpy memmap, with float32 scales= and offsets= per dimension: vector = codes * scales + offsets,
         decoded a chunk at a time) or loader=(ids -> float32 rows) with count=; all three build the same index.
-        The first training (here or in train_lists) also trains the codec.
+        The first training (here or in train_lists) also trains the codec. tier_path writes an external tier for
+        attach_tier(path) in the same pass; building detaches the current tier and exact rows.
         """
 
-    def search(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int = 10, *, nprobe: int, pruning: TieredQPruning | None = None, routing: str = 'auto', super_probes: int = 0) -> tuple:
+    def search(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int = 10, *, nprobe: int, candidates: int | None = None, pruning: TieredQPruning | None = None, routing: str = 'auto', super_probes: int = 0) -> tuple:
         """
+        candidates (>= k): rows a split code's prefix scan passes to rescoring; None is automatic, for an external
+        tier 40 or 2k beyond k = 20.
         Scans the nearest nprobe lists; slots past the probed rows hold id 2**32 - 1 and score -inf.
         routing 'auto' ranks lists through the router when one is built and exactly otherwise; 'router' and
         'exact' force either; super_probes > 0 overrides the router's probed supers.
@@ -358,144 +365,16 @@ class TieredQIVFIndex:
     @staticmethod
     def load(path: str | os.PathLike) -> TieredQIVFIndex: ...
 
-class TieredQIVFFlatIndex:
-    """
-    Flat inverted-file index with a list-major batch engine: queries grouped by their nearest list are scored
-    against each probed list in one float32 GEMM. Rows are stored as float32 or SQ8 codes (a quarter of the
-    RAM, decoded per probed list). knn_graph() is the all-rows self-join that dimensionality reduction needs.
-    """
-
-    def __init__(self, dimensions: int, *, lists: int | None = None, metric: str = 'l2', storage: str = 'fp32', trainer: str = 'emeans', iterations: int = 10, epochs: float = 2.5, sample_rows_per_list: int = 256, seed: int = 42) -> None:
-        """
-        lists None (default) picks about sqrt(rows), a power of two, at build. metric is 'l2' (scores are
-        -squared distances), 'ip' or 'cosine'. storage is 'fp32' or 'sq8' (int8 codes spanning each
-        dimension's [min, max], or the codes given to build). Lists train on a seeded sample of
-        sample_rows_per_list rows per list by trainer 'lloyd' (k-means, iterations) or 'emeans' (mini-batch EMA
-        k-means, epochs: about Lloyd's quality in a quarter of the passes).
-        """
-
-    def __len__(self) -> int: ...
-
     @property
-    def dimensions(self) -> int: ...
-
-    @property
-    def lists(self) -> int | None: ...
-
-    @property
-    def metric(self) -> str: ...
-
-    @property
-    def storage(self) -> str: ...
-
-    @property
-    def storage_bytes(self) -> int: ...
-
-    @property
-    def build_stats(self) -> dict:
-        """Wall seconds of the last build: train_s (k-means), assign_s, store_s."""
-
-    def build(self, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, *, codes: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, scales: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, offsets: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None) -> None:
-        """
-        Trains the lists on rows (float32, rows x dimensions) or an SQ8 store (codes= int8 rows x dimensions,
-        e.g. a numpy memmap, with float32 scales= and offsets=: row = codes * scales + offsets, decoded a chunk
-        at a time) and stores them; replaces earlier content. 'sq8' storage keeps given codes as they are
-        (cosine uses cached inverse lengths of the decoded rows).
-        """
-
-    def set_centroids(self, centroids: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)]) -> None:
-        """
-        Lists for the next builds from these centroids (float32, lists x dimensions; normalized ones for
-        cosine) instead of k-means, e.g. from another clustering method. build_stats train_s is then 0.
-        """
-
-    def clear_centroids(self) -> None:
-        """Back to k-means lists for the next builds."""
-
-    def search(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int = 10, *, nprobe: int) -> tuple:
-        """
-        (scores, ids) of the k best rows over each query's nprobe nearest lists; slots past the probed rows
-        hold id 2**32 - 1 and score -inf.
-        """
-
-    def knn_graph(self, k: int = 15, *, nprobe: int) -> tuple:
-        """
-        (scores, ids), each len(index) x k: every row's k nearest other rows over its nprobe nearest lists.
-        Recall equals search() of the rows at the same nprobe.
-        """
-
-    def list_assignment(self) -> NDArray[numpy.uint32]:
-        """The list of every row, in row order."""
-
-    def centroids(self) -> NDArray[numpy.float32]:
-        """
-        The lists' centroids as routing ranks them (binary16-rounded), lists x dimensions float32.
-        """
-
-class TieredQNestedIVFIndex:
-    """
-    In-RAM IVF over prefix codes whose candidates are rescored with fine rows from RAM or SSD.
-    """
-
-    @staticmethod
-    def build(vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, *, codes: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, scales: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, offsets: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, loader: Callable | None = None, count: int | None = None, dimensions: int | None = None, prefix_bits: int | None = None, total_bits: int | None = None, lists: int | None = None, metric: str = 'ip', tier_rows: str = 'suffix', sample: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, fine_tiers: bool = True, max_tier_bits: int = 12, max_scan_bits: int = 0, coarse_training: TieredQCoarseTraining | None = None, router: object | None = None, seed: int = 0, scale_search_stride: int = 1, manifolds: int = 0, tier_path: str | os.PathLike | None = None) -> TieredQNestedIVFIndex:
-        """
-        Trains one codec (prefix_bits defaults to 1 per dimension and total_bits to 8 per dimension,
-        prefix included) and the lists on a seeded sample of at most 32,768 rows of
-        sample, else of the vectors, then indexes the vectors. Vectors are float32 rows, an SQ8 store (codes=
-        int8 rows x dimensions, e.g. a numpy memmap, with float32 scales= and offsets=: vector = codes * scales
-        + offsets, decoded a chunk at a time) or loader=(ids -> float32 rows) with count= and dimensions=.
-        The defaults are the low-RAM configuration: lists None picks 2K at 1M rows, 64K at 8.84M (see automatic_lists; 0 keeps one
-        list per codec centroid), many lists train fast and get the router (coarse_training and router: True,
-        False or a TieredQRouterConfig override them), and the 8-bit fine-tier suffix ('suffix' tier_rows) is
-        meant for an SSD. max_scan_bits 0 caps prefix scans at 4 bits up to 2 bits per dimension. A given sample
-        also trains the lists on all its rows, so a partition learned on earlier data stays fixed. tier_rows
-        'prefix_and_suffix' reads each candidate in one row. seed seeds the training samples and the lists. manifolds=0 selects automatically, 1 forces one manifold. A tier_path
-        streams stored rows during build. Attach the file separately. scale_search_stride > 1 speeds up prefix encoding at some recall (see TieredQIndex).
-        """
-
-    def __len__(self) -> int: ...
-
-    @property
-    def dimensions(self) -> int: ...
-
-    @property
-    def metric(self) -> str: ...
+    def tier(self) -> str: ...
 
     @property
     def prefix_bits(self) -> int:
-        """Code bits the IVF scans."""
-
-    @property
-    def total_bits(self) -> int:
-        """Prefix plus suffix code bits candidates rescore with."""
+        """Code bits the scan reads."""
 
     @property
     def max_refinement_bits(self) -> int:
-        """Widest combined prefix/suffix code."""
-
-    @property
-    def manifolds(self) -> int: ...
-
-    @property
-    def lists(self) -> int: ...
-
-    @property
-    def has_router(self) -> bool: ...
-
-    @property
-    def build_stats(self) -> dict:
-        """
-        Wall seconds of the IVF lists' last build (zeros once loaded): train_s (list training), assign_s, encode_s,
-        router_s.
-        """
-
-    @property
-    def storage_bytes(self) -> int:
-        """
-        RAM the index holds: IVF, codec and any lazy id map; the tier
-        is excluded.
-        """
+        """Widest code of one coordinate, prefix plus suffix."""
 
     @property
     def tier_rows(self) -> str: ...
@@ -560,21 +439,6 @@ class TieredQNestedIVFIndex:
         Writes int8 SQ8 codes (rows x dimensions, in id order) as a row file for attach_exact(path).
         """
 
-    def set_query_decoder(self, basis: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], centroids: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], corr_dirs: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], scale: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], offset: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)]) -> None:
-        """
-        Optional ranking-trained query projection (basis d x m, centroids and corr_dirs centroids x d,
-        scale and offset length m). Stored codes, lists and tier rows stay unchanged; clear_query_decoder()
-        restores the original projection. Not saved with the index. Helps at low bit budgets only.
-        """
-
-    def clear_query_decoder(self) -> None: ...
-
-    def search(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int = 10, *, nprobe: int, candidates: int | None = None, pruning: TieredQPruning | None = None) -> tuple:
-        """
-        The IVF's top candidates (>= k; default 40, or 2k beyond k = 20) over nprobe lists, rescored with their
-        tier rows; slots past the probed rows hold id 2**32 - 1 and score -inf.
-        """
-
     def candidates(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int, *, nprobe: int, pruning: TieredQPruning | None = None) -> NDArray[numpy.uint32]:
         """
         First step of a search over an external tier: the ids of the IVF's top k by prefix score (padded with
@@ -589,16 +453,11 @@ class TieredQNestedIVFIndex:
 
     def serialize(self) -> bytes:
         """
-        IVF and tier layout; the tier is attached separately after deserializing.
+        The index as save() stores it; an external tier is attached separately after deserializing.
         """
 
     @staticmethod
-    def deserialize(data: bytes) -> TieredQNestedIVFIndex: ...
-
-    def save(self, path: str | os.PathLike) -> None: ...
-
-    @staticmethod
-    def load(path: str | os.PathLike) -> TieredQNestedIVFIndex: ...
+    def deserialize(data: bytes) -> TieredQIVFIndex: ...
 
 class IVFGraphIndex:
     """
@@ -631,7 +490,7 @@ class IVFGraphIndex:
     def search_params(self, effort: float = 1.0) -> dict:
         """Search widths search() uses at this effort."""
 
-    def search(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int = 10, *, effort: float = 1.0, shortlist: int | None = None, fine_cells: int | None = None, rerank: int | None = None, refine: int | None = None, hops: int | None = None, expand_from: int | None = None, expand_k: int | None = None, expand_exact: int | None = None, ef: int | None = None, kernel: str = 'automatic') -> tuple:
+    def search(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int = 10, *, effort: float = 1.0, shortlist: int | None = None, fine_cells: int | None = None, rerank: int | None = None, refine: int | None = None, ef: int | None = None, kernel: str = 'automatic') -> tuple:
         """
         (scores, ids) of the k nearest rows per query (float32, 1-D or rows x dimensions), best first; missing
         slots hold id 2**32-1 and score -inf. effort scales the default widths (1: about the prototype's

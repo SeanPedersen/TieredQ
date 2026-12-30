@@ -4,7 +4,7 @@ import re
 import numpy as np
 import pytest
 
-from tieredq import TieredQIVFIndex, TieredQIndex, TieredQNestedIVFIndex
+from tieredq import TieredQIVFIndex, TieredQIndex
 
 
 def _rows(count, dimensions, seed):
@@ -32,7 +32,7 @@ def _decoder(index, scale):
 
 
 def _search(index, query):
-    if isinstance(index, (TieredQIVFIndex, TieredQNestedIVFIndex)):
+    if isinstance(index, TieredQIVFIndex):
         return index.search(query, k=5, nprobe=4)
     return index.search(query, k=5)
 
@@ -69,7 +69,8 @@ def test_flat_and_ivf_decoder_is_cleared_and_not_saved(tmp_path):
 
 def test_nested_decoder_changes_the_prefix_scan_and_clears(tmp_path):
     rows = _rows(48, 16, seed=1)
-    index = TieredQNestedIVFIndex.build(rows, prefix_bits=16, total_bits=48, lists=4, fine_tiers=False)
+    index = TieredQIVFIndex(16, 48, prefix_bits=16, lists=4, fine_tiers=False, tier="external")
+    index.build(rows)
     tier_rows = index.encode_tier(rows)
     index.attach_tier(tier_rows)
     query = rows[:1]
@@ -85,7 +86,7 @@ def test_nested_decoder_changes_the_prefix_scan_and_clears(tmp_path):
     path = tmp_path / "nested.tq"
     index.set_query_decoder(*_decoder(index, scale=3))
     index.save(str(path))
-    loaded = TieredQNestedIVFIndex.load(str(path))
+    loaded = TieredQIVFIndex.load(str(path))
     loaded.attach_tier(tier_rows)
     reloaded = _search(loaded, query)
     np.testing.assert_array_equal(reloaded[0], original[0])
