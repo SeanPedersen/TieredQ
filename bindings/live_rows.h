@@ -3,13 +3,33 @@
 #pragma once
 #include "arrays.h"
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/string.h>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <vector>
 
 namespace tieredq_python {
 using IdVector = nb::ndarray<nb::numpy, const uint64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+
+// Caller ids from a NumPy integer array or any iterable of ints. Floats raise TypeError and negative ids an error, where
+// NumPy's own conversion would round or wrap them to other ids.
+inline IdVector id_vector(const nb::object& ids) {
+  if (nb::isinstance<IdVector>(ids)) return nb::cast<IdVector>(ids);
+  const auto numpy = nb::module_::import_("numpy");
+  if (!nb::isinstance(ids, numpy.attr("ndarray"))) {
+    const auto integers = nb::module_::import_("builtins").attr("map")(nb::module_::import_("operator").attr("index"), ids);
+    return nb::cast<IdVector>(numpy.attr("fromiter")(integers, "uint64"));
+  }
+  if (nb::cast<size_t>(ids.attr("ndim")) != 1) throw std::invalid_argument("ids must be one-dimensional");
+  if (nb::cast<size_t>(ids.attr("size")) != 0) {
+    const auto kind = nb::cast<std::string>(ids.attr("dtype").attr("kind"));
+    if (kind != "i" && kind != "u") throw nb::type_error("ids must be integers");
+    if (kind == "i" && nb::cast<int64_t>(ids.attr("min")()) < 0) throw std::invalid_argument("ids must not be negative");
+  }
+  return nb::cast<IdVector>(numpy.attr("ascontiguousarray")(ids, "uint64"));
+}
 
 // Unknown ids reach Python as KeyError, as from a dict.
 template<class Action> auto with_key_errors(Action action) {
@@ -26,7 +46,7 @@ struct AllowList {
   std::optional<IdVector> ids;
   explicit AllowList(const nb::object& argument) {
     if (nb::isinstance<tq::TieredQFilter>(argument)) prepared = nb::cast<const tq::TieredQFilter*>(argument);
-    else if (!argument.is_none()) ids = nb::cast<IdVector>(argument);
+    else if (!argument.is_none()) ids = id_vector(argument);
   }
   // The filter to search index with; own keeps one that is made for this search.
   template<class Index> const tq::TieredQFilter* filter(const Index& index, std::optional<tq::TieredQFilter>& own) const {
@@ -94,13 +114,15 @@ template<class Self> void bind_live_rows(nb::class_<Self>& index) {
          "added rows to the trained model over that of the built rows (1: they fit as well); imbalance and\n"
          "built_imbalance, a list's expected scan over that of equal lists (0: no lists). None: a file from before\n"
          "these were kept.")
-      .def("add_with_ids", [](Self& self, Matrix rows, IdVector ids) {
+      .def("add_with_ids", [](Self& self, Matrix rows, const nb::object& given) {
+        const auto ids = id_vector(given);
         nb::gil_scoped_release release;
         self.add(rows, ids);
       }, "vectors"_a.noconvert(), "ids"_a,
-         "Adds rows under uint64 ids. An id that is in the index or repeated raises ValueError and nothing is added.")
+         "Adds rows under uint64 ids: an integer array or any iterable of ints. An id that is in the index or repeated raises ValueError and nothing is added.")
       .def("contains", contains, "id"_a)
-      .def("contains", [](const Self& self, IdVector ids) {
+      .def("contains", [](const Self& self, const nb::object& given) {
+        const auto ids = id_vector(given);
         std::vector<uint8_t> found(ids.shape(0));
         {
           nb::gil_scoped_release release;
@@ -112,7 +134,7 @@ template<class Self> void bind_live_rows(nb::class_<Self>& index) {
         auto* storage = new std::vector<uint8_t>(std::move(found));
         nb::capsule owner(storage, [](void* pointer) noexcept { delete static_cast<std::vector<uint8_t>*>(pointer); });
         return nb::ndarray<nb::numpy, bool>(storage->data(), 1, shape.data(), owner);
-      }, "ids"_a, "Whether each id is in the index (a bool, or a bool array for an id array).")
+      }, "ids"_a, "Whether each id is in the index (a bool, or a bool array for several).")
       .def("__contains__", contains, "id"_a)
       .def("remove", [](Self& self, uint64_t id) {
         nb::gil_scoped_release release;
@@ -120,14 +142,16 @@ template<class Self> void bind_live_rows(nb::class_<Self>& index) {
         self.change([&](auto& i) { removed = i.remove(id); });
         return removed;
       }, "id"_a)
-      .def("remove", [](Self& self, IdVector ids) {
+      .def("remove", [](Self& self, const nb::object& given) {
+        const auto ids = id_vector(given);
         nb::gil_scoped_release release;
         size_t removed = 0;
         self.change([&](auto& i) { removed = i.remove(ids.data(), ids.shape(0)); });
         return removed;
-      }, "ids"_a, "Deletes one id (returns whether it was there) or an id array (returns how many were). No search returns\n"
+      }, "ids"_a, "Deletes one id (returns whether it was there) or several (returns how many were). No search returns\n"
          "deleted rows; their storage stays until compact().")
-      .def("prepare_filter", [](const Self& self, IdVector ids) {
+      .def("prepare_filter", [](const Self& self, const nb::object& given) {
+        const auto ids = id_vector(given);
         return with_key_errors([&] {
           nb::gil_scoped_release release;
           return self.read([&](const auto& i) { return i.make_filter(ids.data(), ids.shape(0)); });

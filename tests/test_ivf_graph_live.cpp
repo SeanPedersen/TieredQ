@@ -43,12 +43,13 @@ std::vector<float> clustered(size_t count, size_t dims, uint32_t seed) {
   return data;
 }
 
-// tolerance: of a score relative to the true squared distance; recall: of the approximate searches.
+// tolerance: of a score relative to the true squared distance; recall: of the approximate searches. filtered_recall: with
+// an allow list, which can leave a query no row of its own cluster; without a graph such searches vary most by seed.
 struct Layout {
   uint32_t dims, graph_k;
   IVFGraphFinal final_stage;
   uint32_t code_bits;
-  double tolerance, recall;
+  double tolerance, recall, filtered_recall = recall;
 };
 struct Results {
   size_t width;
@@ -81,7 +82,7 @@ class Lifecycle {
       check("added");
       remove(batch / 2 + 20);
       check("removed");
-      reload();
+      reload(batch == 298);  // one file, with added and deleted rows: every save waits for the disk
       if (batch == 298) {
         compact();
         check("compacted");
@@ -164,16 +165,20 @@ class Lifecycle {
     const auto after = search(rows, nullptr);
     require(by_score_and_id(before) == by_score_and_id(after), "compact() changed scores");
   }
-  void reload() {
-    const std::string path = "ivf_graph_live_test.tq";
+  void reload(bool from_file = false) {
     const auto before = search(k, nullptr);
+    const auto bytes = index_.serialize();
+    index_ = from_file ? through_file() : IVFGraphIndex::deserialize(bytes);
+    require(index_.serialize() == bytes, "reloading changed the saved bytes");
+    const auto after = search(k, nullptr);
+    require(before.scores == after.scores && before.ids == after.ids, "saving and loading changed results");
+  }
+  IVFGraphIndex through_file() const {
+    const std::string path = "ivf_graph_live_test.tq";
     index_.save(path);
     auto loaded = IVFGraphIndex::load(path);
     std::remove(path.c_str());
-    require(loaded.serialize() == index_.serialize(), "file and byte formats differ");
-    index_ = std::move(loaded);
-    const auto after = search(k, nullptr);
-    require(before.scores == after.scores && before.ids == after.ids, "saving and loading changed results");
+    return loaded;
   }
   Results search(size_t wanted, const TieredQFilter* filter) const {
     Results out{index_.result_width(wanted, filter), {}, {}};
@@ -183,7 +188,7 @@ class Lifecycle {
     return out;
   }
   void compare(const Results& found, size_t wanted, const std::map<uint64_t, uint32_t>& allowed,
-               const std::string& step) const {
+               const std::string& step, double least) const {
     require(found.width == std::min(wanted, allowed.size()), step + ": wrong result width");
     size_t hits = 0;
     for (size_t q = 0; q < queries; ++q) {
@@ -203,14 +208,14 @@ class Lifecycle {
       }
     }
     const double recall = double(hits) / double(queries * found.width);
-    require(recall >= layout_.recall, step + ": recall " + std::to_string(recall));
+    require(recall >= least, step + ": recall " + std::to_string(recall));
   }
   void check(const std::string& step) const {
     require(index_.live_size() == alive_.size(), step + ": wrong live size");
     for (size_t i = 0; i < known_.size(); i += 7)
       require(index_.contains(known_[i]) == (alive_.count(known_[i]) != 0), step + ": contains() disagrees");
-    compare(search(k, nullptr), k, alive_, step);
-    compare(search(rows, nullptr), rows, alive_, step + ", all rows");
+    compare(search(k, nullptr), k, alive_, step, layout_.recall);
+    compare(search(rows, nullptr), rows, alive_, step + ", all rows", layout_.recall);
     for (const size_t stride : {2, 5, 100}) {
       std::map<uint64_t, uint32_t> allowed;
       std::vector<uint64_t> ids;
@@ -220,7 +225,7 @@ class Lifecycle {
       ids.push_back(ids.front());  // duplicates count once
       const auto filter = index_.make_filter(ids.data(), ids.size());
       require(filter.size() == allowed.size(), step + ": wrong filter size");
-      compare(search(k, &filter), k, allowed, step + ", one in " + std::to_string(stride));
+      compare(search(k, &filter), k, allowed, step + ", one in " + std::to_string(stride), layout_.filtered_recall);
     }
   }
 
@@ -252,8 +257,8 @@ void clipped_rows_are_counted() {
 void ivf_graph_live_tests() {
   using enum IVFGraphFinal;
   for (const Layout& layout : {Layout{64, 16, sq8, 0, 0.02, 0.9}, Layout{320, 16, sq8, 0, 0.02, 0.9},
-                               Layout{64, 0, sq8, 0, 0.02, 0.9}, Layout{160, 16, fp16, 0, 0.002, 0.9},
-                               Layout{320, 0, fp16, 0, 0.002, 0.9}, Layout{128, 16, tieredq, 512, 0.25, 0.7},
+                               Layout{64, 0, sq8, 0, 0.02, 0.9, 0.7}, Layout{160, 16, fp16, 0, 0.002, 0.9},
+                               Layout{320, 0, fp16, 0, 0.002, 0.9, 0.7}, Layout{128, 16, tieredq, 512, 0.25, 0.7},
                                Layout{288, 16, tieredq, 288 * 2, 0.5, 0.5}, Layout{128, 0, tieredq, 512, 0.25, 0.7}})
     try {
       Lifecycle(layout).run();

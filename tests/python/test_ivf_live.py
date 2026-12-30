@@ -1,5 +1,9 @@
 """TieredQIVFIndex as an application store: caller ids, deletion and allow lists, kept by save and load."""
+
 import pickle
+import signal
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -295,3 +299,67 @@ def test_drift(tmp_path):
         shifted = built()
         shifted.add(moved)
         assert shifted.drift()["distance_ratio"] > 1.5 * drift["distance_ratio"]
+
+
+SAVE_UNTIL_LIMIT = """
+import resource, signal, sys, tieredq
+kind, source, target, limit, killed = sys.argv[1:]
+index = getattr(tieredq, kind).load(source)
+signal.signal(signal.SIGXFSZ, signal.SIG_DFL if killed == "True" else signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (int(limit), int(limit)))
+index.save(target)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a file size limit")
+@pytest.mark.parametrize("killed", [False, True])
+@pytest.mark.parametrize("kind", ["IVFGraphIndex", "TieredQIVFIndex", "TieredQIndex"])
+def test_interrupted_save_keeps_the_old_file(kind, killed, tmp_path):
+    if kind == "IVFGraphIndex":
+        index = IVFGraphIndex.build(VECTORS)
+    else:
+        index = {"TieredQIVFIndex": TieredQIVFIndex, "TieredQIndex": TieredQIndex}[kind](DIMENSIONS, 4 * DIMENSIONS)
+        index.add(VECTORS)
+    target, changed = tmp_path / "index.tq", tmp_path / "changed.tq"
+    index.save(target)
+    before = target.read_bytes()
+    index.remove(0)
+    index.save(changed)
+    arguments = [kind, changed, target, changed.stat().st_size // 2, killed]
+    run = subprocess.run([sys.executable, "-c", SAVE_UNTIL_LIMIT, *map(str, arguments)], capture_output=True, text=True)
+    assert run.returncode == (-signal.SIGXFSZ if killed else 1), run.stderr
+    assert target.read_bytes() == before and 0 in type(index).load(target)
+    if not killed:
+        assert {path.name for path in tmp_path.iterdir()} == {"index.tq", "changed.tq"}
+
+
+@pytest.mark.parametrize("make", [
+    lambda: IVFGraphIndex.build(VECTORS[:600]),
+    lambda: TieredQIVFIndex(DIMENSIONS, 4 * DIMENSIONS, lists=16),
+    lambda: TieredQIndex(DIMENSIONS, 4 * DIMENSIONS),
+])
+def test_ids_from_any_integers(make):
+    index = make()
+    if not isinstance(index, IVFGraphIndex):
+        index.add(VECTORS[:600])
+    options = {"nprobe": 16} if isinstance(index, TieredQIVFIndex) else {}
+    allowed = list(range(20, 60))
+    wanted = index.search(QUERIES, k=K, allowlist=np.array(allowed, np.uint64), **options)[1]
+    for ids in (allowed, tuple(allowed), set(allowed), range(20, 60), np.array(allowed), index.prepare_filter(allowed)):
+        np.testing.assert_array_equal(index.search(QUERIES, k=K, allowlist=ids, **options)[1], wanted)
+    index.add_with_ids(VECTORS[600:602], [2**64 - 2, 700])
+    assert index.contains([700, 2**64 - 2, 701]).tolist() == [True, True, False]
+    assert index.remove([700, 701]) == 1 and index.remove([]) == 0
+    for call in (index.contains, index.remove, index.prepare_filter):
+        for floats in ([1.0], np.array([1.5])):
+            with pytest.raises(TypeError):
+                call(floats)
+        for negative in ([-1], np.array([-1])):
+            with pytest.raises((ValueError, OverflowError)):
+                call(negative)
+
+
+def test_build_takes_a_list_of_ids():
+    index = TieredQIVFIndex(DIMENSIONS, 4 * DIMENSIONS, lists=16)
+    index.build(VECTORS[:300], ids=list(range(50, 350)))
+    assert 50 in index and 349 in index and 0 not in index

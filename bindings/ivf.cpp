@@ -89,7 +89,8 @@ void bind_ivf(nb::module_& module) {
            nb::call_guard<nb::gil_scoped_release>())
       .def("build", [](PythonIVFIndex& self, OptionalMatrix rows, OptionalCodes codes, OptionalVector scales,
                        OptionalVector offsets, OptionalLoader loader, OptionalCount count,
-                       std::optional<IdVector> ids) {
+                       const nb::object& given_ids) {
+        const auto ids = given_ids.is_none() ? std::nullopt : std::optional(id_vector(given_ids));
         const auto input = row_input(rows, codes, scales, offsets, loader, count, self.dimensions());
         nb::gil_scoped_release release;
         self.build(input, ids);
@@ -101,7 +102,7 @@ void bind_ivf(nb::module_& module) {
          "decoded a chunk at a time) or loader=(ids -> float32 rows) with count=; all three build the same index.\n"
          "The first training (here or in train_lists) also trains the codec. With refine_path,\n"
          "the refine rows are written there; a later build writes a new file next to it, as a saved index may need the\n"
-         "old one. Building detaches attached refine and exact rows. ids (uint64, one per\n"
+         "old one. Building detaches attached refine and exact rows. ids (integers, one per\n"
          "row) name the rows in search results; by default they are the row numbers.")
       .def("search", [](const PythonIVFIndex& self, FloatArray queries, size_t k, size_t nprobe,
                         std::optional<size_t> candidates, Pruning pruning, const std::string& routing,

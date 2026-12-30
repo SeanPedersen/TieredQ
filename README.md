@@ -164,12 +164,13 @@ scores, ids = index.search(queries, k=10)
 All three indexes share these calls:
 
 ```python
-index.add_with_ids(new_vectors, new_ids)   # uint64 ids; add(vectors) assigns the next free ones
+index.add_with_ids(new_vectors, new_ids)   # any integers from 0 to 2^64 - 1; add(vectors) assigns the next free ones
 index.remove(new_ids[:10])                 # one id or an array
 index.contains(new_ids)                    # also: 42 in index
 
-allowed = index.prepare_filter(allowed_ids)      # reusable until the index changes
-scores, ids = index.search(queries, k=10, allowlist=allowed)   # or allowlist=allowed_ids; IVF also needs nprobe
+scores, ids = index.search(queries, k=10, allowlist=allowed_ids)   # a list, set or integer array; IVF also needs nprobe
+allowed = index.prepare_filter(allowed_ids)                        # optional: faster when several searches share it
+scores, ids = index.search(queries, k=10, allowlist=allowed)       # valid until the index changes
 
 index.compact()                            # drop deleted rows, merge added ones
 index.drift()                              # when to compact or rebuild

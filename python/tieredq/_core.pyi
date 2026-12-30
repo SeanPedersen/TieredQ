@@ -120,19 +120,17 @@ class TieredQIndex:
         these were kept.
         """
 
-    def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> None:
+    def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: object) -> None:
         """
-        Adds rows under uint64 ids. An id that is in the index or repeated raises ValueError and nothing is added.
+        Adds rows under uint64 ids: an integer array or any iterable of ints. An id that is in the index or repeated raises ValueError and nothing is added.
         """
 
     @overload
     def contains(self, id: int) -> bool: ...
 
     @overload
-    def contains(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> NDArray[numpy.bool_]:
-        """
-        Whether each id is in the index (a bool, or a bool array for an id array).
-        """
+    def contains(self, ids: object) -> NDArray[numpy.bool_]:
+        """Whether each id is in the index (a bool, or a bool array for several)."""
 
     def __contains__(self, id: int) -> bool: ...
 
@@ -140,13 +138,13 @@ class TieredQIndex:
     def remove(self, id: int) -> bool: ...
 
     @overload
-    def remove(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> int:
+    def remove(self, ids: object) -> int:
         """
-        Deletes one id (returns whether it was there) or an id array (returns how many were). No search returns
+        Deletes one id (returns whether it was there) or several (returns how many were). No search returns
         deleted rows; their storage stays until compact().
         """
 
-    def prepare_filter(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> TieredQFilter:
+    def prepare_filter(self, ids: object) -> TieredQFilter:
         """
         An allow list for search(allowlist=) that several searches can share until the index changes.
         """
@@ -356,14 +354,14 @@ class TieredQIVFIndex:
         e.g. a partition trained elsewhere; build() then only assigns rows.
         """
 
-    def build(self, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, *, codes: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, scales: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, offsets: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, loader: Callable | None = None, count: int | None = None, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None) -> None:
+    def build(self, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, *, codes: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, scales: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, offsets: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, loader: Callable | None = None, count: int | None = None, ids: object | None = None) -> None:
         """
         Replaces the content with rows (float32, rows x dimensions), an SQ8 store (codes= int8 rows x dimensions,
         e.g. a numpy memmap, with float32 scales= and offsets= per dimension: vector = codes * scales + offsets,
         decoded a chunk at a time) or loader=(ids -> float32 rows) with count=; all three build the same index.
         The first training (here or in train_lists) also trains the codec. With refine_path,
         the refine rows are written there; a later build writes a new file next to it, as a saved index may need the
-        old one. Building detaches attached refine and exact rows. ids (uint64, one per
+        old one. Building detaches attached refine and exact rows. ids (integers, one per
         row) name the rows in search results; by default they are the row numbers.
         """
 
@@ -554,19 +552,17 @@ class TieredQIVFIndex:
         these were kept.
         """
 
-    def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> None:
+    def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: object) -> None:
         """
-        Adds rows under uint64 ids. An id that is in the index or repeated raises ValueError and nothing is added.
+        Adds rows under uint64 ids: an integer array or any iterable of ints. An id that is in the index or repeated raises ValueError and nothing is added.
         """
 
     @overload
     def contains(self, id: int) -> bool: ...
 
     @overload
-    def contains(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> NDArray[numpy.bool_]:
-        """
-        Whether each id is in the index (a bool, or a bool array for an id array).
-        """
+    def contains(self, ids: object) -> NDArray[numpy.bool_]:
+        """Whether each id is in the index (a bool, or a bool array for several)."""
 
     def __contains__(self, id: int) -> bool: ...
 
@@ -574,13 +570,13 @@ class TieredQIVFIndex:
     def remove(self, id: int) -> bool: ...
 
     @overload
-    def remove(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> int:
+    def remove(self, ids: object) -> int:
         """
-        Deletes one id (returns whether it was there) or an id array (returns how many were). No search returns
+        Deletes one id (returns whether it was there) or several (returns how many were). No search returns
         deleted rows; their storage stays until compact().
         """
 
-    def prepare_filter(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> TieredQFilter:
+    def prepare_filter(self, ids: object) -> TieredQFilter:
         """
         An allow list for search(allowlist=) that several searches can share until the index changes.
         """
@@ -720,19 +716,17 @@ class IVFGraphIndex:
         these were kept.
         """
 
-    def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> None:
+    def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: object) -> None:
         """
-        Adds rows under uint64 ids. An id that is in the index or repeated raises ValueError and nothing is added.
+        Adds rows under uint64 ids: an integer array or any iterable of ints. An id that is in the index or repeated raises ValueError and nothing is added.
         """
 
     @overload
     def contains(self, id: int) -> bool: ...
 
     @overload
-    def contains(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> NDArray[numpy.bool_]:
-        """
-        Whether each id is in the index (a bool, or a bool array for an id array).
-        """
+    def contains(self, ids: object) -> NDArray[numpy.bool_]:
+        """Whether each id is in the index (a bool, or a bool array for several)."""
 
     def __contains__(self, id: int) -> bool: ...
 
@@ -740,13 +734,13 @@ class IVFGraphIndex:
     def remove(self, id: int) -> bool: ...
 
     @overload
-    def remove(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> int:
+    def remove(self, ids: object) -> int:
         """
-        Deletes one id (returns whether it was there) or an id array (returns how many were). No search returns
+        Deletes one id (returns whether it was there) or several (returns how many were). No search returns
         deleted rows; their storage stays until compact().
         """
 
-    def prepare_filter(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> TieredQFilter:
+    def prepare_filter(self, ids: object) -> TieredQFilter:
         """
         An allow list for search(allowlist=) that several searches can share until the index changes.
         """

@@ -996,7 +996,11 @@ void QueryEngine::search_rows(size_t slot, const float* query, size_t k, const R
   out.clear();
   if (wanted && !scores_directly(scope)) {
     allowed_ = scope.allowed;
-    needed_ = allowed_ ? std::min(scope.built, std::max<size_t>(wanted, params_.rerank)) : wanted;
+    // The selected cells hold their share of the allowed rows on average, but few when those lie far from the query.
+    constexpr double fewest_of_average = 0.5;
+    const double average = double(scope.built) * params_.fine_cells / double(s.fines());
+    needed_ = allowed_ ? std::min(scope.built, std::max({wanted, size_t(params_.rerank), size_t(fewest_of_average * average)}))
+                       : wanted;
     finish(slot, query, wanted, out);
     allowed_ = nullptr;
     needed_ = 0;
