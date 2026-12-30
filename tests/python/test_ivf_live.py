@@ -160,12 +160,10 @@ def test_graph_index(options, tmp_path):
     loaded = IVFGraphIndex.load(str(tmp_path / "graph.tq"))
     for actual, wanted in zip(loaded.search(QUERIES, k=K), results):
         np.testing.assert_array_equal(actual, wanted)
-    if options.get("final") == "tieredq":
-        with pytest.raises(ValueError):
-            loaded.compact()
-        with pytest.raises(ValueError):
-            loaded.compact(VECTORS[:100], expected[:100])
-    loaded.compact(VECTORS, expected)
-    assert loaded.added_rows == 0 and len(loaded) == ROWS - 5
     kept = ~np.isin(expected, dropped)
-    assert np.mean(loaded.search(VECTORS[kept], k=1, effort=4.0)[1][:, 0] == expected[kept]) > 0.95
+    with pytest.raises(ValueError):
+        loaded.compact(VECTORS[:100], expected[:100])
+    for vectors in [(), (VECTORS, expected)]:
+        loaded.compact(*vectors)
+        assert loaded.added_rows == 0 and len(loaded) == ROWS - 5
+        assert np.mean(loaded.search(VECTORS[kept], k=1, effort=4.0)[1][:, 0] == expected[kept]) > 0.95

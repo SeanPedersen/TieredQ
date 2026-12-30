@@ -599,9 +599,10 @@ class IVFGraphIndex:
 
     def compact(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None) -> None:
         """
-        Rebuilds the index over its live rows, which keep their ids. vectors: float32 rows with their ids (None: row i
-        has id i) covering every live id; others are ignored. Without vectors, 'sq8' and 'fp16' finals rebuild from
-        their stored rows and 'tieredq' raises ValueError. Below 256 live rows the trained model is kept.
+        Rebuilds the index over its live rows, which keep their ids. Their final codes and so their scores stay; the
+        partition and graph are built from the decoded codes. Given float32 vectors with their ids (None: row i has
+        id i) that cover every live id, everything is trained and encoded anew. Below 256 live rows the trained
+        model is kept.
         """
 
     def search_params(self, effort: float = 1.0) -> dict:

@@ -194,9 +194,10 @@ void bind_ivf_graph(nb::module_& module) {
            "the build or the last compact(), so compact once they are more than a few percent.",
            nb::call_guard<nb::gil_scoped_release>())
       .def("compact", &PythonIVFGraphIndex::compact, "vectors"_a.noconvert() = nb::none(), "ids"_a = nb::none(),
-           "Rebuilds the index over its live rows, which keep their ids. vectors: float32 rows with their ids (None: row i\n"
-           "has id i) covering every live id; others are ignored. Without vectors, 'sq8' and 'fp16' finals rebuild from\n"
-           "their stored rows and 'tieredq' raises ValueError. Below 256 live rows the trained model is kept.",
+           "Rebuilds the index over its live rows, which keep their ids. Their final codes and so their scores stay; the\n"
+           "partition and graph are built from the decoded codes. Given float32 vectors with their ids (None: row i has\n"
+           "id i) that cover every live id, everything is trained and encoded anew. Below 256 live rows the trained\n"
+           "model is kept.",
            nb::call_guard<nb::gil_scoped_release>())
       .def("search_params", [](const PythonIVFGraphIndex& self, double effort) {
         return params_dict(self.read([&](const auto& i) { return i.search_params(effort); }));

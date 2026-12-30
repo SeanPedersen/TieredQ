@@ -262,7 +262,7 @@ size_t IVFGraphIndex::storage_bytes() const {
 namespace {
 void write_state(Sink& out, const State& s) {
   const IVFGraphConfig& c = s.config;
-  const bool changed = s.added || s.rows == 0 || !s.live.plain();
+  const bool changed = s.added || s.clipped || s.rows == 0 || !s.live.plain();
   out.bytes(magic, sizeof(magic));
   out.u32(changed ? changed_version : format_version);
   for (const uint32_t v : {c.dimensions, c.coarse_lists, c.fine_per_coarse, c.pca_dims, c.coarse_dims,

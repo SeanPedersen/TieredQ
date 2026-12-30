@@ -96,19 +96,64 @@ void keep_as_added(State& s, const std::vector<uint32_t>& rows) {
   append_final_rows(s, kept, rows.size());
 }
 
-std::vector<float> decoded_rows(const State& s, const std::vector<uint32_t>& rows) {
-  if (s.config.final_stage == IVFGraphFinal::tieredq)
-    throw std::invalid_argument("IVFGraphIndex: compact() needs the vectors when final is tieredq");
+// TieredQ rows as the codec stores them, from the serving layout.
+std::vector<uint8_t> codec_rows(const State& s, const std::vector<uint8_t>& served, size_t count) {
+  if (!s.tq_plan.compact_meta) return served;
+  const size_t code_bytes = s.tq_plan.code_bytes, served_stride = s.tq_plan.row_bytes;
+  const size_t stride = s.tq_codec->bytes_per_vector();
+  const tqd::Layout layout{code_bytes};
+  std::vector<uint8_t> out(tqd::product(count, stride));
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t* source = served.data() + i * served_stride;
+    uint8_t* target = out.data() + i * stride;
+    std::copy_n(source, code_bytes + 1, target);
+    const uint8_t centroid = source[code_bytes];
+    const auto& plan = s.tq_plans.empty() ? s.tq_plan : s.tq_plans[s.tq_codec->manifold_of_centroid(centroid)];
+    const size_t c = centroid - plan.cid_offset;
+    const float root = plan.f_lo[c] + plan.f_step[c] * float(source[code_bytes + 1]);
+    layout.store_half(target, layout.factor_offset(), root * root);
+    layout.store_half(target, layout.correction_offset(), plan.c_lo[c] + plan.c_step[c] * float(source[code_bytes + 2]));
+  }
+  return out;
+}
+
+// Rows as their stored codes describe them.
+std::vector<float> decoded_rows(const State& s, const ivf_graph::FinalRows& stored, size_t count) {
   const size_t dims = s.dimensions();
-  const auto built = built_records(s);
-  std::vector<float> out(tqd::product(rows.size(), dims));
-  tqd::parallel_for(rows.size(), [&](size_t i) {
-    const size_t first = record_of(s, *built, rows[i]) * dims;
-    for (size_t d = 0; d < dims; ++d)
-      out[i * dims + d] = s.config.final_stage == IVFGraphFinal::fp16 ? tqd::half_decode(s.fp16[first + d])
-                                                                      : s.sq8_lo[d] + s.sq8_step[d] * float(s.sq8[first + d]);
+  std::vector<float> out(tqd::product(count, dims));
+  if (s.config.final_stage == IVFGraphFinal::tieredq) {
+    s.tq_codec->decode(codec_rows(s, stored.tq_codes, count).data(), count, out.data(),
+                       TieredQReconstruction::score_equivalent);
+    return out;
+  }
+  const bool halves = s.config.final_stage == IVFGraphFinal::fp16;
+  tqd::parallel_for(count, [&](size_t i) {
+    for (size_t d = 0; d < dims; ++d) {
+      const size_t at = i * dims + d;
+      out[at] = halves ? tqd::half_decode(stored.fp16[at]) : s.sq8_lo[d] + s.sq8_step[d] * float(stored.sq8[at]);
+    }
   });
   return out;
+}
+
+// Gives a rebuilt index the final store of the old one: its model and the stored rows, reordered into next's records.
+void take_stored(const State& s, const ivf_graph::FinalRows& stored, State& next) {
+  const auto reorder = [&](const auto& source, auto& target, size_t width) {
+    if (source.empty()) return;
+    target.resize(next.rows * width);
+    for (size_t rec = 0; rec < next.rows; ++rec)
+      std::copy_n(source.data() + size_t(next.ids[rec]) * width, width, target.data() + rec * width);
+  };
+  next.sq8_lo = s.sq8_lo;
+  next.sq8_step = s.sq8_step;
+  next.tq_codec = s.tq_codec;
+  next.tq_plan = s.tq_plan;
+  next.tq_plans = s.tq_plans;
+  reorder(stored.sq8, next.sq8, s.dimensions());
+  reorder(stored.sq8_norm2, next.sq8_norm2, 1);
+  reorder(stored.fp16, next.fp16, s.dimensions());
+  reorder(stored.tq_codes, next.tq_codes, s.tq_plan.row_bytes);
+  next.clipped = s.clipped;
 }
 
 // The caller's vectors of rows, which must all be there.
@@ -227,12 +272,19 @@ void IVFGraphIndex::compact(const float* vectors, const uint64_t* ids, size_t co
     s.engines = std::make_shared<ivf_graph::EnginePool>();
     return;
   }
-  auto source = vectors ? given_rows(s, rows, vectors, ids, count) : decoded_rows(s, rows);
-  if (vectors) require_finite(source.data(), source.size());
-  auto next = ivf_graph::build_state(rebuild_config(s, rows.size()), source.data(), rows.size());
+  const auto config = rebuild_config(s, rows.size());
+  std::unique_ptr<State> next;
+  if (vectors) {
+    const auto source = given_rows(s, rows, vectors, ids, count);
+    require_finite(source.data(), source.size());
+    next = ivf_graph::build_state(config, source.data(), rows.size());
+  } else {
+    const auto stored = stored_rows(s, rows);
+    const auto source = decoded_rows(s, stored, rows.size());
+    next = ivf_graph::build_state(config, source.data(), rows.size(), [&](State& built) { take_stored(s, stored, built); });
+  }
   next->live = std::move(live);
   *this = IVFGraphIndex(std::move(next));
-  source = {};
   tqd::release_freed_heap();
 }
 }  // namespace tq

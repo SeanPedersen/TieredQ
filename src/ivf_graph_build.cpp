@@ -281,7 +281,8 @@ void encode_sketches_gathered(State& s, SketchTermBuffers& terms, const Projecto
 }
 }  // namespace
 
-std::unique_ptr<State> build_state(const IVFGraphConfig& config, const float* rows, size_t count) {
+std::unique_ptr<State> build_state(const IVFGraphConfig& config, const float* rows, size_t count,
+                                   const FillFinal& fill_final) {
   config.validate();
   if (!rows || count == 0) throw std::invalid_argument("IVFGraphIndex: build needs rows");
   if (count >= (size_t{1} << 31)) throw std::invalid_argument("IVFGraphIndex: at most 2^31 - 1 rows");
@@ -363,7 +364,8 @@ std::unique_ptr<State> build_state(const IVFGraphConfig& config, const float* ro
   finalize_sketch_terms(*s, term_bufs);
   decoded = {};
   if (config.graph_k > 0) s->record_cell = {};  // only needed while encoding sketches or full-suffix IVF
-  encode_final(*s, rows);
+  if (fill_final) fill_final(*s);
+  else encode_final(*s, rows);
   s->stats.encode_s = seconds_since(start);
   if (config.graph_k > 0) {
     start = Clock::now();

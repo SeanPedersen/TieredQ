@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <new>
 #include <optional>
@@ -176,6 +177,9 @@ struct FinalRows {
 // Encodes rows with the trained final store (ivf_graph_encode.cpp).
 FinalRows encode_added(const IVFGraphIndex::State& s, const float* rows, size_t count);
 // Trains and encodes an index over rows (ivf_graph_build.cpp).
-std::unique_ptr<IVFGraphIndex::State> build_state(const IVFGraphConfig& config, const float* rows, size_t count);
+// fill_final, when given, provides the final store of the grouped records in place of encoding rows.
+using FillFinal = std::function<void(IVFGraphIndex::State&)>;
+std::unique_ptr<IVFGraphIndex::State> build_state(const IVFGraphConfig& config, const float* rows, size_t count,
+                                                  const FillFinal& fill_final = {});
 }  // namespace ivf_graph
 }  // namespace tq

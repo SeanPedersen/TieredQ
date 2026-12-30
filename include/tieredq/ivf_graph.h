@@ -106,10 +106,10 @@ class IVFGraphIndex {
   // Deleted rows leave every result at once and their storage at compact(). Returns how many ids were live.
   size_t remove(const uint64_t* ids, size_t count);
   bool remove(uint64_t id) { return remove(&id, 1) == 1; }
-  // Rebuilds the index over its live rows, which keep their ids. vectors (count x dimensions, row i belonging to ids[i]
-  // or, without ids, to id i) must cover every live id; others are ignored. Null: sq8 and fp16 finals are decoded, and
-  // tieredq finals throw std::invalid_argument, as their codes lose too much to rebuild from. Below 256 live rows the
-  // trained model stays and the rows' codes are kept as added rows, whatever the final.
+  // Rebuilds the index over its live rows, which keep their ids. The rows' final codes are kept, so their scores do not
+  // change; the partition and graph are built from the decoded codes. With vectors (count x dimensions, row i belonging
+  // to ids[i] or, without ids, to id i; they must cover every live id) everything is trained and encoded anew. Below
+  // 256 live rows the trained model stays and the codes are kept as added rows.
   void compact(const float* vectors = nullptr, const uint64_t* ids = nullptr, size_t count = 0);
   // An allow list for searches until the index changes; an unknown id throws std::out_of_range.
   TieredQFilter make_filter(const uint64_t* ids, size_t count) const;
@@ -122,7 +122,7 @@ class IVFGraphIndex {
   size_t size() const;       // stored rows, deleted ones included
   size_t live_size() const;
   size_t added_rows() const;    // stored rows behind the built ones
-  size_t clipped_rows() const;  // added sq8 rows whose values outside the trained range cost more than rounding does
+  size_t clipped_rows() const;  // sq8 rows added with values outside the trained range that cost more than rounding does
   uint32_t dimensions() const;
   uint32_t lists() const;
   uint32_t graph_k() const;

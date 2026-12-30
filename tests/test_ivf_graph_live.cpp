@@ -11,6 +11,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -55,10 +56,19 @@ struct Results {
   std::vector<uint64_t> ids;
 };
 
+// Every query's hits with equal scores in id order, as rebuilding may swap them.
+std::vector<std::pair<float, uint64_t>> by_score_and_id(const Results& results) {
+  std::vector<std::pair<float, uint64_t>> hits;
+  for (size_t i = 0; i < results.ids.size(); ++i) hits.emplace_back(results.scores[i], results.ids[i]);
+  for (auto first = hits.begin(); first != hits.end(); first += std::ptrdiff_t(results.width))
+    std::sort(first, first + std::ptrdiff_t(results.width));
+  return hits;
+}
+
 class Lifecycle {
  public:
-  explicit Lifecycle(const Layout& layout)
-      : layout_(layout), data_(clustered(rows, layout.dims, 1)), probes_(clustered(queries, layout.dims, 2)),
+  Lifecycle(const Layout& layout, bool from_vectors)
+      : layout_(layout), from_vectors_(from_vectors), data_(clustered(rows, layout.dims, 1)), probes_(clustered(queries, layout.dims, 2)),
         index_(IVFGraphIndex::build(config(), data_.data(), built)), random_(layout.dims + layout.graph_k) {
     for (size_t row = 0; row < built; ++row) alive_[row] = uint32_t(row), known_.push_back(row);
   }
@@ -149,10 +159,12 @@ class Lifecycle {
     alive_.erase(alive_.begin());
   }
   void compact() {
-    if (layout_.final_stage != IVFGraphFinal::tieredq || alive_.size() < min_build_rows) {
+    if (!from_vectors_ || alive_.size() < min_build_rows) {
+      const auto before = search(rows, nullptr);
       index_.compact();
+      const auto after = search(rows, nullptr);
+      require(by_score_and_id(before) == by_score_and_id(after), "compact() changed scores");
     } else {
-      rejects<std::invalid_argument>([&] { index_.compact(); }, "tieredq codes were rebuilt without vectors");
       std::vector<float> vectors;
       std::vector<uint64_t> ids;
       for (auto entry = alive_.rbegin(); entry != alive_.rend(); ++entry) {
@@ -227,6 +239,7 @@ class Lifecycle {
   }
 
   Layout layout_;
+  bool from_vectors_;  // compact() gets the vectors
   std::vector<float> data_, probes_;
   IVFGraphIndex index_;
   std::mt19937 random_;
@@ -258,7 +271,7 @@ void ivf_graph_live_tests() {
                                Layout{320, 0, fp16, 0, 0.002, 0.9}, Layout{128, 16, tieredq, 512, 0.25, 0.7},
                                Layout{288, 16, tieredq, 288 * 2, 0.5, 0.5}, Layout{128, 0, tieredq, 512, 0.25, 0.7}})
     try {
-      Lifecycle(layout).run();
+      for (const bool from_vectors : {false, true}) Lifecycle(layout, from_vectors).run();
     } catch (const std::exception& error) {
       throw std::runtime_error(std::to_string(layout.dims) + "d graph_k=" + std::to_string(layout.graph_k) + " final " +
                                std::to_string(int(layout.final_stage)) + ", " + error.what());
