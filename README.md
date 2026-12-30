@@ -170,7 +170,7 @@ ivf.remove(ids)                      # one id -> bool, an array -> number remove
 scores, ids = ivf.search(queries, k=10, nprobe=64, allowlist=allowed_ids)  # or ivf.prepare_filter(allowed_ids)
 ```
 
-The first `add` trains and builds the index; later rows use that codec and those lists. Searches return `min(k, len(index))` results per query (or `min(k, allowed ids)`), and `save` keeps ids, deletions and added rows. An external tier keeps the bytes of added rows in RAM until the next `build`.
+The first `add` trains and builds the index; later rows use that codec and those lists. Searches return `min(k, len(index))` results per query (or `min(k, allowed ids)`), and `save` keeps ids, deletions and added rows. `compact()` drops deleted rows and packs added ones into their lists, which restores the RAM and speed of a fresh build. An external tier keeps the bytes of added rows in RAM until `compact(tier_path=)` rewrites its file, to be attached again.
 
 Optional exact final stage: `index.attach_exact(sq8_codes_or_path, scales, offsets, finals=16)`. For external stores (databases/object storage), call `ids = index.candidates(queries, 50, nprobe=64)` and `index.rescore(queries, ids, fetched_rows, k=10)`. Files saved by the former `TieredQNestedIVFIndex` must be rebuilt.
 

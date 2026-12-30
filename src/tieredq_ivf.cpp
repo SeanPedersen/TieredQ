@@ -102,6 +102,8 @@ TieredQIVFIndex::TieredQIVFIndex(TieredQ codec,uint32_t lists,uint64_t seed,uint
   ids_=tieredq_detail::EliasFanoLists::encode({},list_rows_.size());
 }
 
+size_t TieredQIVFIndex::aligned_documents(size_t documents) { return aligned(documents); }
+
 // Model-space rows [first, first + count): the input itself for inner-product models, otherwise the metric's lift.
 const float* TieredQIVFIndex::model_rows(const float* rows,size_t first,size_t count,std::vector<float>& buffer) const {
   const TieredQ& model=codec();
@@ -329,6 +331,22 @@ uint32_t TieredQIVFIndex::max_refinement_bits() const {
   return width;
 }
 
+// Rows of documents of which some were added: the built ones are still decoded together, so their lookups overlap.
+template<class Document>
+void TieredQIVFIndex::mixed_rows(std::vector<uint32_t>& lists,std::vector<uint32_t>& positions,Document document,
+                                 uint32_t* rows) const {
+  std::vector<uint32_t> slots;
+  for (size_t i=0;i<lists.size();++i) {
+    const auto [storage,stored]=document(i);
+    if (added_.holds(storage,stored)) { rows[i]=added_.row_at(storage,stored); continue; }
+    lists[slots.size()]=lists[i]; positions[slots.size()]=positions[i];
+    slots.push_back(uint32_t(i));
+  }
+  std::vector<uint32_t> built(slots.size());
+  ids_.ids(lists.data(),positions.data(),slots.size(),built.data());
+  for (size_t i=0;i<slots.size();++i) rows[slots[i]]=built[i];
+}
+
 void TieredQIVFIndex::candidate_input_ids(const ExternalCandidate* pool,size_t n,uint32_t* ids) const {
   std::vector<uint32_t> ls(n),pos(n);
   for (size_t i=0;i<n;++i) {
@@ -339,10 +357,7 @@ void TieredQIVFIndex::candidate_input_ids(const ExternalCandidate* pool,size_t n
     if (n) ids_.ids(ls.data(),pos.data(),n,ids);
     return;
   }
-  for (size_t i=0;i<n;++i) {
-    if (added_.holds(pool[i].manifold,pool[i].local_doc)) ids[i]=added_.row_at(pool[i].manifold,pool[i].local_doc);
-    else ids_.ids(&ls[i],&pos[i],1,ids+i);
-  }
+  mixed_rows(ls,pos,[&](size_t i) { return std::pair<size_t,size_t>{pool[i].manifold,pool[i].local_doc}; },ids);
 }
 
 std::vector<TieredQIVFIndex::StoredLocation> TieredQIVFIndex::id_locations() const {
@@ -622,10 +637,7 @@ std::vector<uint32_t> TieredQIVFIndex::hit_rows(const std::vector<TieredQHit>& h
     ids_.ids(lists.data(),positions.data(),hits.size(),rows.data());
     return rows;
   }
-  for (size_t hit=0;hit<hits.size();++hit) {
-    if (added_.holds(0,hits[hit].id)) rows[hit]=added_.row_at(0,hits[hit].id);
-    else ids_.ids(&lists[hit],&positions[hit],1,&rows[hit]);
-  }
+  mixed_rows(lists,positions,[&](size_t hit) { return std::pair<size_t,size_t>{0,hits[hit].id}; },rows.data());
   return rows;
 }
 
@@ -881,6 +893,8 @@ void TieredQIVFIndex::write_payload(tieredq_detail::Writer& writer) const {
   if (!live_.plain() || !added_.empty()) {
     writer.u32(live_rows_payload_version);
     live_.write(writer);
+    writer.u32(target_prefix_bits_);  // an index without rows has no storage to read the split from
+    writer.u32(max_prefix_width_);
     writer.u32(!added_.empty());
     if (!added_.empty()) {
       added_.write(writer);
@@ -916,8 +930,11 @@ TieredQIVFIndex TieredQIVFIndex::read_payload(TieredQ model,Reader& reader) {
   std::optional<tieredq_detail::LiveRows> live;
   tieredq_detail::AddedRows added;
   std::vector<uint8_t> added_tier;
+  uint32_t prefix_bits=0,prefix_width=0;
   if (version==live_rows_payload_version) {
     live=tieredq_detail::LiveRows::read(reader);
+    prefix_bits=reader.u32();
+    prefix_width=reader.u32();
     const uint32_t grown=reader.u32();
     if (grown>1) bad("invalid added rows flag");
     if (grown) {
@@ -942,6 +959,13 @@ TieredQIVFIndex TieredQIVFIndex::read_payload(TieredQ model,Reader& reader) {
   if (added_tier.size()!=(external ? product(index.added_.count(),index.tier_bytes_per_vector()) : 0)) bad("invalid added tier rows");
   index.added_tier_=std::move(added_tier);
   if (!live) return index;
+  if (!index.size_) {
+    index.target_prefix_bits_=prefix_bits;
+    index.max_prefix_width_=prefix_width;
+    if (index.codec().manifolds()==1)
+      index.documents_=external ? TieredQIndex::make_external_fine(index.codec(),prefix_bits,prefix_width)
+                                : TieredQIndex::make_list_storage(index.codec(),prefix_bits,prefix_width);
+  }
   if (live->rows()!=index.size_) bad("row ids do not match the index");
   index.live_=std::move(*live);
   index.set_live_documents();

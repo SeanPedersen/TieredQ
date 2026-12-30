@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <utility>
 
 namespace tq {
 using tieredq_detail::bad;
@@ -59,8 +60,13 @@ void TieredQIVFIndex::add(const float* rows,size_t count,const uint64_t* ids) {
   if (exact_) bad("detach the exact rows before adding: they hold only the built rows");
   if (ids) live_.check_new(ids,count);
   if (!size_) {
+    // Everything was compacted away, or never added: the lists stay if they were trained, and used ids stay used.
+    auto numbered=live_;
+    const bool fixed=std::exchange(fixed_lists_,fixed_lists_ || coarse_);
     build(rows,count);
-    if (ids) set_ids(ids,count);
+    fixed_lists_=fixed;
+    numbered.append(ids,count);
+    live_=std::move(numbered);
     if (!external_fine_) return;
     const size_t d=codec().config().dimensions;
     attach_tier(build_tier([&](const uint32_t* wanted,size_t n,float* out) {

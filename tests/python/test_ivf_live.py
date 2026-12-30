@@ -90,3 +90,14 @@ def test_add(options, tmp_path):
         with pytest.raises(ValueError):
             index.add_with_ids(VECTORS[:2], ids)
     assert index.serialize() == before
+    if options.get("tier"):
+        tier = tmp_path / "tier.rows"  # the file the attached tier reads
+        assert loaded.compact(tier_path=tier) is None
+        with pytest.raises(RuntimeError, match="tier"):
+            loaded.search(QUERIES, k=K, nprobe=16)
+        loaded.attach_tier(tier)
+    else:
+        loaded.compact()
+    assert len(loaded) == ROWS - 100 and loaded.storage_bytes < index.storage_bytes
+    for actual, wanted in zip(loaded.search(QUERIES, k=K, nprobe=16), index.search(QUERIES, k=K, nprobe=16)):
+        np.testing.assert_array_equal(actual, wanted)

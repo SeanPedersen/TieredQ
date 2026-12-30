@@ -43,28 +43,30 @@ class Lifecycle {
         random_(layout.bits+layout.manifolds) {
     auto reference=index_;
     reference.build(data_.data(),rows);
-    attach(reference,rows);
+    attach(reference,rows,[](uint32_t row) { return row; });
     ranking_=search(reference,rows,reference.lists(),nullptr);
     require(ranking_.width==rows,"a full search misses rows");
     index_.build(data_.data(),built_rows);
-    attach(index_,built_rows);
+    attach_stored();
     std::vector<uint64_t> ids(built_rows);
     for (size_t row=0;row<built_rows;++row) ids[row]=given_id(row);
     index_.set_ids(ids.data(),built_rows);
     for (size_t row=0;row<built_rows;++row) alive_[ids[row]]=uint32_t(row);
     known_=ids;
+    for (size_t row=0;row<built_rows;++row) stored_.emplace_back(ids[row],uint32_t(row));
   }
   void run() {
     check();
     size_t next=built_rows;
     for (const size_t batch:{1,1,7,120,1,300,170}) {
       const auto shared=index_;  // a copy keeps its own content
-      const size_t before=alive_.size();
+      const size_t before=alive_.size(),stored=index_.size();
       add(next,batch);
       next+=batch;
-      require(shared.live_size()==before && shared.size()==next-batch,"adding changed a copy of the index");
+      require(shared.live_size()==before && shared.size()==stored,"adding changed a copy of the index");
       check();
       remove(batch);
+      if (batch==7 || batch==300) compact();
       reload();
       check();
     }
@@ -73,10 +75,13 @@ class Lifecycle {
     const uint64_t last=*std::max_element(known_.begin(),known_.end());
     index_.remove(last); alive_.erase(last);
     index_.add(data_.data(),2);
+    stored_.emplace_back(last+1,0); stored_.emplace_back(last+2,1);
     alive_[last+1]=0; alive_[last+2]=1;
     require(index_.contains(last+1) && index_.contains(last+2) && !index_.contains(last),"wrong automatic ids");
     index_.remove(last+1); index_.remove(last+2); alive_.erase(last+1); alive_.erase(last+2);
     remove(700);
+    check();
+    compact();
     check();
     while (alive_.size()>3) { require(index_.remove(alive_.begin()->first),"a live id was not removed"); alive_.erase(alive_.begin()); }
     check();
@@ -87,11 +92,41 @@ class Lifecycle {
     // A row added to an index whose rows are all deleted is found again.
     const uint64_t id=known_.front();
     index_.add(data_.data(),1,&id);
+    stored_.emplace_back(id,0);
     alive_[id]=0;
+    check();
+    // Compacting an emptied index keeps its lists and never reuses an id.
+    index_.remove(id);
+    index_.compact();
+    require(index_.size()==0 && search(index_,k,4,nullptr).ids.empty(),"an emptied index keeps rows");
+    built_=0; stored_.clear();
+    reload();
+    index_.add(data_.data(),2);
+    built_=2; stored_={{last+3,0},{last+4,1}};
+    alive_.clear(); alive_[last+3]=0; alive_[last+4]=1;
+    require(index_.contains(last+3) && index_.contains(last+4),"compact() forgot the used ids");
     check();
   }
 
  private:
+  // Same results, bit for bit, from no more storage.
+  void compact() {
+    const auto before=search(index_,k,index_.lists(),nullptr);
+    const size_t bytes=index_.storage_bytes(),rows_before=index_.size();
+    index_.compact();
+    // An id's latest row is its live one.
+    std::vector<std::pair<uint64_t,uint32_t>> live;
+    std::set<uint64_t> seen;
+    for (auto entry=stored_.rbegin();entry!=stored_.rend();++entry)
+      if (alive_.count(entry->first) && seen.insert(entry->first).second) live.push_back(*entry);
+    stored_.assign(live.rbegin(),live.rend());
+    built_=stored_.size();
+    require(index_.size()==alive_.size() && index_.built_rows()==built_,"compact() kept deleted or added rows");
+    // A rebuilt router can take a few KB more than a loaded one, so a handful of dropped rows proves nothing.
+    require(rows_before-index_.size()<100 || index_.storage_bytes()<bytes,"compact() did not shrink the index");
+    const auto after=search(index_,k,index_.lists(),nullptr);
+    require(before.scores==after.scores && before.ids==after.ids,"compact() changed results");
+  }
   static uint64_t given_id(size_t row) { return (uint64_t(row*7919%rows)<<33)+5; }
   // Every other added row takes over the id of a deleted one, if any is left.
   void add(size_t first,size_t count) {
@@ -108,7 +143,7 @@ class Lifecycle {
     rejects<std::invalid_argument>([&] { index_.add(data_.data()+first*dimensions,count,taken.data()); },"a live id was added again");
     require(index_.serialize()==before,"a rejected add() changed the index");
     index_.add(data_.data()+first*dimensions,count,ids.data());
-    for (size_t i=0;i<count;++i) { alive_[ids[i]]=uint32_t(first+i); known_.push_back(ids[i]); }
+    for (size_t i=0;i<count;++i) { alive_[ids[i]]=uint32_t(first+i); known_.push_back(ids[i]); stored_.emplace_back(ids[i],uint32_t(first+i)); }
   }
   void remove(size_t count) {
     std::vector<uint64_t> ids;
@@ -130,14 +165,18 @@ class Lifecycle {
     }
     return index;
   }
-  void attach(TieredQIVFIndex& index,size_t count) {
+  void attach_stored() {
+    attach(index_,built_,[this](uint32_t row) { return stored_.empty() ? row : stored_[row].second; });
+  }
+  // The tier of the count built rows, whose vectors are data_'s source(row).
+  template<class Source> void attach(TieredQIVFIndex& index,size_t count,Source source) {
     if (!index.has_external_tier()) return;
     require(index.built_rows()==count,"wrong built row count");
-    index.attach_tier(index.build_tier([this](const uint32_t* ids,size_t count,float* out) {
-      for (size_t i=0;i<count;++i) std::copy_n(data_.data()+size_t(ids[i])*dimensions,dimensions,out+i*dimensions);
+    index.attach_tier(index.build_tier([this,source](const uint32_t* ids,size_t count,float* out) {
+      for (size_t i=0;i<count;++i) std::copy_n(data_.data()+size_t(source(ids[i]))*dimensions,dimensions,out+i*dimensions);
     }));
   }
-  void reload() { index_=TieredQIVFIndex::deserialize(index_.serialize()); attach(index_,built_rows); }
+  void reload() { index_=TieredQIVFIndex::deserialize(index_.serialize()); attach_stored(); }
   Results search(const TieredQIVFIndex& index,size_t wanted,size_t nprobe,const TieredQFilter* filter) const {
     Results out{index.result_width(wanted,filter),{},{}};
     out.scores.resize(queries*out.width); out.ids.resize(queries*out.width);
@@ -199,6 +238,8 @@ class Lifecycle {
   float tolerance_;
   TieredQIVFIndex index_;
   std::mt19937 random_;
+  std::vector<std::pair<uint64_t,uint32_t>> stored_;  // id and vector of every stored row
+  size_t built_=built_rows;
   Results ranking_;
   std::map<uint64_t,uint32_t> alive_;
   std::vector<uint64_t> known_;  // every id ever used, some repeatedly

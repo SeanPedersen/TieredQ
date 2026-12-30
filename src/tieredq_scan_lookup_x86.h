@@ -32,6 +32,9 @@ struct FastScanLookupCache {
   AdditiveSplits splits; // per code width, present when that codebook is additive
   std::vector<uint32_t> section_ends; // exclusive last group of each section of groups sharing a table scale
   std::vector<float> code_probability; // per group and nibble code, for unit-Gaussian coordinates (pruning bounds)
+  FastScanLookupCache without_codes() const {
+    return {projection,groups,{},levels,tier_levels,splits,section_ends,code_probability};
+  }
   size_t pairs() const { return lookup_group_bytes(groups.size()); }
   size_t allocated_bytes() const {
     size_t bytes=sizeof(*this)+projection.allocated_bytes()+groups.capacity()*sizeof(FastLookupGroup)+codes.capacity();

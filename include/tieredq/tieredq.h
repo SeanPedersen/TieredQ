@@ -458,6 +458,8 @@ class TieredQIndex {
   // Writes encoded rows at given documents of a storage of `documents` documents, growing it as needed. Returns the
   // fine rows of an external split, which are not stored here.
   std::vector<uint8_t> store_encoded(const uint8_t* rows, size_t count, const uint32_t* places, size_t documents);
+  // A copy holding only the given documents, in that order.
+  TieredQIndex select(const std::vector<uint32_t>& documents) const;
   void own_fast_storage();  // copies fast data that other indexes share
   void split_encoded(const uint8_t* rows, size_t count, uint8_t* prefix_rows, uint8_t* fine_rows) const;
   size_t fine_bytes() const;
@@ -723,7 +725,11 @@ class TieredQIVFIndex {
   // ids null: the ids after the largest one ever used. Throws std::invalid_argument, adding nothing, for ids that are
   // in the index or repeated. An external tier's bytes of added rows stay in RAM.
   void add(const float* rows, size_t count, const uint64_t* ids = nullptr);
-  // Rows of the last build(), which row sources of an external tier hold; size() counts added rows as well.
+  // Drops deleted rows and packs added ones into their lists: the RAM and speed of a fresh build with this codec and
+  // these lists. Remaining rows keep their ids and scores; row numbers change. Holds a second copy of the codes while
+  // it runs. An attached external tier moves into RAM, or with a tier_path to that file, to be attached afterwards.
+  void compact(const std::string& tier_path = {});
+  // Rows of the last build() or compact(), which row sources of an external tier hold; size() counts added rows as well.
   size_t built_rows() const { return size_ - added_.count(); }
   size_t live_size() const { return live_.live(); }
   bool contains(uint64_t id) const;
@@ -819,6 +825,10 @@ class TieredQIVFIndex {
   std::vector<uint32_t> nearest_lists(const float* rows, size_t count) const;
   void restore_centroids(size_t storage);
   void add_chunk(const float* rows, size_t count, const uint32_t* nearest, const uint64_t* ids);
+  using TierSink = std::function<void(const uint8_t*, size_t)>;
+  void copy_tier(const std::vector<std::vector<uint32_t>>& documents, const std::vector<std::vector<uint32_t>>& rows,
+                 const TierSink& sink) const;
+  static size_t aligned_documents(size_t documents);
   // Takes the added rows of a payload once its list section is read.
   void adopt_added_rows(tieredq_detail::AddedRows added);
   void set_live_documents();
@@ -840,6 +850,8 @@ class TieredQIVFIndex {
   size_t external_tier_row_bytes(bool full_rows) const;
   void external_rescore_query(const float*, const ExternalQueryWeights* weights, const ExternalCandidate*, size_t,
       const uint8_t*, size_t, bool, float*) const;
+  template<class Document> void mixed_rows(std::vector<uint32_t>& lists, std::vector<uint32_t>& positions,
+                                           Document document, uint32_t* rows) const;
   void candidate_input_ids(const ExternalCandidate*, size_t, uint32_t*) const;
   void write_external_tier(const std::string&, const RowLoader&, bool) const;
   std::vector<StoredLocation> id_locations() const;

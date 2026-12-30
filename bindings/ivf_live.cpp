@@ -1,5 +1,8 @@
 // TieredQIVFIndex's added rows, caller ids, deletion and prepared allow lists in Python.
 #include "ivf_index.h"
+#include <nanobind/stl/filesystem.h>
+#include <nanobind/stl/optional.h>
+#include <filesystem>
 #include <memory>
 
 namespace tieredq_python {
@@ -52,7 +55,13 @@ void bind_ivf_live(nb::module_& module, nb::class_<PythonIVFIndex>& index) {
         self.change([&](Index& i) { removed = i.remove(ids.data(), ids.shape(0)); });
         return removed;
       }, "ids"_a, "Deletes one id (returns whether it was there) or an id array (returns how many were). No search returns\n"
-         "deleted rows; their storage stays until the next build().")
+         "deleted rows; their storage stays until compact().")
+      .def("compact", [](PythonIVFIndex& self, const std::optional<std::filesystem::path>& tier_path) {
+        nb::gil_scoped_release release;
+        self.change([&](Index& i) { i.compact(tier_path ? tier_path->string() : std::string()); });
+      }, "tier_path"_a = nb::none(),
+         "Drops deleted rows and packs added ones into their lists, for the RAM and speed of a fresh build. Ids and\n"
+         "scores stay. An external tier moves into RAM, or with tier_path to that file, for attach_tier(tier_path).")
       .def("prepare_filter", [](const PythonIVFIndex& self, IdVector ids) {
         return with_key_errors([&] {
           nb::gil_scoped_release release;

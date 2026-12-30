@@ -149,6 +149,21 @@ void TieredQIndex::split_encoded(const uint8_t* rows,size_t count,uint8_t* prefi
 void TieredQIndex::own_fast_storage() {
   if (fast_ && fast_.use_count()>1) fast_=tieredq_detail::copy_fast_storage(*fast_);
 }
+TieredQIndex TieredQIndex::select(const std::vector<uint32_t>& documents) const {
+  TieredQIndex out(codec_,TieredQIndexMode::fast);
+  out.external_fine_=external_fine_; out.target_prefix_bits_=target_prefix_bits_;
+  out.max_prefix_width_=max_prefix_width_; out.fine_tiers_=fine_tiers_;
+  if (documents.empty()) return out;
+  out.fast_=tieredq_detail::select_fast_rows(*fast_,documents);
+  out.count_=documents.size();
+  if (!fine_tiers_ || external_fine_) return out;
+  const size_t bytes=fine_bytes();
+  out.fine_.resize(product(documents.size(),bytes)+tieredq_detail::fine_read_slack);
+  tieredq_detail::parallel_for(documents.size(),[&](size_t i) {
+    std::copy_n(fine_.data()+size_t(documents[i])*bytes,bytes,out.fine_.data()+i*bytes);
+  });
+  return out;
+}
 std::vector<uint8_t> TieredQIndex::store_encoded(const uint8_t* rows,size_t count,const uint32_t* places,size_t documents) {
   if (!count) return {};
   std::vector<uint8_t> prefix_rows,fine_rows;

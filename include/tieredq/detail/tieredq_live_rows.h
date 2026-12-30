@@ -32,6 +32,8 @@ class LiveRows {
   void check_new(const uint64_t* ids, size_t count) const;
   // Rows appended with ids checked by check_new(), or (null) with the ids after the largest one ever used.
   void append(const uint64_t* ids, size_t count);
+  // Only the live rows, renumbered in order, under their ids.
+  LiveRows compacted() const;
   size_t allocated_bytes() const;
   void write(Writer& writer) const;
   template<class Reader> static LiveRows read(Reader& reader);

@@ -1510,13 +1510,14 @@ TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ model, Reader& read
   const uint32_t num_lists = reader.u32();
   const uint64_t total_size = reader.u64();
   const uint32_t m_count = reader.u32();
-  if (m_count != model.manifolds() || !num_lists) bad("multi-manifold IVF header mismatch");
+  // An index without rows has no storages, and its lists no manifolds yet.
+  if (m_count != (total_size ? model.manifolds() : 0) || !num_lists) bad("multi-manifold IVF header mismatch");
 
   TieredQIVFIndex index(std::move(model), coarse_lists);
   index.input_space_coarse_ = (input_space != 0);
   index.size_ = size_t(total_size);
-  index.list_manifold_.resize(num_lists);
-  reader.bytes(index.list_manifold_.data(), num_lists);
+  index.list_manifold_.resize(m_count ? num_lists : 0);
+  reader.bytes(index.list_manifold_.data(), index.list_manifold_.size());
   const uint32_t cid_len = reader.u32();
   if (cid_len && cid_len != num_lists) bad("invalid multi-manifold local cid length");
   index.list_local_cid_.resize(cid_len);
@@ -1526,7 +1527,7 @@ TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ model, Reader& read
   index.list_rows_.resize(num_lists);
   for (uint32_t i = 0; i < num_lists; ++i) index.list_begin_[i] = reader.u32();
   for (uint32_t i = 0; i < num_lists; ++i) index.list_rows_[i] = reader.u32();
-  for (uint32_t i = 0; i < num_lists; ++i)
+  for (size_t i = 0; i < index.list_manifold_.size(); ++i)
     if (index.list_manifold_[i] >= m_count) bad("invalid list manifold id");
 
   const uint64_t word_count = reader.u64();

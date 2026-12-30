@@ -115,6 +115,31 @@ inline void write_fast_rows(FastScanCache& cache,size_t stride,size_t code_bytes
   for (size_t i=0;i<count;++i) pack_lookup_row(*cache.lookup,rows+i*stride,places[i]);
   cache.count=std::max(cache.count,documents);
 }
+// The given documents of a cache, in that order, under the same query tables and metadata ranges.
+inline std::shared_ptr<FastScanCache> select_fast_rows(const FastScanCache& cache,const std::vector<uint32_t>& documents) {
+  auto out=std::make_shared<FastScanCache>();
+  out->dimensions=cache.dimensions; out->compact_meta=cache.compact_meta; out->cal_seen=cache.cal_seen;
+  out->f_lo=cache.f_lo; out->f_step=cache.f_step; out->c_lo=cache.c_lo; out->c_step=cache.c_step;
+  out->lookup=std::make_shared<FastScanLookupCache>(cache.lookup->without_codes());
+  grow_fast_rows(*out,documents.size(),append_growth_divisor);
+  out->count=documents.size();
+  if (cache.centroid.empty()) out->centroid={};
+  const size_t groups=cache.lookup->groups.size();
+  parallel_for(out->blocks,[&](size_t block) {
+    const size_t first=block*lookup_block_docs,last=std::min(documents.size(),first+lookup_block_docs);
+    const auto gather=[&](const auto& from,auto& to) {
+      if (!from.empty()) for (size_t doc=first;doc<last;++doc) to[doc]=from[documents[doc]];
+    };
+    gather(cache.factor,out->factor); gather(cache.correction,out->correction);
+    gather(cache.factor_q,out->factor_q); gather(cache.correction_q,out->correction_q);
+    gather(cache.centroid,out->centroid);
+    for (size_t group=0;group<groups;group+=lookup_pair_groups)  // a pair of groups shares a byte
+      for (size_t doc=first;doc<last;++doc)
+        out->lookup->codes[fast_lookup_position(*out->lookup,doc,group)]=
+            cache.lookup->codes[fast_lookup_position(*cache.lookup,documents[doc],group)];
+  });
+  return out;
+}
 template<class C> void write_fast_bytes(Writer& writer,const C& bytes) {
   using T=typename C::value_type;
   static_assert(sizeof(T)==1);

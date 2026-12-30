@@ -491,7 +491,13 @@ class TieredQIVFIndex:
     def remove(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> int:
         """
         Deletes one id (returns whether it was there) or an id array (returns how many were). No search returns
-        deleted rows; their storage stays until the next build().
+        deleted rows; their storage stays until compact().
+        """
+
+    def compact(self, tier_path: str | os.PathLike | None = None) -> None:
+        """
+        Drops deleted rows and packs added ones into their lists, for the RAM and speed of a fresh build. Ids and
+        scores stay. An external tier moves into RAM, or with tier_path to that file, for attach_tier(tier_path).
         """
 
     def prepare_filter(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> TieredQFilter:

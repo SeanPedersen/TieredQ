@@ -95,7 +95,7 @@ void LiveRows::make_explicit() {
 void LiveRows::append(const uint64_t* ids, size_t count) {
   if (!count) return;
   if (!ids && count > std::numeric_limits<uint64_t>::max() - next_id_) bad("no ids left to assign");
-  if (ids) make_explicit();
+  if (ids || next_id_ != rows_) make_explicit();
   if (explicit_) {
     ids_.reserve(rows_ + count);
     for (size_t i = 0; i < count; ++i) ids_.push_back(ids ? ids[i] : next_id_ + i);
@@ -107,6 +107,19 @@ void LiveRows::append(const uint64_t* ids, size_t count) {
   if (!ids) next_id_ += count;
   rows_ += count;
   if (!dead_.empty()) dead_.resize(words_for(rows_), 0);
+}
+
+LiveRows LiveRows::compacted() const {
+  if (plain()) return *this;
+  LiveRows out;
+  out.explicit_ = true;
+  out.ids_.reserve(live());
+  for (size_t row = 0; row < rows_; ++row)
+    if (alive(row)) out.ids_.push_back(id(row));
+  out.rows_ = out.ids_.size();
+  out.next_id_ = next_id_;
+  out.rehash();
+  return out;
 }
 
 size_t LiveRows::allocated_bytes() const {
