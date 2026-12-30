@@ -48,7 +48,7 @@ uv add tieredq
 # or: pip install tieredq
 ```
 
-## ANN Index
+## ANN Indexes
 
 **Which one to use:** take `IVFGraphIndex` for speed: `final="sq8"` is the fastest, `final="tieredq"` needs about half its RAM. Take `TieredQIVFIndex` with `refine_path=` for the lowest RAM: it keeps about 1 bit per dimension in RAM and the rest in a file on SSD, and still reaches over 99% recall. Without an SSD, `TieredQIVFIndex` in RAM is the fallback for tight memory: much slower than the graph, but with higher recall at equal RAM. `TieredQIndex` scans every row and suits small collections.
 
