@@ -363,3 +363,28 @@ def test_build_takes_a_list_of_ids():
     index = TieredQIVFIndex(DIMENSIONS, 4 * DIMENSIONS, lists=16)
     index.build(VECTORS[:300], ids=list(range(50, 350)))
     assert 50 in index and 349 in index and 0 not in index
+
+
+@pytest.mark.parametrize("options, nprobe", [
+    ({"lists": 64}, 8), ({"lists": 64, "manifolds": 2}, 8), ({"lists": 64, "refine_path": "refine"}, 8), ({}, 16),
+])
+def test_filters_keep_recall(options, nprobe, tmp_path):
+    random = np.random.default_rng(4)
+    spread = np.exp(-np.arange(DIMENSIONS) / 6)
+    centres = random.standard_normal((40, DIMENSIONS)) * spread * 2
+    rows = (centres[random.integers(40, size=8000)] + random.standard_normal((8000, DIMENSIONS)) * spread).astype(np.float32)
+    queries = rows[:200] + 0.01
+    options = {key: tmp_path / value if key == "refine_path" else value for key, value in options.items()}
+    index = TieredQIVFIndex(DIMENSIONS, 6 * DIMENSIONS, metric="l2", **options)
+    index.build(rows)
+    distances = ((queries[:, None] - rows[None]) ** 2).sum(2)
+
+    def recall(allowed):
+        truth = allowed[np.argpartition(distances[:, allowed], 10, axis=1)[:, :10]]
+        found = index.search(queries, k=10, nprobe=nprobe, allowlist=None if len(allowed) == len(rows) else allowed)[1]
+        return np.mean([np.isin(ids, best).mean() for ids, best in zip(found, truth)])
+
+    unfiltered = recall(np.arange(len(rows)))
+    along = np.argsort(rows[:, 0])
+    for allowed in (along[:800], along[-800:], along[:4000], random.permutation(8000)[:240]):
+        assert recall(allowed) > unfiltered - 0.03

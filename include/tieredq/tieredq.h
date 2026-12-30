@@ -393,7 +393,7 @@ struct TieredQDrift {
   double built_imbalance = 0;
   bool known = false;          // false for files from before these were kept: grown_share, distance_ratio, built_imbalance
 };
-namespace tieredq_detail { TieredQDrift drift_of(const LiveRows& rows, size_t pending, double imbalance); }
+namespace tieredq_detail { struct ProbeTarget; TieredQDrift drift_of(const LiveRows& rows, size_t pending, double imbalance); }
 // An allow list prepared by an index's make_filter(), reusable across searches until the index changes.
 class TieredQFilter {
  public:
@@ -817,8 +817,8 @@ class TieredQIVFIndex {
   TieredQFilter make_filter(const uint64_t* ids, size_t count) const;
   // Results per query: min(k, live or allowed rows).
   size_t result_width(size_t k, const TieredQFilter* filter = nullptr) const;
-  // Writes rows x result_width() scores and caller ids, best first. Every slot is filled: a query whose nprobe lists
-  // hold too few rows probes more.
+  // Writes rows x result_width() scores and caller ids, best first. With a filter, a query probes more than nprobe lists
+  // until they hold enough allowed rows for about the recall of an unfiltered search. Every slot is filled.
   void search_batch(const float* queries, size_t rows, size_t k, size_t nprobe, float* scores, uint64_t* ids,
                     const TieredQIVFSearch& options = {}) const;
   bool has_external_tier() const { return external_fine_; }
@@ -953,7 +953,8 @@ class TieredQIVFIndex {
                    std::vector<ExternalQueryWeights>* pass_weights = nullptr,
                    const RowFilter* filter = nullptr) const;
   std::vector<uint32_t> probe_lists_multi_manifold(const float* query, size_t nprobe, TieredQRouting routing,
-                                                   const std::vector<uint32_t>& list_rows) const;
+                                                   const RowFilter* filter) const;
+  tieredq_detail::ProbeTarget probe_target(size_t probes, const RowFilter* filter) const;
   void write_multi_manifold(tieredq_detail::Writer& writer) const;
   template<class Reader> static TieredQIVFIndex read_multi_manifold(TieredQ model, Reader& reader,
                                                                      tieredq_detail::AddedRows added);

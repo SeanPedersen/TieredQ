@@ -371,7 +371,8 @@ class TieredQIVFIndex:
         k = 20 with refine rows outside the index.
         (scores, ids) of the best min(k, len(index)) rows, or min(k, allowed ids) with an allowlist: uint64 ids or a
         prepare_filter() result. An unknown id raises KeyError, an empty list ValueError. Scans the nearest nprobe
-        lists, and more for queries whose lists hold too few rows, so every slot is filled.
+        lists; with an allowlist also further ones, until they hold enough allowed rows for about the recall of an
+        unfiltered search.
         routing 'auto' ranks lists through the router when one is built and exactly otherwise; 'router' and
         'exact' force either; super_probes > 0 overrides the router's probed supers.
         """

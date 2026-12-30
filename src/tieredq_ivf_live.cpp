@@ -1,8 +1,10 @@
 // Caller ids, deletion and allow lists of TieredQIVFIndex (#54): both reach the list scans as one bit per stored
 // document, tested only on documents that beat a query's current top k.
 #include "tieredq/tieredq.h"
+#include "tieredq_ivf_probe.h"
 #include "tieredq_io.h"
 #include "tieredq_ivf_coarse.h"
+#include <numeric>
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -143,6 +145,12 @@ TieredQFilter TieredQIVFIndex::make_filter(const uint64_t* ids,size_t count) con
     filter.rows_+=filter.list_rows_[list];
   }
   return filter;
+}
+
+tieredq_detail::ProbeTarget TieredQIVFIndex::probe_target(size_t probes,const RowFilter* filter) const {
+  if (!filter || !filter->list_rows) return {probes};
+  const size_t allowed=std::accumulate(filter->list_rows->begin(),filter->list_rows->end(),size_t(0));
+  return tieredq_detail::filtered_probes(probes,lists(),size_,allowed);
 }
 
 size_t TieredQIVFIndex::result_width(size_t k,const TieredQFilter* filter) const {

@@ -125,7 +125,8 @@ void bind_ivf(nb::module_& module) {
          "k = 20 with refine rows outside the index.\n"
          "(scores, ids) of the best min(k, len(index)) rows, or min(k, allowed ids) with an allowlist: uint64 ids or a\n"
          "prepare_filter() result. An unknown id raises KeyError, an empty list ValueError. Scans the nearest nprobe\n"
-         "lists, and more for queries whose lists hold too few rows, so every slot is filled.\n"
+         "lists; with an allowlist also further ones, until they hold enough allowed rows for about the recall of an\n"
+         "unfiltered search.\n"
          "routing 'auto' ranks lists through the router when one is built and exactly otherwise; 'router' and\n"
          "'exact' force either; super_probes > 0 overrides the router's probed supers.")
       .def("set_coarse_training", [](PythonIVFIndex& self, uint32_t iterations, uint32_t assignment_supers,

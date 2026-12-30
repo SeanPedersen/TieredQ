@@ -6,6 +6,7 @@
 #include "tieredq/tieredq_rows.h"
 #include "tieredq_fast_scan.h"
 #include "tieredq_index_read.h"
+#include "tieredq_ivf_probe.h"
 #include "tieredq_ivf_assign.h"
 #include "tieredq_train_emeans.h"
 #include "tieredq_ivf_coarse.h"
@@ -27,6 +28,7 @@ using tieredq_detail::selection_block;
 using tieredq_detail::fast_list_alignment;
 using tieredq_detail::CoarseQuantizer;
 using tieredq_detail::CoarseRouter;
+using tieredq_detail::lists_to_probe;
 // An external tier's payload is the external version and the tier layout before the version 6 or 7 payload.
 constexpr uint32_t packed_payload_version=6,multi_manifold_payload_version=7,external_tier_payload_version=8;
 // This version and the LiveRows come before any of those; the untrained one lacks their training fit and is only read.
@@ -69,19 +71,6 @@ double seconds_since(std::chrono::steady_clock::time_point start) {
 
 size_t aligned(size_t documents) { return (documents+fast_list_alignment-1)/fast_list_alignment*fast_list_alignment; }
 size_t aligned_down(size_t document) { return document/fast_list_alignment*fast_list_alignment; }
-
-// The nprobe nonempty lists with the highest closeness q.c - |c|^2/2 (nearest in model space); ties go to the lower
-// list id.
-std::vector<uint32_t> probe_order(const float* closeness,const std::vector<uint32_t>& list_rows,size_t nprobe) {
-  std::vector<uint32_t> order;
-  for (uint32_t list=0;list<list_rows.size();++list) if (list_rows[list]) order.push_back(list);
-  nprobe=std::min(nprobe,order.size());
-  std::partial_sort(order.begin(),order.begin()+nprobe,order.end(),[&](uint32_t a,uint32_t b) {
-    return closeness[a]>closeness[b] || (closeness[a]==closeness[b] && a<b);
-  });
-  order.resize(nprobe);
-  return order;
-}
 } // namespace
 
 TieredQIVFIndex::TieredQIVFIndex(TieredQ codec,uint32_t lists,uint64_t seed,uint32_t prefix_bits)
@@ -700,7 +689,7 @@ std::vector<TieredQHit> TieredQIVFIndex::search_hits(const float* query,const Ti
 }
 
 std::vector<uint32_t> TieredQIVFIndex::probe_lists(const float* query,size_t nprobe,TieredQRouting routing) const {
-  if (codec().manifolds()>1) return probe_lists_multi_manifold(query,nprobe,routing,searchable_rows());
+  if (codec().manifolds()>1) return probe_lists_multi_manifold(query,nprobe,routing,nullptr);
   if (!query) bad("null query");
   if (routing.mode==TieredQRouting::Mode::router && !router_) bad("router search needs build_router() on a built index");
   const size_t probes=std::clamp<size_t>(nprobe,1,lists());
@@ -716,11 +705,11 @@ std::vector<uint32_t> TieredQIVFIndex::probe_lists(const float* query,size_t npr
     const auto weights=codec().model_query_weights(coarse_query);
     std::vector<float> closeness(lists());
     for (size_t list=0;list<lists();++list) closeness[list]=weights.centroid_scores[list]-codec().centroid_half_norms_[list];
-    return probe_order(closeness.data(),searchable_rows(),probes);
+    return lists_to_probe(closeness.data(),searchable_rows(),{probes});
   }
   std::vector<float> closeness(lists());
   coarse_->closeness(coarse_query,1,closeness.data());
-  return probe_order(closeness.data(),searchable_rows(),probes);
+  return lists_to_probe(closeness.data(),searchable_rows(),{probes});
 }
 
 void TieredQIVFIndex::search_batch(const float* queries,size_t rows,size_t k,size_t nprobe,
@@ -770,6 +759,7 @@ void TieredQIVFIndex::search_rows(const float* queries,const TieredQQuery* weigh
   // The router serves every query when built (unless exact ranking is asked for); otherwise every centroid is ranked
   // for all queries at once through the GEMM. Codec lists use the prepared centroid scores.
   const auto& probed_rows=filter && filter->list_rows ? *filter->list_rows : searchable_rows();
+  const auto target=probe_target(probes,filter);
   const uint64_t* allowed=filter ? filter->documents->front().data() : nullptr;
   const bool routed=router_ && routing.mode!=TieredQRouting::Mode::exact && !(filter && filter->list_rows);
   const float* coarse_queries=input_space_coarse_ ? queries : model_queries;
@@ -817,7 +807,7 @@ void TieredQIVFIndex::search_rows(const float* queries,const TieredQQuery* weigh
             for (size_t list=0;list<lists();++list) codec_closeness[list]=centroid[list]-model.centroid_half_norms_[list];
             closeness=codec_closeness.data();
           }
-          probed=probe_order(closeness,probed_rows,probes);
+          probed=lists_to_probe(closeness,probed_rows,target);
         }
         TopK top(depth);
         std::vector<float> chunk(ivf_scan_chunk);

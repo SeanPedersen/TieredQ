@@ -184,7 +184,7 @@ index = type(index).load("index.tq")       # also: to_bytes(), from_bytes(), pic
 - **`drift()`:** `pending_share` and `deleted_share` go back to 0 with `compact()`. A `distance_ratio` well above 1 means that added rows no longer fit the trained model: rebuild from the vectors.
 - **`IVFGraphIndex`:** every search scores all rows added since the last `compact()`, so compact once they are more than a few percent. On 200k Landmark rows, 1% added cost 1.7x the latency and 10% about 20x. Rebuild when `clipped_rows` grows: those `sq8` rows lie outside the trained value range.
 - **`refine_path`:** `compact()` writes a new file next to the old one (`refine.1.rows`). The last saved index still needs the old file, so call `save()` before deleting it. A file of another index or build is rejected.
-- **Filters on `TieredQIVFIndex`:** allowed rows that are clustered far from the query need a higher `nprobe`.
+- **Filters on `TieredQIVFIndex`:** a filtered search scans more than `nprobe` lists where needed, to keep about the recall of an unfiltered one. The fewer rows are allowed, the slower it gets, up to about 3x.
 - **Old files:** those of the former `TieredQNestedIVFIndex` must be rebuilt.
 
 ## Rust
