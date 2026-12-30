@@ -57,9 +57,21 @@ class TieredQIndex:
     @property
     def uses_scalar_fast_scan(self) -> bool: ...
 
-    def add(self, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)]) -> None: ...
+    def add(self, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)]) -> None:
+        """
+        Adds float32 rows under the ids after the largest one ever used; the first ones train the codec.
+        """
 
-    def search(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int = 10) -> tuple: ...
+    def compact(self) -> None:
+        """
+        Frees the storage of deleted rows. Remaining rows keep their ids and scores.
+        """
+
+    def search(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int = 10, *, allowlist: object | None = None) -> tuple:
+        """
+        (scores, uint64 ids) of the best min(k, len(index)) rows, or min(k, allowed ids) with an allowlist: uint64
+        ids or a prepare_filter() result. An unknown id raises KeyError, an empty list ValueError.
+        """
 
     def build_fast_scan(self) -> None:
         """
@@ -69,7 +81,7 @@ class TieredQIndex:
     @property
     def has_fast_scan(self) -> bool: ...
 
-    def search_fast(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int = 10) -> tuple:
+    def search_fast(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int = 10, *, allowlist: object | None = None) -> tuple:
         """
         Approximate full scan; falls back to exact search when the cache is absent.
         """
@@ -87,6 +99,37 @@ class TieredQIndex:
 
     @staticmethod
     def load(path: str) -> TieredQIndex: ...
+
+    def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> None:
+        """
+        Adds rows under uint64 ids. An id that is in the index or repeated raises ValueError and nothing is added.
+        """
+
+    @overload
+    def contains(self, id: int) -> bool: ...
+
+    @overload
+    def contains(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> NDArray[numpy.bool_]:
+        """
+        Whether each id is in the index (a bool, or a bool array for an id array).
+        """
+
+    def __contains__(self, id: int) -> bool: ...
+
+    @overload
+    def remove(self, id: int) -> bool: ...
+
+    @overload
+    def remove(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> int:
+        """
+        Deletes one id (returns whether it was there) or an id array (returns how many were). No search returns
+        deleted rows; their storage stays until compact().
+        """
+
+    def prepare_filter(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> TieredQFilter:
+        """
+        An allow list for search(allowlist=) that several searches can share until the index changes.
+        """
 
 class TieredQCoarseTraining:
     """
@@ -462,12 +505,6 @@ class TieredQIVFIndex:
     @staticmethod
     def deserialize(data: bytes) -> TieredQIVFIndex: ...
 
-    def add(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)]) -> None:
-        """
-        Adds float32 rows under the ids after the largest one ever used. The first rows train and build the index.
-        Rows added later are encoded with that codec and those lists; an external tier keeps their bytes in RAM.
-        """
-
     def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> None:
         """
         Adds rows under uint64 ids. An id that is in the index or repeated raises ValueError and nothing is added.
@@ -494,14 +531,22 @@ class TieredQIVFIndex:
         deleted rows; their storage stays until compact().
         """
 
+    def prepare_filter(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> TieredQFilter:
+        """
+        An allow list for search(allowlist=) that several searches can share until the index changes.
+        """
+
+    def add(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)]) -> None:
+        """
+        Adds float32 rows under the ids after the largest one ever used. The first rows train and build the index.
+        Rows added later are encoded with that codec and those lists; an external tier keeps their bytes in RAM.
+        """
+
     def compact(self, tier_path: str | os.PathLike | None = None) -> None:
         """
         Drops deleted rows and packs added ones into their lists, for the RAM and speed of a fresh build. Ids and
         scores stay. An external tier moves into RAM, or with tier_path to that file, for attach_tier(tier_path).
         """
-
-    def prepare_filter(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> TieredQFilter:
-        """An allow list for search(allowlist=) that several searches can share."""
 
 class TieredQFilter:
     """

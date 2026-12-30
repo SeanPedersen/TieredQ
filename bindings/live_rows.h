@@ -1,0 +1,82 @@
+// The id API that indexes share in Python: add_with_ids, contains, remove and prepare_filter. Self offers
+// add(rows, ids), read(action) and change(action) over an index with that API.
+#pragma once
+#include "arrays.h"
+#include <nanobind/stl/optional.h>
+#include <optional>
+#include <stdexcept>
+
+namespace tieredq_python {
+using IdVector = nb::ndarray<nb::numpy, const uint64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+
+// Unknown ids reach Python as KeyError, as from a dict.
+template<class Action> auto with_key_errors(Action action) {
+  try {
+    return action();
+  } catch (const std::out_of_range& error) {
+    throw nb::key_error(error.what());
+  }
+}
+
+// An allowlist= argument: a prepared filter, ids, or None.
+struct AllowList {
+  const tq::TieredQFilter* prepared = nullptr;
+  std::optional<IdVector> ids;
+  explicit AllowList(const nb::object& argument) {
+    if (nb::isinstance<tq::TieredQFilter>(argument)) prepared = nb::cast<const tq::TieredQFilter*>(argument);
+    else if (!argument.is_none()) ids = nb::cast<IdVector>(argument);
+  }
+  // The filter to search index with; own keeps one that is made for this search.
+  template<class Index> const tq::TieredQFilter* filter(const Index& index, std::optional<tq::TieredQFilter>& own) const {
+    return ids ? &own.emplace(index.make_filter(ids->data(), ids->shape(0))) : prepared;
+  }
+};
+
+template<class Self> void bind_live_rows(nb::class_<Self>& index) {
+  using namespace nb::literals;
+  const auto contains = [](const Self& self, uint64_t id) {
+    nb::gil_scoped_release release;
+    return self.read([id](const auto& i) { return i.contains(id); });
+  };
+  index
+      .def("add_with_ids", [](Self& self, Matrix rows, IdVector ids) {
+        nb::gil_scoped_release release;
+        self.add(rows, ids);
+      }, "vectors"_a.noconvert(), "ids"_a,
+         "Adds rows under uint64 ids. An id that is in the index or repeated raises ValueError and nothing is added.")
+      .def("contains", contains, "id"_a)
+      .def("contains", [](const Self& self, IdVector ids) {
+        std::vector<uint8_t> found(ids.shape(0));
+        {
+          nb::gil_scoped_release release;
+          self.read([&](const auto& i) {
+            for (size_t row = 0; row < found.size(); ++row) found[row] = i.contains(ids.data()[row]);
+          });
+        }
+        const std::vector<size_t> shape{found.size()};
+        auto* storage = new std::vector<uint8_t>(std::move(found));
+        nb::capsule owner(storage, [](void* pointer) noexcept { delete static_cast<std::vector<uint8_t>*>(pointer); });
+        return nb::ndarray<nb::numpy, bool>(storage->data(), 1, shape.data(), owner);
+      }, "ids"_a, "Whether each id is in the index (a bool, or a bool array for an id array).")
+      .def("__contains__", contains, "id"_a)
+      .def("remove", [](Self& self, uint64_t id) {
+        nb::gil_scoped_release release;
+        bool removed = false;
+        self.change([&](auto& i) { removed = i.remove(id); });
+        return removed;
+      }, "id"_a)
+      .def("remove", [](Self& self, IdVector ids) {
+        nb::gil_scoped_release release;
+        size_t removed = 0;
+        self.change([&](auto& i) { removed = i.remove(ids.data(), ids.shape(0)); });
+        return removed;
+      }, "ids"_a, "Deletes one id (returns whether it was there) or an id array (returns how many were). No search returns\n"
+         "deleted rows; their storage stays until compact().")
+      .def("prepare_filter", [](const Self& self, IdVector ids) {
+        return with_key_errors([&] {
+          nb::gil_scoped_release release;
+          return self.read([&](const auto& i) { return i.make_filter(ids.data(), ids.shape(0)); });
+        });
+      }, "ids"_a, "An allow list for search(allowlist=) that several searches can share until the index changes.");
+}
+}  // namespace tieredq_python

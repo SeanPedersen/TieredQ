@@ -3,27 +3,22 @@
 #include "tieredq/tieredq.h"
 #include "tieredq_io.h"
 #include <algorithm>
-#include <atomic>
 #include <limits>
 #include <stdexcept>
 #include <string>
 
 namespace tq {
 using tieredq_detail::bad;
+using tieredq_detail::bit_words;
+using tieredq_detail::clear_bit;
+using tieredq_detail::DocumentBits;
+using tieredq_detail::next_revision;
+using tieredq_detail::RowDocuments;
+using tieredq_detail::set_bit;
 using tieredq_detail::product;
 namespace {
-constexpr size_t word_bits=64;
 constexpr size_t widening=4;  // probed lists grow by this factor while a query lacks results
 constexpr uint32_t padding_id=UINT32_MAX;
-size_t words_for(size_t documents) { return (documents+word_bits-1)/word_bits; }
-void clear_bit(std::vector<uint64_t>& bits,size_t i) { bits[i/word_bits]&=~(uint64_t(1)<<(i%word_bits)); }
-void set_bit(std::vector<uint64_t>& bits,size_t i) { bits[i/word_bits]|=uint64_t(1)<<(i%word_bits); }
-}
-
-// Unique per content, so a filter prepared on an index also serves its unchanged copies and no other.
-uint64_t TieredQIVFIndex::next_revision() {
-  static std::atomic<uint64_t> revisions{0};
-  return ++revisions;
 }
 
 void TieredQIVFIndex::reset_live_rows() {
@@ -34,7 +29,7 @@ void TieredQIVFIndex::reset_live_rows() {
   revision_=next_revision();
 }
 
-std::shared_ptr<const TieredQIVFIndex::RowDocuments> TieredQIVFIndex::row_documents() const {
+std::shared_ptr<const tieredq_detail::RowDocuments> TieredQIVFIndex::row_documents() const {
   auto documents=row_documents_.load();
   if (documents) return documents;
   auto map=std::make_shared<RowDocuments>();
@@ -56,23 +51,18 @@ std::shared_ptr<const TieredQIVFIndex::RowDocuments> TieredQIVFIndex::row_docume
 
 // Keeps the maps of deletions, once there are any, up with rows that were just added.
 void TieredQIVFIndex::extend_row_documents(const std::vector<uint32_t>& documents,const std::vector<uint8_t>& storages) {
-  if (const auto map=row_documents_.load()) {
-    auto grown=std::make_shared<RowDocuments>();
+  if (auto map=row_documents_.load()) {
     row_documents_.store(nullptr);
-    if (map.use_count()==1) *grown=std::move(const_cast<RowDocuments&>(*map));
-    else *grown=*map;
-    grown->document.insert(grown->document.end(),documents.begin(),documents.end());
-    if (!list_manifold_.empty()) grown->storage.insert(grown->storage.end(),storages.begin(),storages.end());
-    row_documents_.store(grown);
+    row_documents_.store(tieredq_detail::extended(std::move(map),documents,list_manifold_.empty() ? std::vector<uint8_t>() : storages));
   }
   for (size_t storage=0;storage<live_documents_.size();++storage)
-    live_documents_[storage].resize(words_for(tier_docs(storage).size()),~uint64_t(0));
+    live_documents_[storage].resize(bit_words(tier_docs(storage).size()),~uint64_t(0));
 }
 
-TieredQIVFIndex::DocumentBits TieredQIVFIndex::document_bits(bool set) const {
+tieredq_detail::DocumentBits TieredQIVFIndex::document_bits(bool set) const {
   DocumentBits bits;
   for (size_t storage=0;storage<codec().manifolds();++storage)
-    bits.emplace_back(words_for(tier_docs(storage).size()),set ? ~uint64_t(0) : 0);
+    bits.emplace_back(bit_words(tier_docs(storage).size()),set ? ~uint64_t(0) : 0);
   return bits;
 }
 
@@ -81,7 +71,7 @@ void TieredQIVFIndex::set_live_documents() {
   live_documents_=document_bits(true);
   const auto places=row_documents();
   for (size_t row=0;row<size_;++row)
-    if (!live_.alive(row)) clear_bit(live_documents_[places->storage.empty() ? 0 : places->storage[row]],places->document[row]);
+    if (!live_.alive(row)) clear_bit(live_documents_[places->storage_of(row)],places->document[row]);
 }
 
 void TieredQIVFIndex::set_ids(const uint64_t* ids,size_t count) {
@@ -103,7 +93,7 @@ size_t TieredQIVFIndex::remove(const uint64_t* ids,size_t count) {
     if (!row) continue;
     if (live_documents_.empty()) live_documents_=document_bits(true);
     const auto places=row_documents();
-    clear_bit(live_documents_[places->storage.empty() ? 0 : places->storage[*row]],places->document[*row]);
+    clear_bit(live_documents_[places->storage_of(*row)],places->document[*row]);
     ++removed;
   }
   if (removed) revision_=next_revision();
@@ -120,7 +110,7 @@ TieredQFilter TieredQIVFIndex::make_filter(const uint64_t* ids,size_t count) con
   for (size_t i=0;i<count;++i) {
     const auto row=live_.find(ids[i]);
     if (!row) throw std::out_of_range("TieredQ: id "+std::to_string(ids[i])+" is not in the index");
-    set_bit(filter.documents_[places->storage.empty() ? 0 : places->storage[*row]],places->document[*row]);
+    set_bit(filter.documents_[places->storage_of(*row)],places->document[*row]);
   }
   filter.list_rows_.resize(lists());
   for (size_t list=0;list<lists();++list) {

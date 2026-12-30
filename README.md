@@ -185,6 +185,8 @@ scores, ids = index.search(queries, k=10)
 index.save("flat.tq")
 ```
 
+`add_with_ids`, `remove`, `contains`, `allowlist=`, `prepare_filter` and `compact()` work as on `TieredQIVFIndex`; `search` returns `uint64` ids.
+
 Key options: `mode="fast" | "full"`, `metric="ip" | "cosine" | "l2"`, `manifolds=0` (`0` = auto, `1` = single global PCA, `2..16` = explicit local manifolds), `fine_tiers=True` (enables 9–12 bit Lloyd-Max training on top PCA ranks up to `max_tier_bits=12`; wide tiers >4 bits always serve through unified per-tier `FastFine` ≤4-bit nibble scanning with exact Pass-2 candidate rescoring, while `mode="full"` scores bit-planes directly), `allocation_power=None`, `scale_search_stride=1`. With `manifolds=0`, training selects `M ∈ {1, 2, 4, 8}` by comparing held-out distortion savings against exact serving RAM overhead (gaining +1.3–6.3 pt R@10 at matched RAM on SIFT-1M and +0.2–0.9 pt on Landmark-Nomic-768 while staying at `M=1` on isotropic or high-`d`/low-`N` sets like GloVe and DBpedia). Optional ranking-trained projections can be installed via `set_query_decoder(...)` on `TieredQIndex` and `TieredQIVFIndex` (not persisted across `save()`/`load()`; rejects fine-tier prefix models and multi-manifold models).
 
 ## Rust

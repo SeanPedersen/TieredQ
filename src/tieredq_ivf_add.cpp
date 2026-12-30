@@ -87,7 +87,7 @@ void TieredQIVFIndex::add(const float* rows,size_t count,const uint64_t* ids) {
   for (size_t first=0;first<count;first+=add_chunk_rows)
     add_chunk(rows+first*d,std::min(add_chunk_rows,count-first),nearest.empty() ? nullptr : nearest.data()+first,
               ids ? ids+first : nullptr);
-  revision_=next_revision();
+  revision_=tieredq_detail::next_revision();
 }
 
 void TieredQIVFIndex::add_chunk(const float* rows,size_t count,const uint32_t* nearest,const uint64_t* ids) {

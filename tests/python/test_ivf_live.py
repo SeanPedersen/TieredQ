@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from tieredq import TieredQIVFIndex
+from tieredq import TieredQIndex, TieredQIVFIndex
 
 DIMENSIONS = 24
 ROWS = 800
@@ -101,3 +101,33 @@ def test_add(options, tmp_path):
     assert len(loaded) == ROWS - 100 and loaded.storage_bytes < index.storage_bytes
     for actual, wanted in zip(loaded.search(QUERIES, k=K, nprobe=16), index.search(QUERIES, k=K, nprobe=16)):
         np.testing.assert_array_equal(actual, wanted)
+
+
+@pytest.mark.parametrize("options", [{}, {"mode": "full"}, {"manifolds": 2}])
+def test_flat_index(options, tmp_path):
+    index = TieredQIndex(DIMENSIONS, 4 * DIMENSIONS, metric="l2", **options)
+    with pytest.raises(ValueError):
+        index.add_with_ids(VECTORS[:2], np.array([3, 3], np.uint64))
+    index.add_with_ids(VECTORS[:700], IDS[:700])
+    index.add(VECTORS[700:])
+    expected = np.concatenate([IDS[:700], IDS[:700].max() + 1 + np.arange(100, dtype=np.uint64)])
+    assert np.mean(index.search(VECTORS, k=1)[1][:, 0] == expected) > 0.98
+    assert index.remove(expected[:50]) == 50 and int(expected[0]) not in index and len(index) == ROWS - 50
+    np.testing.assert_array_equal(index.contains(expected[49:51]), [False, True])
+    results = index.search(QUERIES, k=K)
+    assert results[1].dtype == np.uint64 and not np.isin(results[1], expected[:50]).any()
+    allowed = expected[100:103]
+    _, ids = index.search(QUERIES, k=K, allowlist=allowed)
+    np.testing.assert_array_equal(np.sort(ids, axis=1), np.tile(np.sort(allowed), (20, 1)))
+    np.testing.assert_array_equal(index.search(QUERIES, k=K, allowlist=index.prepare_filter(allowed))[1], ids)
+    with pytest.raises(KeyError):
+        index.search(QUERIES, k=K, allowlist=expected[:1])
+    with pytest.raises(ValueError):
+        index.search(QUERIES, k=K, allowlist=np.array([], np.uint64))
+    index.save(str(tmp_path / "flat.tq"))
+    loaded = TieredQIndex.load(str(tmp_path / "flat.tq"))
+    for _ in range(2):
+        assert len(loaded) == ROWS - 50
+        for actual, wanted in zip(loaded.search(QUERIES, k=K), results):
+            np.testing.assert_array_equal(actual, wanted)
+        loaded.compact()

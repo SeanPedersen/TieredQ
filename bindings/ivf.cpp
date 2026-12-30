@@ -105,9 +105,7 @@ void bind_ivf(nb::module_& module) {
         options.candidates = candidates.value_or(0);
         options.pruning = pruning.value_or(tq::TieredQPruning{});
         options.routing = {parse_routing(routing), super_probes};
-        std::optional<IdVector> allowed;
-        if (nb::isinstance<tq::TieredQFilter>(allowlist)) options.filter = nb::cast<const tq::TieredQFilter*>(allowlist);
-        else if (!allowlist.is_none()) allowed = nb::cast<IdVector>(allowlist);
+        const AllowList allowed(allowlist);
         return with_key_errors([&] {
           IdResult result;
           { nb::gil_scoped_release release; result = self.search(queries, k, nprobe, options, allowed); }

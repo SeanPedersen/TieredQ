@@ -2,6 +2,7 @@
 #include "tieredq/detail/tieredq_live_rows.h"
 #include "tieredq_io.h"
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <limits>
 #include <stdexcept>
@@ -12,7 +13,6 @@ namespace {
 constexpr uint32_t empty_slot = UINT32_MAX;
 constexpr size_t word_bits = 64, smallest_table = 16;
 
-size_t words_for(size_t rows) { return (rows + word_bits - 1) / word_bits; }
 // splitmix64's finalizer: sequential and structured ids spread over the table.
 uint64_t mix(uint64_t x) {
   x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -31,6 +31,21 @@ size_t count_bits(const uint64_t* bits, size_t first, size_t count) {
     count -= taken;
   }
   return ones;
+}
+
+std::shared_ptr<const RowDocuments> extended(std::shared_ptr<const RowDocuments> map,
+                                             const std::vector<uint32_t>& documents, const std::vector<uint8_t>& storages) {
+  auto grown = std::make_shared<RowDocuments>();
+  if (map.use_count() == 1) *grown = std::move(const_cast<RowDocuments&>(*map));
+  else *grown = *map;
+  grown->document.insert(grown->document.end(), documents.begin(), documents.end());
+  grown->storage.insert(grown->storage.end(), storages.begin(), storages.end());
+  return grown;
+}
+
+uint64_t next_revision() {
+  static std::atomic<uint64_t> revisions{0};
+  return ++revisions;
 }
 
 void LiveRows::reset(size_t rows) {
@@ -61,7 +76,7 @@ std::optional<uint32_t> LiveRows::find(uint64_t id) const {
 std::optional<uint32_t> LiveRows::remove(uint64_t id) {
   const auto row = find(id);
   if (!row) return row;
-  dead_.resize(words_for(rows_), 0);
+  dead_.resize(bit_words(rows_), 0);
   dead_[*row / word_bits] |= uint64_t(1) << (*row % word_bits);
   ++dead_count_;
   return row;
@@ -106,7 +121,7 @@ void LiveRows::append(const uint64_t* ids, size_t count) {
     next_id_ = std::max(next_id_, ids[i] == std::numeric_limits<uint64_t>::max() ? ids[i] : ids[i] + 1);
   if (!ids) next_id_ += count;
   rows_ += count;
-  if (!dead_.empty()) dead_.resize(words_for(rows_), 0);
+  if (!dead_.empty()) dead_.resize(bit_words(rows_), 0);
 }
 
 LiveRows LiveRows::compacted() const {
@@ -151,7 +166,7 @@ template<class Reader> LiveRows LiveRows::read(Reader& reader) {
   const uint32_t deleted = reader.u32();
   if (deleted > 1) bad("invalid deleted rows");
   if (deleted) {
-    words(out.dead_, words_for(out.rows_));
+    words(out.dead_, bit_words(out.rows_));
     out.dead_count_ = count_bits(out.dead_.data(), 0, out.dead_.size() * word_bits);
     if (out.dead_count_ != count_bits(out.dead_.data(), 0, out.rows_)) bad("invalid deleted rows");
   }

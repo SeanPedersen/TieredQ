@@ -3,15 +3,33 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
 namespace tq::tieredq_detail {
 struct Writer;
 
+inline size_t bit_words(size_t bits) { return (bits + 63) / 64; }
+inline void set_bit(std::vector<uint64_t>& bits, size_t i) { bits[i / 64] |= uint64_t(1) << (i % 64); }
+inline void clear_bit(std::vector<uint64_t>& bits, size_t i) { bits[i / 64] &= ~(uint64_t(1) << (i % 64)); }
 inline bool test_bit(const uint64_t* bits, size_t i) { return bits[i / 64] >> (i % 64) & 1; }
 // Ones among bits [first, first + count).
 size_t count_bits(const uint64_t* bits, size_t first, size_t count);
+
+// A bit per stored document, by manifold.
+using DocumentBits = std::vector<std::vector<uint64_t>>;
+// Every row's document, and its manifold when there are several.
+struct RowDocuments {
+  std::vector<uint32_t> document;
+  std::vector<uint8_t> storage;
+  size_t storage_of(size_t row) const { return storage.empty() ? 0 : storage[row]; }
+};
+// map with a batch of rows added; reuses its memory when the caller's reference is the only one.
+std::shared_ptr<const RowDocuments> extended(std::shared_ptr<const RowDocuments> map,
+                                             const std::vector<uint32_t>& documents, const std::vector<uint8_t>& storages);
+// Unique per index content, so that a filter serves an unchanged index and its copies only.
+uint64_t next_revision();
 
 class LiveRows {
  public:

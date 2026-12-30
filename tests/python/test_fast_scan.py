@@ -35,7 +35,7 @@ def test_fast_is_optional_and_full_search_stays_configured(data, matrix):
     assert isinstance(index.has_fast_scan, bool)
     assert_same(index.search(queries, k=10), expected)
     scores, ids = index.search_fast(queries, k=10)
-    assert scores.dtype == np.float32 and ids.dtype == np.uint32
+    assert scores.dtype == np.float32 and ids.dtype == np.uint64
     assert scores.shape == ids.shape == ((9, 10) if matrix else (10,))
     assert np.isfinite(scores).all()
     assert np.all(scores[..., :-1] >= scores[..., 1:])

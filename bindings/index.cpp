@@ -4,7 +4,7 @@
 // read in place. Mutations and searches may run concurrently; the GIL is
 // released for every native call.
 #include "arrays.h"
-#include "search.h"
+#include "live_rows.h"
 #include "training.h"
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
@@ -48,7 +48,7 @@ class PythonIndex {
 
   size_t size() const {
     std::shared_lock lock(mutex_);
-    return index_ ? index_->size() : 0;
+    return index_ ? index_->live_size() : 0;
   }
   uint32_t dimensions() const { return config_.dimensions; }
   // The requested budget until add() trains; then the model's realised bits, which fast nibble targets may round
@@ -76,16 +76,27 @@ class PythonIndex {
     std::shared_lock lock(mutex_);
     return trained().bytes_per_vector();
   }
-  void add(Matrix rows) {
+  void add(const Matrix& rows, const std::optional<IdVector>& ids) {
     require_width(rows.shape(1), config_.dimensions);
+    if (ids && ids->shape(0) != rows.shape(0)) throw std::invalid_argument("ids need one value per row");
     std::unique_lock lock(mutex_);
+    if (ids && !index_) tq::tieredq_detail::LiveRows{}.check_new(ids->data(), rows.shape(0));
     if (!index_) {
       if (!rows.shape(0)) return;
       if (rows.shape(0) < 2)
         throw std::runtime_error("the first add() needs at least 2 rows to train");
       index_.emplace(train_codec(config_, rows.data(), rows.shape(0)), mode_);
     }
-    index_->add(rows.data(), rows.shape(0));
+    index_->add(rows.data(), rows.shape(0), ids ? ids->data() : nullptr);
+  }
+  // The trained index under a shared lock, or under the exclusive one that changes take.
+  template<class Read> auto read(Read action) const {
+    std::shared_lock lock(mutex_);
+    return action(trained());
+  }
+  template<class Change> void change(Change action) {
+    std::unique_lock lock(mutex_);
+    action(trained());
   }
   void build_fast_scan() {
     std::unique_lock lock(mutex_);
@@ -110,21 +121,15 @@ class PythonIndex {
       throw nb::python_error();
     }
   }
-  SearchResult search(FloatArray queries, size_t k, SearchMode mode) const {
-    const size_t rank = queries.ndim();
-    if (rank != 1 && rank != 2)
-      throw std::invalid_argument("queries must be a 1-D or 2-D float32 array");
-    const size_t rows = rank == 1 ? 1 : queries.shape(0);
-    const size_t width = rank == 1 ? queries.shape(0) : queries.shape(1);
-    require_width(width, config_.dimensions);
+  // One query searches on the calling thread; batches use the library's workers.
+  IdResult search(FloatArray queries, size_t k, const AllowList& allowed, bool fast) const {
+    const auto shape = query_rows(queries, config_.dimensions);
     std::shared_lock lock(mutex_);
     const tq::TieredQIndex& index = trained();
-    const size_t found = std::min(k, index.size());
-    SearchResult result{std::vector<float>(array_elements(rows, found), 0.0f),
-                        std::vector<uint32_t>(array_elements(rows, found), 0),
-                        rank == 1 ? std::vector<size_t>{found} : std::vector<size_t>{rows, found}};
-    search_rows(index, queries.data(), rows, width, k,
-                result.scores.data(), result.ids.data(), mode);
+    std::optional<tq::TieredQFilter> own;
+    const tq::TieredQSearch options{allowed.filter(index, own), fast};
+    auto result = empty_result<uint64_t>(shape, index.result_width(k, options.filter));
+    index.search_batch(queries.data(), shape.rows, k, result.scores.data(), result.ids.data(), options);
     return result;
   }
   void save(const std::string& path) const {
@@ -163,16 +168,19 @@ class PythonIndex {
 };
 
 namespace {
-nb::tuple search_result(const PythonIndex& index, FloatArray queries, size_t k, SearchMode mode) {
-  SearchResult result;
-  { nb::gil_scoped_release release; result = index.search(queries, k, mode); }
-  return nb::make_tuple(owned_array(std::move(result.scores), result.shape),
-                        owned_array(std::move(result.ids), result.shape));
+nb::tuple search_result(const PythonIndex& index, FloatArray queries, size_t k, const nb::object& allowlist, bool fast) {
+  const AllowList allowed(allowlist);
+  return with_key_errors([&] {
+    IdResult result;
+    { nb::gil_scoped_release release; result = index.search(queries, k, allowed, fast); }
+    return result_tuple(std::move(result));
+  });
 }
 }  // namespace
 
 void bind_index(nb::module_& module) {
-  nb::class_<PythonIndex>(module, "TieredQIndex", "Trained exhaustive in-memory vector index.")
+  nb::class_<PythonIndex> index(module, "TieredQIndex", "Trained exhaustive in-memory vector index.");
+  index
       .def(nb::init<uint32_t, uint32_t, const std::string&, const std::string&, std::optional<double>, uint32_t,
                     bool, uint32_t, uint32_t, uint32_t>(),
            "dimensions"_a, "code_bits"_a, nb::kw_only(), "mode"_a = "fast", "metric"_a = "ip",
@@ -202,20 +210,25 @@ void bind_index(nb::module_& module) {
       .def_prop_ro("uses_scalar_fast_scan", &PythonIndex::uses_scalar_fast_scan,
                    nb::call_guard<nb::gil_scoped_release>())
       .def("add", [](PythonIndex& self,Matrix rows) {
-        { nb::gil_scoped_release release; self.add(rows); }
+        { nb::gil_scoped_release release; self.add(rows, std::nullopt); }
         self.warn_if_scalar();
-      }, "rows"_a.noconvert())
-      .def("search", [](const PythonIndex& self, FloatArray queries, size_t k) {
-        return search_result(self, queries, k, SearchMode::configured);
-      }, "queries"_a.noconvert(), "k"_a = 10)
+      }, "rows"_a.noconvert(), "Adds float32 rows under the ids after the largest one ever used; the first ones train the codec.")
+      .def("compact", [](PythonIndex& self) { self.change([](tq::TieredQIndex& i) { i.compact(); }); },
+           "Frees the storage of deleted rows. Remaining rows keep their ids and scores.",
+           nb::call_guard<nb::gil_scoped_release>())
+      .def("search", [](const PythonIndex& self, FloatArray queries, size_t k, nb::object allowlist) {
+        return search_result(self, queries, k, allowlist, false);
+      }, "queries"_a.noconvert(), "k"_a = 10, nb::kw_only(), "allowlist"_a = nb::none(),
+         "(scores, uint64 ids) of the best min(k, len(index)) rows, or min(k, allowed ids) with an allowlist: uint64\n"
+         "ids or a prepare_filter() result. An unknown id raises KeyError, an empty list ValueError.")
       .def("build_fast_scan", &PythonIndex::build_fast_scan,
            "Build the optional approximate full-scan cache; unsupported CPUs retain exact fallback.",
            nb::call_guard<nb::gil_scoped_release>())
       .def_prop_ro("has_fast_scan", &PythonIndex::has_fast_scan,
                    nb::call_guard<nb::gil_scoped_release>())
-      .def("search_fast", [](const PythonIndex& self, FloatArray queries, size_t k) {
-        return search_result(self, queries, k, SearchMode::fast);
-      }, "queries"_a.noconvert(), "k"_a = 10,
+      .def("search_fast", [](const PythonIndex& self, FloatArray queries, size_t k, nb::object allowlist) {
+        return search_result(self, queries, k, allowlist, true);
+      }, "queries"_a.noconvert(), "k"_a = 10, nb::kw_only(), "allowlist"_a = nb::none(),
          "Approximate full scan; falls back to exact search when the cache is absent.")
       .def("set_query_decoder", &PythonIndex::set_query_decoder, "basis"_a.noconvert(), "centroids"_a.noconvert(),
            "corr_dirs"_a.noconvert(), "scale"_a.noconvert(), "offset"_a.noconvert(),
@@ -228,5 +241,6 @@ void bind_index(nb::module_& module) {
         index->warn_if_scalar();
         return index;
       }, "path"_a);
+  bind_live_rows(index);
 }
 }  // namespace tieredq_python

@@ -2,6 +2,7 @@
 #include "tieredq/tieredq.h"
 #include "tieredq_heap.h"
 #include "tieredq_index_read.h"
+#include <optional>
 #include <span>
 namespace tq {
 using tieredq_detail::Layout;
@@ -28,7 +29,7 @@ std::vector<uint8_t> TieredQIndex::fast_payload() const {
   tieredq_detail::write_fast_bytes(fine,std::span(fine_).first(product(size(),fine_bytes())));
   return std::move(fine.data);
 }
-void TieredQIndex::save(const std::string& path) const {
+std::vector<uint8_t> TieredQIndex::rows_payload() const {
   if (!manifold_buckets_.empty()) {
     tieredq_detail::Writer w;
     w.u32(uint32_t(manifold_buckets_.size()));
@@ -51,19 +52,27 @@ void TieredQIndex::save(const std::string& path) const {
         w.data.insert(w.data.end(), rows.begin(), rows.end());
       }
     }
-    save_file(path, codec_.serialize(), w.data, size(),
-              fast_mode_ ? tieredq_detail::fast_index_file_kind : tieredq_detail::exact_index_file_kind);
-    return;
+    return std::move(w.data);
   }
-  if (fast_mode_) {
-    save_file(path,codec_.serialize(),fast_payload(),size(),tieredq_detail::fast_index_file_kind);
-    return;
-  }
+  if (fast_mode_) return fast_payload();
   const size_t stride=codec_.bytes_per_vector();
   std::vector<uint8_t> rows(product(size(),stride));
   for (size_t i=0;i<size();++i) for (size_t byte=0;byte<stride;++byte)
     rows[i*stride+byte]=payload_[(i/16)*16*stride+byte*16+i%16];
-  save_file(path,codec_.serialize(),rows,size(),tieredq_detail::exact_index_file_kind);
+  return rows;
+}
+void TieredQIndex::save(const std::string& path) const {
+  const uint32_t kind=fast_mode_ ? tieredq_detail::fast_index_file_kind : tieredq_detail::exact_index_file_kind;
+  auto payload=rows_payload();
+  if (rows_.ids.plain()) {
+    save_file(path,codec_.serialize(),payload,size(),kind);
+    return;
+  }
+  tieredq_detail::Writer writer;
+  rows_.ids.write(writer);
+  writer.data.insert(writer.data.end(),payload.begin(),payload.end());
+  payload=std::vector<uint8_t>();
+  save_file(path,codec_.serialize(),writer.data,size(),kind|tieredq_detail::live_rows_file_kind);
 }
 // Parses the payload straight from the file into its final layout, so peak memory stays near
 // the loaded index size. Payload corruption reports as a checksum failure, as with buffered loads.
@@ -71,11 +80,14 @@ TieredQIndex TieredQIndex::load(const std::string& path) {
   auto loaded = [&] {
     auto file=tieredq_detail::open_file(path,0);
     const auto& header=file.header;
-    if (header.kind!=tieredq_detail::exact_index_file_kind && header.kind!=tieredq_detail::fast_index_file_kind) bad("wrong index file kind");
+    const uint32_t kind=header.kind&~tieredq_detail::live_rows_file_kind;
+    if (kind!=tieredq_detail::exact_index_file_kind && kind!=tieredq_detail::fast_index_file_kind) bad("wrong index file kind");
     if (header.rows>UINT32_MAX) bad("index exceeds uint32 document ids");
     tieredq_detail::StreamReader reader(file.in,size_t(header.payload_length));
+    std::optional<tieredq_detail::LiveRows> live;
     auto parse=[&] {
-      TieredQIndex index(TieredQ::deserialize(file.model),header.kind==tieredq_detail::fast_index_file_kind ? TieredQIndexMode::fast : TieredQIndexMode::full);
+      if (header.kind!=kind) live=tieredq_detail::LiveRows::read(reader);
+      TieredQIndex index(TieredQ::deserialize(file.model),kind==tieredq_detail::fast_index_file_kind ? TieredQIndexMode::fast : TieredQIndexMode::full);
       file.model=std::vector<uint8_t>();
       if (!index.manifold_buckets_.empty()) {
         const uint32_t m_count = reader.u32();
@@ -120,7 +132,7 @@ TieredQIndex TieredQIndex::load(const std::string& path) {
         return index;
       }
       const size_t stride=index.codec_.bytes_per_vector();
-      if (product(size_t(header.rows),stride)!=header.payload_length) bad("payload length mismatch");
+      if (product(size_t(header.rows),stride)!=reader.remaining()) bad("payload length mismatch");
       const Layout layout{index.codec_.code_bytes()};
       index.count_=size_t(header.rows);
       index.payload_.resize(product(index.size()/16+(index.size()%16!=0),product(16,stride)),0);
@@ -136,6 +148,11 @@ TieredQIndex TieredQIndex::load(const std::string& path) {
     };
     try {
       auto index=parse();
+      if (live && live->rows()!=index.size()) bad("row ids do not match the index");
+      if (live) index.rows_.ids=std::move(*live);
+      else index.rows_.ids.reset(index.size());
+      index.rows_.revision=tieredq_detail::next_revision();
+      index.set_live_documents();
       if (!reader.verify(header.payload_hash)) bad("checksum mismatch");
       return index;
     } catch (...) {

@@ -37,7 +37,7 @@ def test_add_trains_on_first_batch_and_search_scores_before_ids():
 
     scores, ids = index.search(rows[:2], k=len(rows) + 1)
     assert scores.dtype == np.float32 and scores.shape == (2, len(rows))
-    assert ids.dtype == np.uint32 and ids.shape == scores.shape
+    assert ids.dtype == np.uint64 and ids.shape == scores.shape
     assert np.all(scores[:, :-1] >= scores[:, 1:])
     assert ids[0, 0] == 0 and ids[1, 0] == 1
 

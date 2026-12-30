@@ -2,6 +2,7 @@
 // shared mutex lets searches run concurrently with each other and exclude builds and attachments.
 #pragma once
 #include "arrays.h"
+#include "live_rows.h"
 #include "lists.h"
 #include "rows.h"
 #include "training.h"
@@ -15,7 +16,6 @@
 
 namespace tieredq_python {
 using Pruning = std::optional<tq::TieredQPruning>;
-using IdVector = nb::ndarray<nb::numpy, const uint64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 
 // How codes are split and where their fine rows live (prefix_bits 0: automatic).
 struct TierChoice {
@@ -119,14 +119,13 @@ class PythonIVFIndex {
     ensure_codec(float_rows(rows, config_.dimensions));
     index_->add(rows.data(), rows.shape(0), ids ? ids->data() : nullptr);
   }
-  // allowed: ids to restrict the search to, unless options holds a prepared filter.
   IdResult search(FloatArray queries, size_t k, size_t nprobe, tq::TieredQIVFSearch options,
-                  const std::optional<IdVector>& allowed) const {
+                  const AllowList& allowed) const {
     const auto shape = query_rows(queries, config_.dimensions);
     std::shared_lock lock(mutex_);
     const auto& index = trained();
     std::optional<tq::TieredQFilter> filter;
-    if (allowed) options.filter = &filter.emplace(index.make_filter(allowed->data(), allowed->shape(0)));
+    options.filter = allowed.filter(index, filter);
     auto result = empty_result<uint64_t>(shape, index.result_width(k, options.filter));
     index.search_batch(queries.data(), shape.rows, k, nprobe, result.scores.data(), result.ids.data(), options);
     return result;
@@ -257,13 +256,5 @@ class PythonIVFIndex {
 void bind_ivf_tier(nb::class_<PythonIVFIndex>& index);
 // Adds ids, deletion and allow lists (ivf_live.cpp).
 void bind_ivf_live(nb::module_& module, nb::class_<PythonIVFIndex>& index);
-// Unknown ids reach Python as KeyError, as from a dict.
-template<class Action> auto with_key_errors(Action action) {
-  try {
-    return action();
-  } catch (const std::out_of_range& error) {
-    throw nb::key_error(error.what());
-  }
-}
 tq::TieredQTierRows parse_tier_rows(const std::string& layout);
 }  // namespace tieredq_python
