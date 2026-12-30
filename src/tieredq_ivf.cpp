@@ -512,6 +512,7 @@ void TieredQIVFIndex::scan_external_candidates(const float* queries,size_t rows,
 
 void TieredQIVFIndex::build(const RowLoader& rows,size_t count,const std::string& tier_path) {
   if (!tier_path.empty()) require_external();
+  const TierFile read_as=tier_file_;
   detach_tiers();
   const bool full=tier_rows_==TieredQTierRows::prefix_and_suffix;
   const size_t stride=tier_path.empty() ? 0 : tier_bytes_per_vector();
@@ -520,7 +521,10 @@ void TieredQIVFIndex::build(const RowLoader& rows,size_t count,const std::string
   if (codec().manifolds()>1) build_multi_manifold(rows,count,writer ? &*writer : nullptr,full,stride);
   else encode_lists(rows,count,writer ? &*writer : nullptr,full,stride);
   reset_live_rows();
-  if (writer) writer->finish(tier_fingerprint());
+  if (writer) {
+    writer->finish(tier_fingerprint());
+    attach_written_tier(tier_path,read_as);
+  }
   // After encode_lists has freed its buffers: trimming inside it left them resident (#43: 37 MiB on VIBE arxiv at
   // 2,048 lists).
   tieredq_detail::release_freed_heap();

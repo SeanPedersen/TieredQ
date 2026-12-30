@@ -280,7 +280,7 @@ class TieredQIVFIndex:
     Inverted-file vector index with its codes in RAM, or a prefix in RAM and the rest in a tier on SSD.
     """
 
-    def __init__(self, dimensions: int, code_bits: int, *, lists: int | None = None, metric: str = 'ip', fine_tiers: bool | None = None, max_scan_bits: int = 0, coarse_training: TieredQCoarseTraining | None = None, router: object | None = None, seed: int = 0, scale_search_stride: int = 1, manifolds: int = 0, prefix_bits: int | None = None, tier: str = 'inline', tier_rows: str = 'suffix', max_tier_bits: int = 12) -> None:
+    def __init__(self, dimensions: int, code_bits: int, *, lists: int | None = None, metric: str = 'ip', fine_tiers: bool | None = None, max_scan_bits: int = 0, coarse_training: TieredQCoarseTraining | None = None, router: object | None = None, seed: int = 0, scale_search_stride: int = 1, manifolds: int = 0, scan_bits: int | None = None, refine_path: str | os.PathLike | None = None, store_refine: bool = True, refine_rows: str = 'suffix', max_tier_bits: int = 12) -> None:
         """
         lists None (default) picks the count from the first build's rows (2K at 1M rows, 64K at 8.84M; one
         list per codec centroid below about 143K rows); lists 0 makes one list per codec centroid at no extra
@@ -289,15 +289,17 @@ class TieredQIVFIndex:
         router (True, False or a TieredQRouterConfig) override them. metric is 'ip', 'cosine' or 'l2' (scores
         are -squared distances). Tiers wider than 4 bits per coordinate automatically split into a nibble
         prefix of up to 4 bits and a fine suffix for exact second-pass candidate rescoring. fine_tiers
-        trains codes up to max_tier_bits (12) wide (None: only for external tiers). max_scan_bits caps scan width (0: automatic).
+        trains codes up to max_tier_bits (12) wide (None: only when the refine rows are kept outside the index). max_scan_bits caps scan width (0: automatic).
         train_lists, set_lists and set_coarse_training before the first build need an explicit lists. seed
         seeds the list sample and training (the partition alone moves recall@10 by up to 0.0045 at 8.84M).
         scale_search_stride > 1 is a fast build: each row's scale search reads every stride-th rank of each tier
         (4: 1.7x faster encode-heavy builds for about -0.15 to -0.4 pt recall@10; not saved with the index). See TieredQIndex.
-        prefix_bits scans about that many leading bits of each code and rescores search()'s candidates with all of
-        them (None: automatic). tier 'external' keeps only that prefix (None: 1 bit per dimension) in RAM; the rest
-        is a tier of rows that build(tier_path=), write_tier() or encode_tier() produce and attach_tier() serves
-        from RAM or SSD. tier_rows 'suffix' stores the bits past the prefix, 'prefix_and_suffix' whole codes.
+        Searches scan about scan_bits leading bits of each code and refine the best candidates with the rest (None:
+        automatic, a good choice in RAM). refine_path keeps that rest in a file, e.g. on SSD, and only the scanned
+        bits (None: 1 per dimension) in RAM: build() and the first add() write and attach it. store_refine=False
+        leaves it to the caller: encode_refine() or write_refine(), then attach_refine(), or candidates() and
+        rescore() with rows from a database. refine_rows 'suffix' holds the bits past the scanned ones there,
+        'prefix_and_suffix' whole codes.
         """
 
     def __len__(self) -> int: ...
@@ -334,20 +336,21 @@ class TieredQIVFIndex:
         e.g. a partition trained elsewhere; build() then only assigns rows.
         """
 
-    def build(self, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, *, codes: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, scales: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, offsets: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, loader: Callable | None = None, count: int | None = None, tier_path: str | os.PathLike | None = None, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None) -> None:
+    def build(self, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, *, codes: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, scales: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, offsets: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, loader: Callable | None = None, count: int | None = None, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None) -> None:
         """
         Replaces the content with rows (float32, rows x dimensions), an SQ8 store (codes= int8 rows x dimensions,
         e.g. a numpy memmap, with float32 scales= and offsets= per dimension: vector = codes * scales + offsets,
         decoded a chunk at a time) or loader=(ids -> float32 rows) with count=; all three build the same index.
-        The first training (here or in train_lists) also trains the codec. tier_path writes an external tier for
-        attach_tier(path) in the same pass; building detaches the current tier and exact rows. ids (uint64, one per
+        The first training (here or in train_lists) also trains the codec. With refine_path,
+        the refine rows are written there; a later build writes a new file next to it, as a saved index may need the
+        old one. Building detaches attached refine and exact rows. ids (uint64, one per
         row) name the rows in search results; by default they are the row numbers.
         """
 
     def search(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int = 10, *, nprobe: int, candidates: int | None = None, pruning: TieredQPruning | None = None, routing: str = 'auto', super_probes: int = 0, allowlist: object | None = None) -> tuple:
         """
-        candidates (>= k): rows a split code's prefix scan passes to rescoring; None is automatic, for an external
-        tier 40 or 2k beyond k = 20.
+        candidates (>= k): rows a split code's prefix scan passes to rescoring; None is automatic, 40 or 2k beyond
+        k = 20 with refine rows outside the index.
         (scores, ids) of the best min(k, len(index)) rows, or min(k, allowed ids) with an allowlist: uint64 ids or a
         prepare_filter() result. An unknown id raises KeyError, an empty list ValueError. Scans the nearest nprobe
         lists, and more for queries whose lists hold too few rows, so every slot is filled.
@@ -409,18 +412,15 @@ class TieredQIVFIndex:
     def save(self, path: str | os.PathLike) -> None: ...
 
     @staticmethod
-    def load(path: str | os.PathLike, *, tier_path: str | os.PathLike | None = None) -> TieredQIVFIndex:
+    def load(path: str | os.PathLike, *, refine_path: str | os.PathLike | None = None) -> TieredQIVFIndex:
         """
-        An external tier that was attached from a file is attached again: tier_path, or else a file of its name
-        next to path or where it was. Without such a file the index loads without its tier; a file written for
+        Refine rows that were attached from a file are attached again: refine_path, or else a file of its name
+        next to path or where it was. Without such a file the index loads without them; a file written for
         another index or build raises RuntimeError.
         """
 
     @property
-    def tier(self) -> str: ...
-
-    @property
-    def prefix_bits(self) -> int:
+    def scan_bits(self) -> int:
         """Code bits the scan reads."""
 
     @property
@@ -428,58 +428,58 @@ class TieredQIVFIndex:
         """Widest code of one coordinate, prefix plus suffix."""
 
     @property
-    def tier_rows(self) -> str: ...
+    def refine_rows(self) -> str: ...
 
     @property
-    def tier_bytes_per_vector(self) -> int: ...
+    def refine_bytes_per_vector(self) -> int: ...
 
     @property
-    def tier_path(self) -> str | None:
+    def refine_path(self) -> str | None:
         """
-        File of the attached tier, or the one load() did not find; None for tiers in RAM.
+        File of the attached refine rows, or the one load() did not find; None for rows in RAM.
         """
 
     @property
-    def has_tier(self) -> bool: ...
+    def has_refine_rows(self) -> bool: ...
 
-    def encode_tier(self, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], first: int = 0) -> NDArray[numpy.uint8]:
+    def encode_refine(self, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], first: int = 0) -> NDArray[numpy.uint8]:
         """
-        Tier rows (uint8, rows x tier_bytes_per_vector) of the vectors with ids first.., as given to build();
+        Refine rows (uint8, rows x refine_bytes_per_vector) of the vectors with ids first.., as given to build();
         encode a large set in chunks.
         """
 
-    def write_tier(self, path: str | os.PathLike, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, *, codes: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, scales: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, offsets: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, loader: Callable | None = None) -> None:
+    def write_refine(self, path: str | os.PathLike, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, *, codes: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, scales: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, offsets: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, loader: Callable | None = None) -> None:
         """
         Encodes every vector given to build() (the same rows, SQ8 store or loader) into a row file for
-        attach_tier(path), a chunk at a time.
+        attach_refine(path), a chunk at a time.
         """
 
     @overload
-    def attach_tier(self, rows: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu', writable=False)], order: str = 'input') -> None:
+    def attach_refine(self, rows: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu', writable=False)], order: str = 'input') -> None:
         """
-        Copies tier rows into RAM. Use 'input' for encode_tier() output or 'stored' for IVF document order.
+        Copies refine rows into RAM. Use 'input' for encode_refine() output or 'stored' for IVF document order.
         """
 
     @overload
-    def attach_tier(self, path: str | os.PathLike, *, reads: str = 'cached', queue_depth: int | None = None, order: str = 'stored') -> None:
+    def attach_refine(self, path: str | os.PathLike, *, reads: str = 'cached', queue_depth: int | None = None, order: str = 'stored') -> None:
         """
-        Use 'stored' for write_tier() files or 'input' for files in input ID order. reads 'direct' bypasses the page cache; queue_depth > 1 keeps
+        Use 'stored' for write_refine() files or 'input' for files in input ID order. reads 'direct' bypasses the page cache; queue_depth > 1 keeps
         that many reads in flight per query (io_uring builds), which SSDs need for throughput (default: 32 for
-        direct reads, 1 for cached ones). A tier file written for another index, build or order raises RuntimeError.
+        direct reads, 1 for cached ones). A file written for another index, build or order raises RuntimeError.
         """
 
     @overload
     def attach_exact(self, codes: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)], scales: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)], offsets: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)], *, finals: int) -> None:
         """
         Final exact stage from an SQ8 store in RAM (int8 codes, rows x dimensions, in id order; vector =
-        codes * scales + offsets): each search rescores the tier's best max(k, finals) candidates exactly.
+        codes * scales + offsets): each search rescores the best max(k, finals) refined candidates exactly.
         """
 
     @overload
     def attach_exact(self, path: str | os.PathLike, scales: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)], offsets: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)], *, finals: int, reads: str = 'cached', queue_depth: int = 1) -> None:
         """
         Final exact stage from a write_sq8_rows() file, e.g. on SSD with reads='direct' and queue_depth=32, so
-        only the IVF and the tier stay in RAM.
+        only the IVF and the refine rows stay in RAM.
         """
 
     def detach_exact(self) -> None: ...
@@ -498,19 +498,19 @@ class TieredQIVFIndex:
 
     def candidates(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int, *, nprobe: int, pruning: TieredQPruning | None = None) -> NDArray[numpy.uint32]:
         """
-        First step of a search over an external tier: the ids of the IVF's top k by prefix score (padded with
-        2**32 - 1), whose tier rows rescore() takes.
+        First step of a search over refine rows the caller stores: the ids of the IVF's top k by prefix score (padded with
+        2**32 - 1), whose refine rows rescore() takes.
         """
 
-    def rescore(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], ids: Annotated[NDArray[numpy.uint32], dict(order='C', device='cpu', writable=False)], tier_rows: Annotated[NDArray[numpy.uint8], dict(order='C', device='cpu', writable=False)], k: int = 10) -> tuple:
+    def rescore(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], ids: Annotated[NDArray[numpy.uint32], dict(order='C', device='cpu', writable=False)], refine_rows: Annotated[NDArray[numpy.uint8], dict(order='C', device='cpu', writable=False)], k: int = 10) -> tuple:
         """
-        Second step: rescores candidates() ids with their tier rows (one encode_tier() row per id; rows of
-        padded ids are ignored). Needs no attached tier.
+        Second step: rescores candidates() ids with their refine rows (one encode_refine() row per id; rows of
+        padded ids are ignored). Needs no attached refine rows.
         """
 
     def serialize(self) -> bytes:
         """
-        The index as save() stores it; an external tier is attached separately after deserializing.
+        The index as save() stores it; refine rows outside the index are attached separately after deserializing.
         """
 
     @staticmethod
@@ -550,14 +550,14 @@ class TieredQIVFIndex:
     def add(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)]) -> None:
         """
         Adds float32 rows under the ids after the largest one ever used. The first rows train and build the index.
-        Rows added later are encoded with that codec and those lists; an external tier keeps their bytes in RAM.
+        Rows added later are encoded with that codec and those lists; with a refine_path their refine rows stay in RAM until compact().
         """
 
-    def compact(self, tier_path: str | os.PathLike | None = None) -> None:
+    def compact(self, refine_path: str | os.PathLike | None = None) -> None:
         """
         Drops deleted rows and packs added ones into their lists, for the RAM and speed of a fresh build. Ids and
-        scores stay. An external tier moves into RAM, or with tier_path to that file, which is then attached.
-        A saved index still needs its old tier file: compact to a new one, save, then delete the old file.
+        scores stay. A refine file is replaced by a new one, refine_path or a numbered file next to it, and attached. The
+        old file stays, as a saved index needs it: save() the index, then delete it.
         """
 
 class TieredQFilter:

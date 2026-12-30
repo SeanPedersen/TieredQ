@@ -39,17 +39,20 @@ void bind_ivf(nb::module_& module) {
       .def("__init__", [](PythonIVFIndex* self, uint32_t dimensions, uint32_t code_bits, std::optional<uint32_t> lists,
                           const std::string& metric, std::optional<bool> fine_tiers, uint32_t max_scan_bits,
                           std::optional<tq::TieredQCoarseTraining> coarse_training, nb::handle router, uint64_t seed,
-                          uint32_t scale_search_stride, uint32_t manifolds, std::optional<uint32_t> prefix_bits,
-                          const std::string& tier, const std::string& tier_rows, uint32_t max_tier_bits) {
-        if (tier != "inline" && tier != "external") throw std::invalid_argument("tier must be 'inline' or 'external'");
-        const TierChoice choice{tier == "external", prefix_bits.value_or(0), parse_tier_rows(tier_rows), max_tier_bits};
+                          uint32_t scale_search_stride, uint32_t manifolds, std::optional<uint32_t> scan_bits,
+                          const std::optional<std::filesystem::path>& refine_path, bool store_refine,
+                          const std::string& refine_rows, uint32_t max_tier_bits) {
+        if (refine_path && !store_refine) throw std::invalid_argument("refine_path needs store_refine=True");
+        TierChoice choice{refine_path || !store_refine, scan_bits.value_or(0), parse_tier_rows(refine_rows), max_tier_bits};
+        if (refine_path) choice.path = refine_path->string();
         new (self) PythonIVFIndex(dimensions, code_bits, lists, metric, fine_tiers.value_or(choice.external),
                                   max_scan_bits, coarse_training, parse_router(router), seed, scale_search_stride,
                                   manifolds, choice);
       }, "dimensions"_a, "code_bits"_a, nb::kw_only(), "lists"_a = nb::none(), "metric"_a = "ip", "fine_tiers"_a = nb::none(),
            "max_scan_bits"_a = 0, "coarse_training"_a = nb::none(),
            "router"_a = nb::none(), "seed"_a = training_seed, "scale_search_stride"_a = 1, "manifolds"_a = 0,
-           "prefix_bits"_a = nb::none(), "tier"_a = "inline", "tier_rows"_a = "suffix", "max_tier_bits"_a = 12,
+           "scan_bits"_a = nb::none(), "refine_path"_a = nb::none(), "store_refine"_a = true,
+           "refine_rows"_a = "suffix", "max_tier_bits"_a = 12,
            "lists None (default) picks the count from the first build's rows (2K at 1M rows, 64K at 8.84M; one\n"
            "list per codec centroid below about 143K rows); lists 0 makes one list per codec centroid at no extra\n"
            "storage; otherwise a coarse quantizer with that many lists is trained, by default as TieredQCoarseTraining.automatic(lists) (fast from 8,192 lists),\n"
@@ -57,15 +60,17 @@ void bind_ivf(nb::module_& module) {
            "router (True, False or a TieredQRouterConfig) override them. metric is 'ip', 'cosine' or 'l2' (scores\n"
            "are -squared distances). Tiers wider than 4 bits per coordinate automatically split into a nibble\n"
            "prefix of up to 4 bits and a fine suffix for exact second-pass candidate rescoring. fine_tiers\n"
-           "trains codes up to max_tier_bits (12) wide (None: only for external tiers). max_scan_bits caps scan width (0: automatic).\n"
+           "trains codes up to max_tier_bits (12) wide (None: only when the refine rows are kept outside the index). max_scan_bits caps scan width (0: automatic).\n"
            "train_lists, set_lists and set_coarse_training before the first build need an explicit lists. seed\n"
            "seeds the list sample and training (the partition alone moves recall@10 by up to 0.0045 at 8.84M).\n"
            "scale_search_stride > 1 is a fast build: each row's scale search reads every stride-th rank of each tier\n"
            "(4: 1.7x faster encode-heavy builds for about -0.15 to -0.4 pt recall@10; not saved with the index). See TieredQIndex.\n"
-           "prefix_bits scans about that many leading bits of each code and rescores search()'s candidates with all of\n"
-           "them (None: automatic). tier 'external' keeps only that prefix (None: 1 bit per dimension) in RAM; the rest\n"
-           "is a tier of rows that build(tier_path=), write_tier() or encode_tier() produce and attach_tier() serves\n"
-           "from RAM or SSD. tier_rows 'suffix' stores the bits past the prefix, 'prefix_and_suffix' whole codes.")
+           "Searches scan about scan_bits leading bits of each code and refine the best candidates with the rest (None:\n"
+           "automatic, a good choice in RAM). refine_path keeps that rest in a file, e.g. on SSD, and only the scanned\n"
+           "bits (None: 1 per dimension) in RAM: build() and the first add() write and attach it. store_refine=False\n"
+           "leaves it to the caller: encode_refine() or write_refine(), then attach_refine(), or candidates() and\n"
+           "rescore() with rows from a database. refine_rows 'suffix' holds the bits past the scanned ones there,\n"
+           "'prefix_and_suffix' whole codes.")
       .def("__len__", &PythonIVFIndex::size, nb::call_guard<nb::gil_scoped_release>())
       .def_prop_ro("dimensions", &PythonIVFIndex::dimensions)
       .def_prop_ro("code_bits", &PythonIVFIndex::code_bits, nb::call_guard<nb::gil_scoped_release>())
@@ -84,18 +89,19 @@ void bind_ivf(nb::module_& module) {
            nb::call_guard<nb::gil_scoped_release>())
       .def("build", [](PythonIVFIndex& self, OptionalMatrix rows, OptionalCodes codes, OptionalVector scales,
                        OptionalVector offsets, OptionalLoader loader, OptionalCount count,
-                       std::optional<std::filesystem::path> tier_path, std::optional<IdVector> ids) {
+                       std::optional<IdVector> ids) {
         const auto input = row_input(rows, codes, scales, offsets, loader, count, self.dimensions());
         nb::gil_scoped_release release;
-        self.build(input, tier_path ? tier_path->string() : std::string(), ids);
+        self.build(input, ids);
       }, "rows"_a.noconvert() = nb::none(), nb::kw_only(), "codes"_a.noconvert() = nb::none(),
          "scales"_a.noconvert() = nb::none(), "offsets"_a.noconvert() = nb::none(), "loader"_a = nb::none(),
-         "count"_a = nb::none(), "tier_path"_a = nb::none(), "ids"_a = nb::none(),
+         "count"_a = nb::none(), "ids"_a = nb::none(),
          "Replaces the content with rows (float32, rows x dimensions), an SQ8 store (codes= int8 rows x dimensions,\n"
          "e.g. a numpy memmap, with float32 scales= and offsets= per dimension: vector = codes * scales + offsets,\n"
          "decoded a chunk at a time) or loader=(ids -> float32 rows) with count=; all three build the same index.\n"
-         "The first training (here or in train_lists) also trains the codec. tier_path writes an external tier for\n"
-         "attach_tier(path) in the same pass; building detaches the current tier and exact rows. ids (uint64, one per\n"
+         "The first training (here or in train_lists) also trains the codec. With refine_path,\n"
+         "the refine rows are written there; a later build writes a new file next to it, as a saved index may need the\n"
+         "old one. Building detaches attached refine and exact rows. ids (uint64, one per\n"
          "row) name the rows in search results; by default they are the row numbers.")
       .def("search", [](const PythonIVFIndex& self, FloatArray queries, size_t k, size_t nprobe,
                         std::optional<size_t> candidates, Pruning pruning, const std::string& routing,
@@ -114,8 +120,8 @@ void bind_ivf(nb::module_& module) {
       }, "queries"_a.noconvert(), "k"_a = 10, nb::kw_only(), "nprobe"_a, "candidates"_a = nb::none(),
          "pruning"_a = nb::none(), "routing"_a = "auto", "super_probes"_a = 0,
          "allowlist"_a = nb::none(),
-         "candidates (>= k): rows a split code's prefix scan passes to rescoring; None is automatic, for an external\n"
-         "tier 40 or 2k beyond k = 20.\n"
+         "candidates (>= k): rows a split code's prefix scan passes to rescoring; None is automatic, 40 or 2k beyond\n"
+         "k = 20 with refine rows outside the index.\n"
          "(scores, ids) of the best min(k, len(index)) rows, or min(k, allowed ids) with an allowlist: uint64 ids or a\n"
          "prepare_filter() result. An unknown id raises KeyError, an empty list ValueError. Scans the nearest nprobe\n"
          "lists, and more for queries whose lists hold too few rows, so every slot is filled.\n"
@@ -183,9 +189,9 @@ void bind_ivf(nb::module_& module) {
         return owned_array(std::move(lists), {rows});
       }, "The list of every input row, in row order.")
       .def("save", &PythonIVFIndex::save, "path"_a, nb::call_guard<nb::gil_scoped_release>())
-      .def_static("load", &PythonIVFIndex::load, "path"_a, nb::kw_only(), "tier_path"_a = nb::none(),
-                  "An external tier that was attached from a file is attached again: tier_path, or else a file of its name\n"
-                  "next to path or where it was. Without such a file the index loads without its tier; a file written for\n"
+      .def_static("load", &PythonIVFIndex::load, "path"_a, nb::kw_only(), "refine_path"_a = nb::none(),
+                  "Refine rows that were attached from a file are attached again: refine_path, or else a file of its name\n"
+                  "next to path or where it was. Without such a file the index loads without them; a file written for\n"
                   "another index or build raises RuntimeError.",
                   nb::call_guard<nb::gil_scoped_release>());
   bind_ivf_tier(index);

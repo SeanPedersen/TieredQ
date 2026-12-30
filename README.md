@@ -54,7 +54,7 @@ uv add tieredq
 | --- | --- | --- | --- |
 | `IVFGraphIndex(final="sq8")` | Highest in-RAM QPS (`graph_k=0` for faster builds) | ~1.2–1.3× | ~57–78k QPS, 0.06–0.07 ms 1T on 760k × 768 |
 | `IVFGraphIndex(final="tieredq")` | High-QPS in-RAM search at **1.6–4× less RAM** than SQ8/FP16 | ~0.55–0.8× | ~39–53k QPS, 0.12–0.14 ms 1T on 760k × 768 |
-| `TieredQIVFIndex(tier="external")` | **Lowest RAM** (1-bit prefix IVF in RAM + 4/8-bit suffix tier on NVMe SSD) | ~0.16× in RAM *(w/ SSD)* | 3–11k QPS (in-RAM tier) / 1–3 ms (NVMe) |
+| `TieredQIVFIndex(refine_path=...)` | **Lowest RAM** (1-bit scan codes in RAM + the rest of 4/8-bit codes on NVMe SSD) | ~0.16× in RAM *(w/ SSD)* | 3–11k QPS (file cached in RAM) / 1–3 ms (NVMe) |
 | `TieredQIVFIndex` | Simple pure-IVF compressed scan (no graph overhead, optional 2-level router) | ~0.3–0.4× | 1–6k QPS |
 | `TieredQIndex` | Exhaustive flat scan / small datasets / codec-only use | Compressed rows | Exact over quantized codes |
 
@@ -70,8 +70,8 @@ Recall@10 uses all 1,000 queries and the supplied exact neighbors. Batch QPS is 
 | `IVFGraph` (`tq-4b-cos`, `eff=1.0 / 2.0`) | 450 MiB | 620 | 29.7s | 97.10% / 98.11% | 48.2k / 39.4k | 0.12 / 0.14 ms |
 | `IVFGraph` (`tq-3b-cos`, `eff=2.0`) | 380 MiB | 524 | 29.5s | 97.28% | 41.0k | 0.14 ms |
 | `IVFGraph` (`tq-2b-cos`, `eff=1.0`) | 308 MiB | 425 | 28.5s | 94.32% | 52.6k | 0.12 ms |
-| `TieredQIVF` external tier (`1b→4b-cos`, `np=32`) | 295 MiB *(83 MiB w/ SSD)* | 406 | 43.5s | 98.40% | 5.4k | 0.93 ms |
-| `TieredQIVF` external tier (`1b→8b-cos`, `np=32`) | 573 MiB *(83 MiB w/ SSD)* | 790 | 57.3s | 99.39% | 5.6k | 0.84 ms |
+| `TieredQIVF` `refine_path` (`1b→4b-cos`, `np=32`) | 295 MiB *(83 MiB w/ SSD)* | 406 | 43.5s | 98.40% | 5.4k | 0.93 ms |
+| `TieredQIVF` `refine_path` (`1b→8b-cos`, `np=32`) | 573 MiB *(83 MiB w/ SSD)* | 790 | 57.3s | 99.39% | 5.6k | 0.84 ms |
 | `TieredQIVF` (`3b-cos`, `np=64`) | 222 MiB | 305 | 27.2s | 96.08% | 1.4k | 2.32 ms |
 | [FAISS](https://github.com/facebookresearch/faiss) `IVF1024,PQ96x4fs,Refine(SQ8)` (`np=32,kf=32` / `np=64,kf=64`) | 602 MiB | 829 | 33.0s | 97.8% / 98.7% | 12.7k / 7.9k | 0.40 / 0.62 ms |
 | [PiPNN](https://github.com/ParAlg/PiPNN) (UINT8, `(degree, beam)=(48, 32) / (24, 48)`) | 753 MiB | 1,038 | 110.2s | 97.15% / 97.55% | 25.3k / 21.8k | 0.19 / 0.24 ms |
@@ -79,7 +79,7 @@ Recall@10 uses all 1,000 queries and the supplied exact neighbors. Batch QPS is 
 | [ScaNN](https://github.com/google-research/google-research/tree/master/scann) (autopilot, BF16 rerank, `leaves=32 / 48`) | 1,418 MiB | 1,955 | 560.1s | 97.13% / 98.02% | 10.8k / 9.3k | 0.77 / 0.86 ms |
 | [ScaNN](https://github.com/google-research/google-research/tree/master/scann) (tuned AH + BF16 rerank, `leaves=16 / 24`) | 1,263 MiB | 1,740 | 56.9s | 97.23% / 98.13% | 15.9k / 10.4k | 0.42 / 0.54 ms |
 
-The `IVFGraph` SQ8 and TieredQ rows (with a graph) and the `TieredQIVF` external tier rows were re-measured on 2026-12-29 (best batch of five runs, median single-query latency). Their `IVFGraph` single-query latencies were measured again later that day through the C++ API after faster query preparation, as the median of three runs pinned to one core. The other rows and the ratios below are from the 2026-12-15 session.
+The `IVFGraph` SQ8 and TieredQ rows (with a graph) and the `TieredQIVF` `refine_path` rows were re-measured on 2026-12-29 (best batch of five runs, median single-query latency). Their `IVFGraph` single-query latencies were measured again later that day through the C++ API after faster query preparation, as the median of three runs pinned to one core. The other rows and the ratios below are from the 2026-12-15 session.
 
 At ~97.1% recall in that session, `IVFGraph` SQ8 delivered **2.3×** PiPNN UINT8's batch QPS, **3.6×** tuned ScaNN's batch QPS, and lower single-query latency (**0.14 ms** vs PiPNN's **0.19 ms**), with an **18.1s** build (**6.1×** faster than PiPNN, **3.1×** faster than tuned ScaNN). With `graph_k=0`, build drops to **12.5s** at **37.6k QPS** (`0.16 ms` 1T, 97.54% recall, **670 MiB**).
 
@@ -155,17 +155,17 @@ scores, ids = ivf.search(queries, k=10, nprobe=32, pruning=TieredQPruning(confid
 ivf.save("ivf.tq")
 ```
 
-`prefix_bits=` splits each code: the scan reads that prefix and rescores the best `candidates=` rows with the whole code.
+Codes wider than about 2 bits per dimension are split: the scan reads their leading bits and the best `candidates=` rows are refined with the rest. The split is automatic; `scan_bits=` sets it.
 
-**Lowest RAM:** `tier="external"` keeps only the prefix (1 bit per dimension by default) in RAM. The remaining bits form a tier read from NVMe SSD (`io_uring` direct reads on Linux) or RAM, which rescores the best `max(40, 2k)` candidates. Builds accept float32 arrays, memory-mapped SQ8 stores (`codes=`, `scales=`, `offsets=`), or a chunk `loader=`.
+**Lowest RAM:** `refine_path=` keeps only the scanned bits (`scan_bits=`, 1 per dimension by default) in RAM. The rest is a file on NVMe SSD (`io_uring` direct reads on Linux), which refines the best `max(40, 2k)` candidates. Builds accept float32 arrays, memory-mapped SQ8 stores (`codes=`, `scales=`, `offsets=`), or a chunk `loader=`.
 
 ```python
-index = TieredQIVFIndex(dimensions=d, code_bits=8 * d, metric="cosine", tier="external")
-index.build(vectors, tier_path="/nvme/tier.rows")      # or build(vectors), then write_tier(path, vectors)
-index.attach_tier("/nvme/tier.rows", reads="direct")   # 32 concurrent reads; in RAM: attach_tier(encode_tier(vectors))
+index = TieredQIVFIndex(dimensions=d, code_bits=8 * d, metric="cosine", refine_path="/nvme/refine.rows")
+index.build(vectors)                                      # writes and attaches the file
+index.attach_refine("/nvme/refine.rows", reads="direct")  # optional: 32 concurrent reads that bypass the page cache
 scores, ids = index.search(queries, k=10, nprobe=64)
 
-index.save("ivf.tq")                                   # load() attaches the tier again; or load(path, tier_path=...)
+index.save("ivf.tq")                                      # load() attaches the file again; or load(path, refine_path=...)
 ```
 
 Rows have `uint64` ids and can change after the build:
@@ -177,9 +177,9 @@ ivf.remove(ids)                      # one id -> bool, an array -> number remove
 scores, ids = ivf.search(queries, k=10, nprobe=64, allowlist=allowed_ids)  # or ivf.prepare_filter(allowed_ids)
 ```
 
-The first `add` trains and builds the index; later rows use that codec and those lists. Searches return `min(k, len(index))` results per query (or `min(k, allowed ids)`), and `save` keeps ids, deletions and added rows. `compact()` drops deleted rows and packs added ones into their lists, which restores the RAM and speed of a fresh build. An external tier keeps the bytes of added rows in RAM until `compact(tier_path=)` writes and attaches a new file. A saved index still needs its old tier file, so compact to a new path, save the index, then delete the old file. Attaching a tier that was written for another index or build raises an error.
+The first `add` trains and builds the index; later rows use that codec and those lists. Searches return `min(k, len(index))` results per query (or `min(k, allowed ids)`), and `save` keeps ids, deletions and added rows. `compact()` drops deleted rows and packs added ones into their lists, which restores the RAM and speed of a fresh build. With `refine_path`, the refine rows of added vectors stay in RAM until `compact()` writes and attaches a new file next to the old one (`refine.1.rows`). A saved index still needs the old file: `save()` the index, then delete it. Attaching a file that was written for another index or build raises an error.
 
-Optional exact final stage: `index.attach_exact(sq8_codes_or_path, scales, offsets, finals=16)`. For external stores (databases/object storage), call `ids = index.candidates(queries, 50, nprobe=64)` and `index.rescore(queries, ids, fetched_rows, k=10)`. Files saved by the former `TieredQNestedIVFIndex` must be rebuilt.
+Optional exact final stage: `index.attach_exact(sq8_codes_or_path, scales, offsets, finals=16)`. To keep the refine rows in your own store (database, object storage), create the index with `store_refine=False`, store `encode_refine(vectors)`, and call `ids = index.candidates(queries, 50, nprobe=64)` and `index.rescore(queries, ids, fetched_rows, k=10)`. Files saved by the former `TieredQNestedIVFIndex` must be rebuilt.
 
 ### `TieredQIndex` (Flat Codec & Exhaustive Scan)
 

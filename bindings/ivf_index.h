@@ -17,14 +17,33 @@
 namespace tieredq_python {
 using Pruning = std::optional<tq::TieredQPruning>;
 
-// How codes are split and where their fine rows live (prefix_bits 0: automatic).
+// How codes are split and where their refine rows live (prefix_bits 0: automatic).
+// path: file the index writes them to; empty for refine rows the caller stores.
 struct TierChoice {
   bool external = false;
   uint32_t prefix_bits = 0;
   tq::TieredQTierRows rows = tq::TieredQTierRows::suffix;
   uint32_t max_tier_bits = tq::TieredQConfig{}.max_tier_bits;
   uint32_t max_scan_bits = 0;
+  std::string path = {};
 };
+
+// path with the next number that names no file: refine.rows, refine.1.rows, refine.2.rows.
+inline std::string next_free_path(const std::filesystem::path& path) {
+  std::filesystem::path stem = path.stem();
+  size_t number = 0;
+  const std::string suffix = stem.extension().string();
+  constexpr size_t longest_number = 9;
+  if (suffix.size() > 1 && suffix.size() <= longest_number + 1 &&
+      suffix.find_first_not_of("0123456789", 1) == std::string::npos) {
+    number = std::stoul(suffix.substr(1));
+    stem = stem.stem();
+  }
+  std::filesystem::path next;
+  do next = path.parent_path() / (stem.string() + "." + std::to_string(++number) + path.extension().string());
+  while (std::filesystem::exists(next));
+  return next.string();
+}
 
 class PythonIVFIndex {
  public:
@@ -100,13 +119,13 @@ class PythonIVFIndex {
     if (index_) index_->set_lists(given_lists_.data());
   }
   // ids (optional) name the rows; checked before the content is replaced.
-  void build(const RowInput& rows, const std::string& tier_path, const std::optional<IdVector>& ids) {
+  void build(const RowInput& rows, const std::optional<IdVector>& ids) {
     if (ids && ids->shape(0) != rows.count) throw std::invalid_argument("ids need one value per row");
     if (ids) tq::tieredq_detail::LiveRows{}.check_new(ids->data(), rows.count);
-    if (!tier_path.empty() && !tier_.external) throw std::invalid_argument("tier_path needs tier='external'");
     std::unique_lock lock(mutex_);
     ensure_codec(rows);
-    index_->build(rows.loader, rows.count, tier_path);
+    index_->build(rows.loader, rows.count, new_refine_file());
+    refine_file_written_ = true;
     if (ids) index_->set_ids(ids->data(), rows.count);
   }
   // The first rows train and build the index, as build() does. ids are checked before anything changes.
@@ -117,7 +136,9 @@ class PythonIVFIndex {
     std::unique_lock lock(mutex_);
     if (ids && !index_) tq::tieredq_detail::LiveRows{}.check_new(ids->data(), rows.shape(0));
     ensure_codec(float_rows(rows, config_.dimensions));
-    index_->add(rows.data(), rows.shape(0), ids ? ids->data() : nullptr);
+    const bool builds = !index_->size();
+    index_->add(rows.data(), rows.shape(0), ids ? ids->data() : nullptr, builds ? new_refine_file() : std::string());
+    refine_file_written_ |= builds;
   }
   IdResult search(FloatArray queries, size_t k, size_t nprobe, tq::TieredQIVFSearch options,
                   const AllowList& allowed) const {
@@ -202,17 +223,32 @@ class PythonIVFIndex {
     trained();
     action(*index_);
   }
+  // Without a path, an attached file is replaced by a new one next to it, and refine rows in RAM stay there.
+  void compact(const std::optional<std::filesystem::path>& refine_path) {
+    change([&](tq::TieredQIVFIndex& index) {
+      if (refine_path) return index.compact(refine_path->string());
+      index.compact(index.tier_path().empty() ? std::string() : next_free_path(index.tier_path()));
+    });
+  }
   static std::unique_ptr<PythonIVFIndex> load(const std::filesystem::path& path,
-                                              const std::optional<std::filesystem::path>& tier_path) {
+                                              const std::optional<std::filesystem::path>& refine_path) {
     return std::unique_ptr<PythonIVFIndex>(new PythonIVFIndex(
-        tq::TieredQIVFIndex::load(path.string(), tier_path ? tier_path->string() : std::string())));
+        tq::TieredQIVFIndex::load(path.string(), refine_path ? refine_path->string() : std::string())));
   }
 
  private:
   explicit PythonIVFIndex(tq::TieredQIVFIndex index)
       : config_(index.codec().config()), lists_(uint32_t(index.lists())) {
     tier_.external = index.has_external_tier();
+    tier_.path = index.tier_path();
+    refine_file_written_ = true;
     index_.emplace(std::move(index));
+  }
+  // Where the next build writes the refine rows. Only the first one uses the given path: a saved index may still need the
+  // file of an earlier build.
+  std::string new_refine_file() const {
+    if (tier_.path.empty() || !refine_file_written_) return tier_.path;
+    return next_free_path(index_ && !index_->tier_path().empty() ? index_->tier_path() : tier_.path);
   }
   // The requested lists, which list-specific calls before the first build need to be explicit.
   uint32_t require_lists(const char* call) const {
@@ -248,6 +284,7 @@ class PythonIVFIndex {
   std::optional<tq::TieredQCoarseTraining> training_;
   RouterChoice router_;
   TierChoice tier_;
+  bool refine_file_written_ = false;
   std::vector<float> given_lists_;
   std::optional<tq::TieredQIVFIndex> index_;
   uint64_t seed_ = training_seed;  // list sample and training

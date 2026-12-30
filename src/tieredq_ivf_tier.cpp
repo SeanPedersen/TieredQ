@@ -64,7 +64,7 @@ std::shared_ptr<const TieredQIVFIndex::Locations> TieredQIVFIndex::ensure_locati
 }
 
 void TieredQIVFIndex::require_external() const {
-  if (!external_fine_) bad("the index keeps its codes inline; build it with_external_tier()");
+  if (!external_fine_) bad("the index keeps its refine rows inline: it was not built for external ones");
 }
 
 void TieredQIVFIndex::detach_tiers() {
@@ -102,10 +102,10 @@ std::vector<uint8_t> TieredQIVFIndex::reorder_tier_to_stored(const uint8_t* inpu
 void TieredQIVFIndex::attach_tier(std::shared_ptr<const TieredQRowSource> tier,TieredQTierOrder order) {
   if (order!=TieredQTierOrder::stored && order!=TieredQTierOrder::input) bad("invalid tier order");
   if (!tier) bad("null tier source");
-  if (tier->row_bytes()!=tier_bytes_per_vector()) bad("tier row size does not match the index");
-  if (tier->rows()!=built_rows()) bad("tier row count does not match the index");
+  if (tier->row_bytes()!=tier_bytes_per_vector()) bad("refine row size does not match the index");
+  if (tier->rows()!=built_rows()) bad("refine row count does not match the index");
   if (tier->fingerprint() && tier->fingerprint()!=tier_fingerprint(order))
-    bad("the tier was written for another index, another build of it, or another row order");
+    bad("the refine rows were written for another index, another build of it, or another row order");
   const auto* file=dynamic_cast<const TieredQFileRows*>(tier.get());
   tier_file_=file ? TierFile{std::filesystem::absolute(file->path()).string(),uint32_t(file->reads()),uint32_t(file->queue_depth())}
                   : TierFile{};
@@ -139,6 +139,10 @@ uint64_t TieredQIVFIndex::tier_fingerprint(TieredQTierOrder order) const {
   return hash ? hash : 1;
 }
 
+void TieredQIVFIndex::attach_written_tier(const std::string& path,const TierFile& read_as) {
+  attach_tier(std::make_shared<TieredQFileRows>(path,TieredQFileReads(read_as.reads),read_as.queue_depth));
+}
+
 void TieredQIVFIndex::attach_saved_tier(const std::string& index_path,const std::string& tier_path) {
   const TierFile saved=tier_file_;
   const auto attach=[&](const std::string& path) {
@@ -155,7 +159,7 @@ void TieredQIVFIndex::attach_saved_tier(const std::string& index_path,const std:
     try { attach(path); return; }
     catch (const std::exception& error) { mismatch=path+": "+error.what(); }
   }
-  if (!mismatch.empty()) bad("cannot attach the saved tier "+mismatch);
+  if (!mismatch.empty()) bad("cannot attach the saved refine rows "+mismatch);
 }
 
 const uint8_t* TieredQIVFIndex::read_tier(const ExternalCandidate* pool,const uint32_t* ids,size_t found) const {
@@ -283,7 +287,7 @@ void TieredQIVFIndex::attach_exact(std::shared_ptr<const TieredQExactRows> exact
 
 void TieredQIVFIndex::search_tier(const float* queries,size_t rows,size_t k,size_t nprobe,float* scores,uint32_t* ids,
     TieredQPruning pruning,TieredQRouting routing,size_t candidates,const RowFilter* filter) const {
-  if (!tier_) bad(tier_file_.path.empty() ? "no tier rows attached" : "no tier rows attached; the saved tier file is missing: "+tier_file_.path);
+  if (!tier_) bad(tier_file_.path.empty() ? "no refine rows attached" : "no refine rows attached; their saved file is missing: "+tier_file_.path);
   if (!candidates) candidates=tier_candidates(k);
   if (candidates<k) bad("rescoring needs at least k candidates");
   if (!rows || !k || !size()) return;

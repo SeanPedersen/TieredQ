@@ -732,7 +732,8 @@ class TieredQIVFIndex {
   // are not held as one float array (e.g. decoded from a compact store). Called from the building thread only.
   using RowLoader = std::function<void(const uint32_t* ids, size_t count, float* out)>;
   // The same build pulling rows through a loader, a bounded chunk at a time; equals build() on the loaded rows.
-  // tier_path (external tiers) also writes the tier in stored order. Building detaches the tier and the exact rows.
+  // tier_path (external tiers) also writes the tier to that file and attaches it, read as the tier file attached before.
+  // Building detaches any other tier and the exact rows.
   void build(const RowLoader& rows, size_t count, const std::string& tier_path = {});
   // Coarse indexes only: builds the two-level router over the current lists (now when built, otherwise at the next
   // build) and rebuilds it after every later build(), set_lists() or train_lists() and build. Loaded indexes keep theirs.
@@ -772,8 +773,9 @@ class TieredQIVFIndex {
   void set_ids(const uint64_t* ids, size_t count);
   // Encodes count rows with the trained codec and adds them to their nearest lists; an empty index is built from them.
   // ids null: the ids after the largest one ever used. Throws std::invalid_argument, adding nothing, for ids that are
-  // in the index or repeated. An external tier's bytes of added rows stay in RAM.
-  void add(const float* rows, size_t count, const uint64_t* ids = nullptr);
+  // in the index or repeated. An external tier's bytes of added rows stay in RAM; rows an empty index is built from go
+  // to tier_path when given.
+  void add(const float* rows, size_t count, const uint64_t* ids = nullptr, const std::string& tier_path = {});
   // Drops deleted rows and packs added ones into their lists: the RAM and speed of a fresh build with this codec and
   // these lists. Remaining rows keep their ids and scores; row numbers change. Holds a second copy of the codes while
   // it runs. An attached external tier moves into RAM, or with a tier_path to that file, which is then attached. A saved index still needs
@@ -982,6 +984,8 @@ class TieredQIVFIndex {
     uint32_t reads = 0, queue_depth = 1;  // TieredQFileReads
   };
   TierFile tier_file_;
+  // Attaches a file this index just wrote, read as given.
+  void attach_written_tier(const std::string& path, const TierFile& read_as);
   void attach_saved_tier(const std::string& index_path, const std::string& tier_path);
   std::shared_ptr<const TieredQExactRows> exact_;
   size_t finals_ = 0;

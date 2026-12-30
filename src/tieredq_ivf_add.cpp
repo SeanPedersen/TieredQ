@@ -54,24 +54,24 @@ void TieredQIVFIndex::restore_centroids(size_t storage) {
   }
 }
 
-void TieredQIVFIndex::add(const float* rows,size_t count,const uint64_t* ids) {
+void TieredQIVFIndex::add(const float* rows,size_t count,const uint64_t* ids,const std::string& tier_path) {
   if (!count) return;
   if (!rows) bad("null vector data");
   if (exact_) bad("detach the exact rows before adding: they hold only the built rows");
   if (ids) live_.check_new(ids,count);
   if (!size_) {
     // Everything was compacted away, or never added: the lists stay if they were trained, and used ids stay used.
+    const RowLoader row_loader=[&](const uint32_t* wanted,size_t n,float* out) {
+      const size_t d=codec().config().dimensions;
+      for (size_t i=0;i<n;++i) std::copy_n(rows+size_t(wanted[i])*d,d,out+i*d);
+    };
     auto numbered=live_;
     const bool fixed=std::exchange(fixed_lists_,fixed_lists_ || coarse_);
-    build(rows,count);
+    build(row_loader,count,tier_path);
     fixed_lists_=fixed;
     numbered.append(ids,count);
     live_=std::move(numbered);
-    if (!external_fine_) return;
-    const size_t d=codec().config().dimensions;
-    attach_tier(build_tier([&](const uint32_t* wanted,size_t n,float* out) {
-      for (size_t i=0;i<n;++i) std::copy_n(rows+size_t(wanted[i])*d,d,out+i*d);
-    }));
+    if (external_fine_ && !tier_) attach_tier(build_tier(row_loader));
     return;
   }
   const size_t d=codec().config().dimensions;

@@ -66,7 +66,7 @@ def test_build_rejects_bad_ids(index):
     assert index.serialize() == before
 
 
-@pytest.mark.parametrize("options", [{}, {"tier": "external"}, {"manifolds": 2}])
+@pytest.mark.parametrize("options", [{}, {"store_refine": False}, {"manifolds": 2}])
 def test_add(options, tmp_path):
     index = TieredQIVFIndex(DIMENSIONS, 4 * DIMENSIONS, metric="l2", lists=16, **options)
     index.add(VECTORS[:600])
@@ -80,9 +80,9 @@ def test_add(options, tmp_path):
     index.remove(expected[650:750])
     index.save(tmp_path / "grown.tq")
     loaded = TieredQIVFIndex.load(tmp_path / "grown.tq")
-    if options.get("tier"):
-        loaded.write_tier(tmp_path / "tier.rows", VECTORS[:600])
-        loaded.attach_tier(tmp_path / "tier.rows")
+    if "store_refine" in options:
+        loaded.write_refine(tmp_path / "tier.rows", VECTORS[:600])
+        loaded.attach_refine(tmp_path / "tier.rows")
     for actual, wanted in zip(loaded.search(QUERIES, k=K, nprobe=4), index.search(QUERIES, k=K, nprobe=4)):
         np.testing.assert_array_equal(actual, wanted)
     before = index.serialize()
@@ -90,10 +90,10 @@ def test_add(options, tmp_path):
         with pytest.raises(ValueError):
             index.add_with_ids(VECTORS[:2], ids)
     assert index.serialize() == before
-    if options.get("tier"):
+    if "store_refine" in options:
         tier = tmp_path / "tier.rows"  # the file the attached tier reads
-        assert loaded.compact(tier_path=tier) is None
-        assert loaded.tier_path == str(tier) and not list(tmp_path.glob("*.partial"))
+        assert loaded.compact(refine_path=tier) is None
+        assert loaded.refine_path == str(tier) and not list(tmp_path.glob("*.partial"))
     else:
         loaded.compact()
     assert len(loaded) == ROWS - 100 and loaded.storage_bytes < index.storage_bytes
@@ -164,19 +164,19 @@ def test_graph_index(options, tmp_path):
     assert np.mean(loaded.search(VECTORS[kept], k=1, effort=4.0)[1][:, 0] == expected[kept]) > 0.95
 
 
-@pytest.mark.parametrize("options", [{"manifolds": 1}, {"manifolds": 2}, {"manifolds": 1, "tier_rows": "prefix_and_suffix"}])
+@pytest.mark.parametrize("options", [{"manifolds": 1}, {"manifolds": 2}, {"manifolds": 1, "refine_rows": "prefix_and_suffix"}])
 def test_tier_file_belongs_to_its_index(options, tmp_path):
-    index = TieredQIVFIndex(DIMENSIONS, 4 * DIMENSIONS, metric="l2", lists=16, tier="external", **options)
-    index.build(VECTORS[:700], tier_path=tmp_path / "a.rows")
-    index.attach_tier(tmp_path / "a.rows", queue_depth=2)
-    built_bits = index.prefix_bits
+    index = TieredQIVFIndex(DIMENSIONS, 4 * DIMENSIONS, metric="l2", lists=16, refine_path=tmp_path / "a.rows", **options)
+    index.build(VECTORS[:700])
+    index.attach_refine(tmp_path / "a.rows", queue_depth=2)
+    built_bits = index.scan_bits
     index.add(VECTORS[700:])
-    assert abs(index.prefix_bits - built_bits) <= 1
+    assert abs(index.scan_bits - built_bits) <= 1
     index.remove(np.arange(20, dtype=np.uint64))
-    index.attach_tier(tmp_path / "a.rows")  # rows added or deleted since leave the pair valid
+    index.attach_refine(tmp_path / "a.rows")  # rows added or deleted since leave the pair valid
     results = index.search(QUERIES, k=K, nprobe=16)
     with pytest.raises(RuntimeError, match="written for another"):
-        index.attach_tier(tmp_path / "a.rows", order="input")
+        index.attach_refine(tmp_path / "a.rows", order="input")
     (tmp_path / "db").mkdir()
     index.save(tmp_path / "db/index.tq")
 
@@ -188,22 +188,47 @@ def test_tier_file_belongs_to_its_index(options, tmp_path):
     assert_loads()
     (tmp_path / "a.rows").rename(tmp_path / "b.rows")
     missing = TieredQIVFIndex.load(tmp_path / "db/index.tq")
-    assert not missing.has_tier and missing.tier_path == str(tmp_path / "a.rows")
+    assert not missing.has_refine_rows and missing.refine_path == str(tmp_path / "a.rows")
     with pytest.raises(RuntimeError, match="a.rows"):
         missing.search(QUERIES, k=K, nprobe=16)
-    assert_loads(tier_path=tmp_path / "b.rows")
+    assert_loads(refine_path=tmp_path / "b.rows")
     (tmp_path / "b.rows").rename(tmp_path / "db/a.rows")
     assert_loads()  # found next to the index
 
-    index.compact(tier_path=tmp_path / "db/a.rows")
+    index.compact(refine_path=tmp_path / "db/a.rows")
     with pytest.raises(RuntimeError, match="does not match the index"):
         TieredQIVFIndex.load(tmp_path / "db/index.tq")
     # The same shape and lists, one vector replaced: only the stored codes tell the two apart.
     last = len(VECTORS) - 1
     index.remove(last)
     index.add_with_ids(VECTORS[last:] + np.float32(1e-2), np.array([last], np.uint64))
-    index.compact(tier_path=tmp_path / "c.rows")
+    index.compact(refine_path=tmp_path / "c.rows")
     with pytest.raises(RuntimeError, match="written for another"):
-        index.attach_tier(tmp_path / "db/a.rows")
+        index.attach_refine(tmp_path / "db/a.rows")
     index.save(tmp_path / "db/index.tq")
-    assert TieredQIVFIndex.load(tmp_path / "db/index.tq").tier_path == str(tmp_path / "c.rows")
+    assert TieredQIVFIndex.load(tmp_path / "db/index.tq").refine_path == str(tmp_path / "c.rows")
+
+
+@pytest.mark.parametrize("first", ["build", "add"])
+def test_refine_path_needs_no_other_call(first, tmp_path):
+    path = tmp_path / "refine.rows"
+    index = TieredQIVFIndex(DIMENSIONS, 4 * DIMENSIONS, metric="l2", lists=16, refine_path=path)
+    getattr(index, first)(VECTORS[:700])
+    assert index.refine_path == str(path)
+    index.add(VECTORS[700:])
+    index.save(tmp_path / "index.tq")
+    results = index.search(QUERIES, k=K, nprobe=16)
+
+    index.compact()
+    assert index.refine_path == str(tmp_path / "refine.1.rows")
+    loaded = TieredQIVFIndex.load(tmp_path / "index.tq")  # its file is still there
+    for same in (index, loaded):
+        for actual, wanted in zip(same.search(QUERIES, k=K, nprobe=16), results):
+            np.testing.assert_array_equal(actual, wanted)
+    loaded.build(VECTORS)
+    assert loaded.refine_path == str(tmp_path / "refine.2.rows") and len(loaded.search(QUERIES, k=K, nprobe=16)[1])
+    loaded.remove(np.arange(ROWS, dtype=np.uint64))
+    loaded.compact()
+    loaded.add(VECTORS)
+    assert loaded.refine_path == str(tmp_path / "refine.3.rows")
+    assert loaded.search(VECTORS[:1], k=1, nprobe=16)[1][0, 0] == ROWS

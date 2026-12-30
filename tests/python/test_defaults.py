@@ -1,5 +1,5 @@
 """Low-RAM defaults and streaming builds (#52): SQ8 and callable inputs build the same bytes as the decoded float
-rows, write_tier from SQ8 matches the float tier, the nested defaults (1-bit prefix, 8-bit fine suffix tier, 40
+rows, write_refine from SQ8 matches the float tier, the nested defaults (1-bit prefix, 8-bit fine suffix tier, 40
 candidates) hold, and the fast list training and router switch on at their thresholds, overridable and kept by saves."""
 import numpy as np
 import pytest
@@ -35,7 +35,7 @@ def memmapped(tmp_path, codes):
 
 
 def external(code_bits=8 * DIMENSIONS, build=None, **options):
-    index = TieredQIVFIndex(DIMENSIONS, code_bits, tier="external", **options)
+    index = TieredQIVFIndex(DIMENSIONS, code_bits, store_refine=False, **options)
     index.build(**build)
     return index
 
@@ -67,22 +67,22 @@ def test_nested_sq8_build_and_write_tier_equal_the_float_ones(tmp_path):
     from_loader = external(build=dict(loader=lambda ids: rows[ids], count=len(rows)))
     assert from_float.serialize() == from_sq8.serialize() == from_loader.serialize()
 
-    from_float.write_tier(tmp_path / "float.rows", rows)
-    from_sq8.write_tier(tmp_path / "sq8.rows", codes=base, scales=scales, offsets=offsets)
+    from_float.write_refine(tmp_path / "float.rows", rows)
+    from_sq8.write_refine(tmp_path / "sq8.rows", codes=base, scales=scales, offsets=offsets)
     assert (tmp_path / "float.rows").read_bytes() == (tmp_path / "sq8.rows").read_bytes()
-    np.testing.assert_array_equal(from_float.encode_tier(rows[:100]), from_sq8.encode_tier(rows[:100]))
+    np.testing.assert_array_equal(from_float.encode_refine(rows[:100]), from_sq8.encode_refine(rows[:100]))
 
 
 def test_nested_defaults_and_round_trip(tmp_path):
     codes, scales, offsets = sq8_store(6000)
     rows = decoded(codes, scales, offsets)
     index = external(build=dict(rows=rows))
-    assert index.tier_rows == "suffix"
-    assert 0 < index.prefix_bits <= DIMENSIONS
+    assert index.refine_rows == "suffix"
+    assert 0 < index.scan_bits <= DIMENSIONS
     assert 7 * DIMENSIONS <= index.code_bits <= 9 * DIMENSIONS
     assert 0 < index.lists <= 256 and not index.has_router
-    index.write_tier(tmp_path / "tier.rows", codes=codes, scales=scales, offsets=offsets)
-    index.attach_tier(tmp_path / "tier.rows")
+    index.write_refine(tmp_path / "tier.rows", codes=codes, scales=scales, offsets=offsets)
+    index.attach_refine(tmp_path / "tier.rows")
     probes = queries()
     defaulted = index.search(probes, k=10, nprobe=8)
     given = index.search(probes, k=10, nprobe=8, candidates=40)
@@ -91,14 +91,14 @@ def test_nested_defaults_and_round_trip(tmp_path):
 
     index.save(tmp_path / "nested.tq")
     loaded = TieredQIVFIndex.load(tmp_path / "nested.tq")
-    assert loaded.serialize() == index.serialize() and loaded.tier_rows == "suffix"
-    loaded.attach_tier(tmp_path / "tier.rows")
+    assert loaded.serialize() == index.serialize() and loaded.refine_rows == "suffix"
+    loaded.attach_refine(tmp_path / "tier.rows")
     np.testing.assert_array_equal(loaded.search(probes, k=10, nprobe=8)[1], defaulted[1])
 
-    explicit = external(4 * DIMENSIONS, dict(rows=rows), prefix_bits=2 * DIMENSIONS, lists=32,
-                        tier_rows="prefix_and_suffix", fine_tiers=False)
-    assert explicit.tier_rows == "prefix_and_suffix" and explicit.lists == 32
-    assert 0 < explicit.prefix_bits <= 2 * DIMENSIONS and explicit.code_bits <= 4 * DIMENSIONS
+    explicit = external(4 * DIMENSIONS, dict(rows=rows), scan_bits=2 * DIMENSIONS, lists=32,
+                        refine_rows="prefix_and_suffix", fine_tiers=False)
+    assert explicit.refine_rows == "prefix_and_suffix" and explicit.lists == 32
+    assert 0 < explicit.scan_bits <= 2 * DIMENSIONS and explicit.code_bits <= 4 * DIMENSIONS
 
 
 def test_coarse_training_switches_at_the_threshold():

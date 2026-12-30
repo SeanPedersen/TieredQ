@@ -34,15 +34,16 @@ def data():
 
 
 def nested(vectors, layout, **options):
-    return external(vectors, **{"prefix_bits": PREFIX_BITS, "code_bits": TOTAL_BITS, "lists": LISTS,
-                                "tier_rows": layout, **options})
+    return external(vectors, **{"scan_bits": PREFIX_BITS, "code_bits": TOTAL_BITS, "lists": LISTS,
+                                "refine_rows": layout, **options})
 
 
-def external(vectors, code_bits, sample=None, tier_path=None, **options):
-    index = TieredQIVFIndex(vectors.shape[1], code_bits, tier="external", **options)
+def external(vectors, code_bits, sample=None, refine_path=None, **options):
+    index = TieredQIVFIndex(vectors.shape[1], code_bits, refine_path=refine_path, store_refine=refine_path is not None,
+                            **options)
     if sample is not None:
         index.train_lists(sample)
-    index.build(vectors, tier_path=tier_path)
+    index.build(vectors)
     return index
 
 
@@ -163,37 +164,37 @@ def test_ivf_rejects_bad_inputs(data):
 def test_nested_tier_sources_and_round_trips_answer_identically(data, layout, tmp_path):
     vectors, queries = data
     index = nested(vectors, layout)
-    assert index.tier_rows == layout and not index.has_tier
-    assert index.prefix_bits <= index.code_bits and index.lists == LISTS
-    with pytest.raises(RuntimeError, match="tier"):
+    assert index.refine_rows == layout and not index.has_refine_rows
+    assert index.scan_bits <= index.code_bits and index.lists == LISTS
+    with pytest.raises(RuntimeError, match="refine rows"):
         index.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES)
 
-    tier = index.encode_tier(vectors)
-    assert tier.dtype == np.uint8 and tier.shape == (ROWS, index.tier_bytes_per_vector)
-    chunked = np.concatenate([index.encode_tier(vectors[first:first + 500], first) for first in range(0, ROWS, 500)])
+    tier = index.encode_refine(vectors)
+    assert tier.dtype == np.uint8 and tier.shape == (ROWS, index.refine_bytes_per_vector)
+    chunked = np.concatenate([index.encode_refine(vectors[first:first + 500], first) for first in range(0, ROWS, 500)])
     np.testing.assert_array_equal(chunked, tier)
 
-    index.attach_tier(tier)
-    assert index.has_tier
+    index.attach_refine(tier)
+    assert index.has_refine_rows
     expected = index.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES)
     assert expected[0].shape == (QUERIES, K)
     assert_matches_batch_row(index.search(queries[0], k=K, nprobe=NPROBE, candidates=CANDIDATES), expected, 0)
 
     path = tmp_path / "tier.rows"
-    index.write_tier(path, vectors)
+    index.write_refine(path, vectors)
     for reads in ("cached", "direct"):
-        index.attach_tier(path, reads=reads, queue_depth=8)
+        index.attach_refine(path, reads=reads, queue_depth=8)
         assert_same(index.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES), expected)
 
     restored = TieredQIVFIndex.deserialize(index.serialize())
-    restored.attach_tier(str(path))
+    restored.attach_refine(str(path))
     assert_same(restored.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES), expected)
     saved = tmp_path / "index.tqnested"
     index.save(saved)
     loaded = TieredQIVFIndex.load(saved)
-    assert loaded.tier_rows == layout and loaded.tier_path == str(path)
+    assert loaded.refine_rows == layout and loaded.refine_path == str(path)
     assert_same(loaded.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES), expected)
-    loaded.attach_tier(tier)
+    loaded.attach_refine(tier)
     assert_same(loaded.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES), expected)
 
 
@@ -201,19 +202,19 @@ def test_nested_tier_sources_and_round_trips_answer_identically(data, layout, tm
 def test_two_step_search_over_an_external_tier_matches_search(data, layout):
     vectors, queries = data
     index = nested(vectors, layout)
-    tier = index.encode_tier(vectors)
-    index.attach_tier(tier)
+    tier = index.encode_refine(vectors)
+    index.attach_refine(tier)
     expected = index.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES)
 
     ids = index.candidates(queries, CANDIDATES, nprobe=NPROBE)
     assert ids.shape == (QUERIES, CANDIDATES)
-    fetched = np.zeros(ids.shape + (index.tier_bytes_per_vector,), np.uint8)
+    fetched = np.zeros(ids.shape + (index.refine_bytes_per_vector,), np.uint8)
     found = ids != PADDING_ID
     fetched[found] = tier[ids[found]]
     assert_same(index.rescore(queries, ids, fetched, k=K), expected)
     assert_matches_batch_row(index.rescore(queries[0], ids[0], fetched[0], k=K), expected, 0)
 
-    with pytest.raises(ValueError, match="tier row"):
+    with pytest.raises(ValueError, match="refine row"):
         index.rescore(queries, ids, fetched[:, :, :-1].copy(), k=K)
     out_of_range = ids.copy()
     out_of_range[0, 0] = ROWS
@@ -233,7 +234,7 @@ def sq8(vectors):
 def test_exact_stage_ranks_the_candidates_exactly_from_ram_and_file(data, tmp_path):
     vectors, queries = data
     index = nested(vectors, "suffix")
-    index.attach_tier(index.encode_tier(vectors))
+    index.attach_refine(index.encode_refine(vectors))
     codes, scales, offsets = sq8(vectors)
     decoded = codes.astype(np.float32) * scales + offsets
     assert not index.has_exact
@@ -266,7 +267,7 @@ def test_exact_stage_ranks_the_candidates_exactly_from_ram_and_file(data, tmp_pa
 def test_nested_rescoring_beats_the_prefix_scan(data):
     vectors, queries = data
     index = nested(vectors, "suffix")
-    index.attach_tier(index.encode_tier(vectors))
+    index.attach_refine(index.encode_refine(vectors))
     prefix_ids = index.candidates(queries, K, nprobe=NPROBE)
     _, nested_ids = index.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES)
     assert recall(nested_ids, vectors, queries) > recall(prefix_ids, vectors, queries)
@@ -275,13 +276,13 @@ def test_nested_rescoring_beats_the_prefix_scan(data):
 def test_explicit_sample_trains_the_same_model_and_fixes_the_lists(data):
     vectors, queries = data
     def results(index, rows):
-        index.attach_tier(index.encode_tier(rows))
+        index.attach_refine(index.encode_refine(rows))
         return (index.candidates(queries, CANDIDATES, nprobe=NPROBE),
                 index.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES))
 
     implicit = nested(vectors, "suffix")
     explicit = nested(vectors, "suffix", sample=vectors)
-    np.testing.assert_array_equal(explicit.encode_tier(vectors), implicit.encode_tier(vectors))
+    np.testing.assert_array_equal(explicit.encode_refine(vectors), implicit.encode_refine(vectors))
     ids, hits = results(implicit, vectors)
     explicit_ids, explicit_hits = results(explicit, vectors)
     np.testing.assert_array_equal(explicit_ids, ids)
@@ -305,12 +306,12 @@ def test_nested_single_pass_tier_path_matches_write_tier(data, tmp_path, layout,
     vectors, queries = data
     path = tmp_path / "single.rows"
     reference = tmp_path / "two.rows"
-    single = nested(vectors, layout, manifolds=manifolds, tier_path=path)
+    single = nested(vectors, layout, manifolds=manifolds, refine_path=path)
     two = nested(vectors, layout, manifolds=manifolds)
-    two.write_tier(reference, vectors)
+    two.write_refine(reference, vectors)
     assert path.read_bytes() == reference.read_bytes()
-    single.attach_tier(path)
-    two.attach_tier(reference)
+    single.attach_refine(path)
+    two.attach_refine(reference)
     assert_same(single.search(queries, k=K, nprobe=NPROBE), two.search(queries, k=K, nprobe=NPROBE))
 
 
@@ -319,21 +320,21 @@ def test_nested_single_pass_tier_path_matches_write_tier(data, tmp_path, layout,
 def test_nested_multi_manifold_metrics(data, tmp_path, metric, manifolds):
     vectors, queries = data
     index = nested(vectors, "suffix", metric=metric, manifolds=manifolds)
-    tier = index.encode_tier(vectors)
-    index.attach_tier(tier)
+    tier = index.encode_refine(vectors)
+    index.attach_refine(tier)
     options = dict(k=K, nprobe=NPROBE, candidates=CANDIDATES)
     expected = index.search(queries, **options)
     ids = index.candidates(queries, CANDIDATES, nprobe=NPROBE)
-    fetched = np.zeros(ids.shape + (index.tier_bytes_per_vector,), np.uint8)
+    fetched = np.zeros(ids.shape + (index.refine_bytes_per_vector,), np.uint8)
     found = ids != PADDING_ID
     fetched[found] = tier[ids[found]]
     assert_same(index.rescore(queries, ids, fetched, k=K), expected)
 
     path = tmp_path / "tier.rows"
-    index.write_tier(path, vectors)
+    index.write_refine(path, vectors)
     restored = TieredQIVFIndex.deserialize(index.serialize())
     for reads in ("cached", "direct"):
-        restored.attach_tier(path, reads=reads, queue_depth=8)
+        restored.attach_refine(path, reads=reads, queue_depth=8)
         assert_same(restored.search(queries, **options), expected)
 
     codes, scales, offsets = sq8(vectors)
@@ -350,43 +351,43 @@ def test_nested_rejects_retired_payloads(version):
 
 def test_nested_rejects_bad_inputs(data, tmp_path):
     vectors, _ = data
-    with pytest.raises(ValueError, match="tier_rows"):
+    with pytest.raises(ValueError, match="refine_rows"):
         nested(vectors, "prefix")
     index = nested(vectors, "suffix")
-    with pytest.raises(RuntimeError, match="tier"):
-        index.attach_tier(np.zeros((ROWS, 1), np.uint8))
+    with pytest.raises(RuntimeError, match="refine rows"):
+        index.attach_refine(np.zeros((ROWS, 1), np.uint8))
     with pytest.raises(ValueError, match="reads"):
-        index.attach_tier(tmp_path / "tier.rows", reads="mmap")
+        index.attach_refine(tmp_path / "tier.rows", reads="mmap")
     with pytest.raises(ValueError, match="one row per indexed vector"):
-        index.write_tier(tmp_path / "tier.rows", vectors[:-1])
+        index.write_refine(tmp_path / "tier.rows", vectors[:-1])
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("metric", ["ip", "cosine"])
-@pytest.mark.parametrize("prefix_bits", [1, 2 * DIMENSIONS])
-def test_nested_fine_suffix_round_trips(tmp_path, layout, metric, prefix_bits):
+@pytest.mark.parametrize("scan_bits", [1, 2 * DIMENSIONS])
+def test_nested_fine_suffix_round_trips(tmp_path, layout, metric, scan_bits):
     rng = np.random.default_rng(3)
     vectors = (rng.normal(size=(ROWS, DIMENSIONS)) * 0.85 ** np.arange(DIMENSIONS)).astype(np.float32)
     queries = (rng.normal(size=(QUERIES, DIMENSIONS)) * 0.85 ** np.arange(DIMENSIONS)).astype(np.float32)
-    options = dict(prefix_bits=prefix_bits, code_bits=8 * DIMENSIONS, lists=LISTS,
-                   tier_rows=layout, metric=metric, manifolds=1)
+    options = dict(scan_bits=scan_bits, code_bits=8 * DIMENSIONS, lists=LISTS,
+                   refine_rows=layout, metric=metric, manifolds=1)
     baseline = external(vectors, fine_tiers=False, **options)
     fine = external(vectors, fine_tiers=True, **options)
     assert baseline.max_refinement_bits <= 8 < fine.max_refinement_bits <= 12
     ids = fine.candidates(queries, k=CANDIDATES, nprobe=NPROBE)
-    tier = fine.encode_tier(vectors)
-    fine.attach_tier(tier)
+    tier = fine.encode_refine(vectors)
+    fine.attach_refine(tier)
     expected = fine.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES)
     assert np.isfinite(expected[0]).all()
     assert_same(fine.rescore(queries, ids, tier[ids], k=K), expected)
     restored = TieredQIVFIndex.deserialize(fine.serialize())
     assert restored.max_refinement_bits == fine.max_refinement_bits
-    np.testing.assert_array_equal(restored.encode_tier(vectors), tier)
-    restored.attach_tier(tier)
+    np.testing.assert_array_equal(restored.encode_refine(vectors), tier)
+    restored.attach_refine(tier)
     assert_same(restored.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES), expected)
     path = tmp_path / "fine-tier.rows"
-    fine.write_tier(path, vectors)
-    restored.attach_tier(path)
+    fine.write_refine(path, vectors)
+    restored.attach_refine(path)
     assert_same(restored.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES), expected)
 
 
@@ -398,9 +399,9 @@ def test_nested_fine_suffix_rejects_invalid_cap(data, cap):
 
 def test_inline_split_and_candidates(data):
     vectors, queries = data
-    index = TieredQIVFIndex(DIMENSIONS, TOTAL_BITS, lists=LISTS, prefix_bits=PREFIX_BITS)
+    index = TieredQIVFIndex(DIMENSIONS, TOTAL_BITS, lists=LISTS, scan_bits=PREFIX_BITS)
     index.build(vectors)
-    assert index.tier == "inline" and index.prefix_bits < index.code_bits
+    assert not index.has_refine_rows and index.scan_bits < index.code_bits
     options = dict(k=K, nprobe=LISTS)
     exact = index.search(queries, candidates=ROWS, **options)
     assert recall(exact[1], vectors, queries) >= recall(index.search(queries, candidates=K, **options)[1], vectors, queries)
@@ -410,6 +411,6 @@ def test_inline_split_and_candidates(data):
     with pytest.raises(ValueError, match="candidates"):
         index.search(queries, candidates=K - 1, **options)
     with pytest.raises(RuntimeError, match="inline"):
-        index.encode_tier(vectors)
-    with pytest.raises(ValueError, match="tier_path"):
-        index.build(vectors, tier_path="unused.rows")
+        index.encode_refine(vectors)
+    with pytest.raises(ValueError, match="refine_path"):
+        TieredQIVFIndex(DIMENSIONS, TOTAL_BITS, refine_path="unused.rows", store_refine=False)

@@ -69,10 +69,10 @@ def test_flat_and_ivf_decoder_is_cleared_and_not_saved(tmp_path):
 
 def test_nested_decoder_changes_the_prefix_scan_and_clears(tmp_path):
     rows = _rows(48, 16, seed=1)
-    index = TieredQIVFIndex(16, 48, prefix_bits=16, lists=4, fine_tiers=False, tier="external")
+    index = TieredQIVFIndex(16, 48, scan_bits=16, lists=4, fine_tiers=False, store_refine=False)
     index.build(rows)
-    tier_rows = index.encode_tier(rows)
-    index.attach_tier(tier_rows)
+    refine_rows = index.encode_refine(rows)
+    index.attach_refine(refine_rows)
     query = rows[:1]
     original = _search(index, query)
     index.set_query_decoder(*_decoder(index, scale=3))
@@ -87,7 +87,7 @@ def test_nested_decoder_changes_the_prefix_scan_and_clears(tmp_path):
     index.set_query_decoder(*_decoder(index, scale=3))
     index.save(str(path))
     loaded = TieredQIVFIndex.load(str(path))
-    loaded.attach_tier(tier_rows)
+    loaded.attach_refine(refine_rows)
     reloaded = _search(loaded, query)
     np.testing.assert_array_equal(reloaded[0], original[0])
     np.testing.assert_array_equal(reloaded[1], original[1])

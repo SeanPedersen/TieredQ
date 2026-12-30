@@ -65,7 +65,7 @@ void TieredQIVFIndex::compact(const std::string& tier_path) {
   }
   std::shared_ptr<const TieredQRowSource> tier;
   std::optional<TieredQRowFileWriter> writer;
-  const TierFile read_from=tier_file_;
+  const TierFile read_as=tier_file_;
   if (external_fine_ && tier_path.empty()) {
     const size_t stride=tier_bytes_per_vector();
     std::vector<uint8_t> data;
@@ -96,7 +96,7 @@ void TieredQIVFIndex::compact(const std::string& tier_path) {
   live_=std::move(kept);
   if (writer) {
     writer->finish(tier_fingerprint());
-    attach_tier(std::make_shared<TieredQFileRows>(tier_path,TieredQFileReads(read_from.reads),read_from.queue_depth));
+    attach_written_tier(tier_path,read_as);
   }
   if (router_) refresh_router();
   tieredq_detail::release_freed_heap();
