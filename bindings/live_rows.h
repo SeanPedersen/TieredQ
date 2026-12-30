@@ -5,6 +5,7 @@
 #include <nanobind/stl/optional.h>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace tieredq_python {
@@ -38,13 +39,21 @@ inline std::vector<uint8_t> byte_vector(const nb::bytes& data) {
   return {begin, begin + data.size()};
 }
 
+// The bytes save() writes, which serialize() returns except for IVF indexes.
+template<class Index> std::vector<uint8_t> saved_bytes(const Index& index) { return index.serialize(); }
+inline std::vector<uint8_t> saved_bytes(const tq::TieredQIVFIndex& index) { return index.save_bytes(); }
+template<class Index> Index from_saved_bytes(const std::vector<uint8_t>& bytes) {
+  if constexpr (std::is_same_v<Index, tq::TieredQIVFIndex>) return Index::load_bytes(bytes);
+  else return Index::deserialize(bytes);
+}
+
 // to_bytes and pickling. Self names its library Index and is constructible from one.
 template<class Self> void bind_bytes(nb::class_<Self>& index, const char* doc) {
   const auto to_bytes = [](const Self& self) {
     std::vector<uint8_t> bytes;
     {
       nb::gil_scoped_release release;
-      bytes = self.read([](const auto& i) { return i.serialize(); });
+      bytes = self.read([](const auto& i) { return saved_bytes(i); });
     }
     return nb::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size());
   };
@@ -53,7 +62,7 @@ template<class Self> void bind_bytes(nb::class_<Self>& index, const char* doc) {
       .def("__setstate__", [](Self& self, const nb::bytes& data) {
         const auto bytes = byte_vector(data);
         nb::gil_scoped_release release;
-        new (&self) Self(Self::Index::deserialize(bytes));
+        new (&self) Self(from_saved_bytes<typename Self::Index>(bytes));
       });
 }
 

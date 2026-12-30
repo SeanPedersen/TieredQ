@@ -437,8 +437,8 @@ class TieredQIVFIndex:
 
     def to_bytes(self) -> bytes:
         """
-        The index as bytes for from_bytes(), without a checksum. A refine_path file is named in them, not
-        included, and refine rows attached from RAM are left out. Pickling uses the same bytes.
+        The bytes save() writes, for from_bytes(). A refine_path file is named in them, not included, and
+        refine rows attached from RAM are left out. Pickling uses the same bytes.
         """
 
     def __getstate__(self) -> bytes: ...

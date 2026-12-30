@@ -1084,7 +1084,7 @@ TieredQIVFIndex TieredQIVFIndex::deserialize(const std::vector<uint8_t>& bytes,c
 void TieredQIVFIndex::save(const std::string& path) const {
   tieredq_detail::Writer writer;
   write_payload(writer);
-  tieredq_detail::save_file(path,codec().serialize(),writer.data,codec().manifolds()>1 ? size_ : stored_documents(),
+  tieredq_detail::save_file(path,codec().serialize(),writer.data,container_rows(),
                             tieredq_detail::ivf_index_file_kind);
 }
 
@@ -1097,28 +1097,43 @@ TieredQIVFIndex TieredQIVFIndex::load(const std::string& path,const std::string&
       reject_nested_payload(version,reader.u32());
     }
   }
-  auto loaded = [&] {
-    auto file=tieredq_detail::open_file(path,tieredq_detail::ivf_index_file_kind);
-    tieredq_detail::StreamReader reader(*file.in,size_t(file.header.payload_length));
-    auto parse=[&] {
-      auto model=TieredQ::deserialize(file.model);
-      file.model=std::vector<uint8_t>();
-      auto index=read_payload(std::move(model),reader);
-      const size_t expected_rows=index.codec().manifolds()>1 ? index.size() : index.stored_documents();
-      if (expected_rows!=file.header.rows) bad("IVF row count mismatch");
-      return index;
-    };
-    try {
-      auto index=parse();
-      if (!reader.verify(file.header.payload_hash)) bad("checksum mismatch");
-      return index;
-    } catch (...) {
-      if (!reader.verify(file.header.payload_hash)) bad("checksum mismatch");
-      throw;
-    }
-  }();
+  auto loaded=read_container(tieredq_detail::open_file(path,tieredq_detail::ivf_index_file_kind));
   loaded.attach_saved_tier(path,tier_path);
   tieredq_detail::release_freed_heap();
   return loaded;
+}
+
+std::vector<uint8_t> TieredQIVFIndex::save_bytes() const {
+  tieredq_detail::Writer writer;
+  write_payload(writer);
+  return tieredq_detail::container_bytes(codec().serialize(),writer.data,container_rows(),tieredq_detail::ivf_index_file_kind);
+}
+
+TieredQIVFIndex TieredQIVFIndex::load_bytes(const std::vector<uint8_t>& bytes,const std::string& tier_path) {
+  if (!tieredq_detail::has_container_magic(bytes)) return deserialize(bytes,tier_path);
+  auto loaded=read_container(tieredq_detail::open_bytes(bytes,tieredq_detail::ivf_index_file_kind));
+  loaded.attach_saved_tier({},tier_path);
+  return loaded;
+}
+
+size_t TieredQIVFIndex::container_rows() const { return codec().manifolds()>1 ? size_ : stored_documents(); }
+
+TieredQIVFIndex TieredQIVFIndex::read_container(tieredq_detail::OpenFile file) {
+  tieredq_detail::StreamReader reader(*file.in,size_t(file.header.payload_length));
+  auto parse=[&] {
+    auto model=TieredQ::deserialize(file.model);
+    file.model=std::vector<uint8_t>();
+    auto index=read_payload(std::move(model),reader);
+    if (index.container_rows()!=file.header.rows) bad("IVF row count mismatch");
+    return index;
+  };
+  try {
+    auto index=parse();
+    if (!reader.verify(file.header.payload_hash)) bad("checksum mismatch");
+    return index;
+  } catch (...) {
+    if (!reader.verify(file.header.payload_hash)) bad("checksum mismatch");
+    throw;
+  }
 }
 } // namespace tq

@@ -198,11 +198,11 @@ void bind_ivf(nb::module_& module) {
     const auto bytes = byte_vector(data);
     nb::gil_scoped_release release;
     return std::make_unique<PythonIVFIndex>(
-        tq::TieredQIVFIndex::deserialize(bytes, refine_path ? refine_path->string() : std::string()));
+        tq::TieredQIVFIndex::load_bytes(bytes, refine_path ? refine_path->string() : std::string()));
   }, "data"_a, nb::kw_only(), "refine_path"_a = nb::none(),
      "Index from to_bytes(). A refine file is attached again from where it was, or from refine_path.");
-  bind_bytes(index, "The index as bytes for from_bytes(), without a checksum. A refine_path file is named in them, not\n"
-                    "included, and refine rows attached from RAM are left out. Pickling uses the same bytes.");
+  bind_bytes(index, "The bytes save() writes, for from_bytes(). A refine_path file is named in them, not included, and\n"
+                    "refine rows attached from RAM are left out. Pickling uses the same bytes.");
   bind_ivf_tier(index);
   bind_ivf_live(module, index);
 }

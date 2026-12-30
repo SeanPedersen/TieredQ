@@ -150,11 +150,14 @@ struct ByteStream final : private std::streambuf, public std::istream {
 };
 constexpr size_t header_bytes=80;
 struct Header { uint64_t model_length,payload_length,rows,model_hash,payload_hash; uint32_t kind; };
+inline bool has_container_magic(const std::vector<uint8_t>& data) {
+  return data.size()>=8 && !std::memcmp(data.data(),"TIEREDQ\0",8);
+}
 inline Header read_header(std::istream& in, size_t file_bytes, uint32_t kind) {
   if (file_bytes<header_bytes) bad("truncated header");
   std::vector<uint8_t> data(header_bytes);
   in.read(reinterpret_cast<char*>(data.data()),data.size()); if (!in) bad("read failed");
-  if (std::memcmp(data.data(),"TIEREDQ\0",8)) bad("invalid magic");
+  if (!has_container_magic(data)) bad("invalid magic");
   Reader r{data,8}; if (r.u32()!=1) bad("unsupported format version");
   const uint32_t actual_kind=r.u32(); if (kind && actual_kind!=kind) bad("wrong file kind");
   uint64_t mo=r.u64(),ml=r.u64(),po=r.u64(),pl=r.u64(),rows=r.u64(),mh=r.u64(),ph=r.u64();
@@ -177,6 +180,17 @@ inline OpenFile open_file(const std::string& path, uint32_t kind) {
   if (!*in) bad("cannot open "+path);
   const auto end=in->tellg(); in->seekg(0);
   return open_container(std::move(in),static_cast<size_t>(end),kind);
+}
+inline OpenFile open_bytes(const std::vector<uint8_t>& bytes,uint32_t kind) {
+  return open_container(std::make_unique<ByteStream>(bytes),bytes.size(),kind);
+}
+inline std::vector<uint8_t> container_bytes(const std::vector<uint8_t>& model,const std::vector<uint8_t>& payload,uint64_t rows,uint32_t kind) {
+  std::vector<uint8_t> bytes;
+  bytes.reserve(header_bytes+model.size()+payload.size());
+  AppendBuffer buffer(bytes);
+  std::ostream out(&buffer);
+  write_container(out,model,payload,rows,kind);
+  return bytes;
 }
 // Buffered payload reader that checksums every byte it consumes; finish() verifies the whole payload.
 struct StreamReader {

@@ -852,6 +852,9 @@ class TieredQIVFIndex {
   // An external tier attached from a file is attached again: from tier_path, or else from a file of its name next to
   // path or where it was. Without such a file the index loads without its tier; one that does not match throws.
   static TieredQIVFIndex load(const std::string& path, const std::string& tier_path = {});
+  // The bytes save() writes, checksum included. load_bytes() also reads serialize() bytes.
+  std::vector<uint8_t> save_bytes() const;
+  static TieredQIVFIndex load_bytes(const std::vector<uint8_t>& bytes, const std::string& tier_path = {});
  private:
   bool external_fine_ = false;
   uint32_t target_prefix_bits_ = 0;
@@ -994,6 +997,8 @@ class TieredQIVFIndex {
   TierFile tier_file_;
   // Attaches a file this index just wrote, read as given.
   void attach_written_tier(const std::string& path, const TierFile& read_as);
+  size_t container_rows() const;
+  static TieredQIVFIndex read_container(tieredq_detail::OpenFile file);
   void attach_saved_tier(const std::string& index_path, const std::string& tier_path);
   std::shared_ptr<const TieredQExactRows> exact_;
   size_t finals_ = 0;

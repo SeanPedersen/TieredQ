@@ -82,10 +82,7 @@ void TieredQIndex::save(const std::string& path) const {
 std::vector<uint8_t> TieredQIndex::serialize() const {
   std::vector<uint8_t> bytes;
   write_container([&](const std::vector<uint8_t>& model,const std::vector<uint8_t>& payload,uint32_t kind) {
-    bytes.reserve(tieredq_detail::header_bytes+model.size()+payload.size());
-    tieredq_detail::AppendBuffer buffer(bytes);
-    std::ostream out(&buffer);
-    tieredq_detail::write_container(out,model,payload,size(),kind);
+    bytes=tieredq_detail::container_bytes(model,payload,size(),kind);
   });
   return bytes;
 }
@@ -93,7 +90,7 @@ std::vector<uint8_t> TieredQIndex::serialize() const {
 // the loaded index size. Payload corruption reports as a checksum failure, as with buffered loads.
 TieredQIndex TieredQIndex::load(const std::string& path) { return read_container(tieredq_detail::open_file(path,0)); }
 TieredQIndex TieredQIndex::deserialize(const std::vector<uint8_t>& bytes) {
-  return read_container(tieredq_detail::open_container(std::make_unique<tieredq_detail::ByteStream>(bytes),bytes.size(),0));
+  return read_container(tieredq_detail::open_bytes(bytes,0));
 }
 TieredQIndex TieredQIndex::read_container(tieredq_detail::OpenFile file) {
   auto loaded = [&] {

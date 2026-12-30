@@ -252,9 +252,8 @@ def test_bytes_and_pickle(tmp_path):
         damaged = bytearray(index.to_bytes())
         with pytest.raises(RuntimeError):
             type(index).from_bytes(bytes(damaged[: len(damaged) // 2]))
-        if index in (flat, graph):
-            index.save(tmp_path / "index.tq")
-            assert (tmp_path / "index.tq").read_bytes() == index.to_bytes()
-            damaged[len(damaged) // 2] ^= 1
-            with pytest.raises(RuntimeError, match="checksum"):
-                type(index).from_bytes(bytes(damaged))
+        index.save(tmp_path / "index.tq")
+        assert (tmp_path / "index.tq").read_bytes() == index.to_bytes()
+        damaged[len(damaged) // 2] ^= 1
+        with pytest.raises(RuntimeError, match="checksum"):
+            type(index).from_bytes(bytes(damaged))
