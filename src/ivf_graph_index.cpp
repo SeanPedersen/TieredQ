@@ -20,7 +20,8 @@ namespace tqd = tieredq_detail;
 using State = IVFGraphIndex::State;
 constexpr char magic[8] = {'T', 'Q', 'I', 'V', 'F', 'G', 'R', '1'};
 constexpr uint32_t format_version = 5;
-constexpr uint32_t changed_version = 6;  // with added rows, caller ids or deleted rows
+constexpr uint32_t changed_version = 7;  // with the added rows and LiveRows
+constexpr uint32_t untrained_version = 6;  // the same without the LiveRows' training fit; only read
 
 template <class V> size_t bytes_of(const V& values) { return values.size() * sizeof(typename V::value_type); }
 
@@ -327,7 +328,7 @@ template <class R> std::unique_ptr<State> read_state(R& in) {
   in.bytes(found, sizeof(found));
   if (std::memcmp(found, magic, sizeof(magic)) != 0) tqd::bad("IVFGraphIndex: not an IVFGraph index");
   const uint32_t version = in.u32();
-  if (version != format_version && version != changed_version) tqd::bad("IVFGraphIndex: unsupported format version");
+  if (version != format_version && version != changed_version && version != untrained_version) tqd::bad("IVFGraphIndex: unsupported format version");
   auto s = std::make_unique<State>();
   IVFGraphConfig& c = s->config;
   c.dimensions = in.u32();
@@ -348,7 +349,7 @@ template <class R> std::unique_ptr<State> read_state(R& in) {
   c.validate();
   s->rows = in.u64();
   s->graph_k = in.u32();
-  const bool changed = version == changed_version;
+  const bool changed = version != format_version;
   if (changed) {
     s->added = in.u64();
     s->clipped = in.u64();
@@ -359,7 +360,7 @@ template <class R> std::unique_ptr<State> read_state(R& in) {
     std::vector<uint8_t> live(static_cast<size_t>(live_bytes));
     in.bytes(live.data(), live.size());
     tqd::Reader reader{live};
-    s->live = tqd::LiveRows::read(reader);
+    s->live = tqd::LiveRows::read(reader, version == changed_version);
   } else {
     s->live.reset(s->rows);
   }

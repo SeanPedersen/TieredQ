@@ -95,13 +95,13 @@ TieredQIndex TieredQIndex::deserialize(const std::vector<uint8_t>& bytes) {
 TieredQIndex TieredQIndex::read_container(tieredq_detail::OpenFile file) {
   auto loaded = [&] {
     const auto& header=file.header;
-    const uint32_t kind=header.kind&~tieredq_detail::live_rows_file_kind;
+    const uint32_t kind=header.kind&~(tieredq_detail::live_rows_file_kind|tieredq_detail::untrained_live_rows_file_kind);
     if (kind!=tieredq_detail::exact_index_file_kind && kind!=tieredq_detail::fast_index_file_kind) bad("wrong index file kind");
     if (header.rows>UINT32_MAX) bad("index exceeds uint32 document ids");
     tieredq_detail::StreamReader reader(*file.in,size_t(header.payload_length));
     std::optional<tieredq_detail::LiveRows> live;
     auto parse=[&] {
-      if (header.kind!=kind) live=tieredq_detail::LiveRows::read(reader);
+      if (header.kind!=kind) live=tieredq_detail::LiveRows::read(reader,(header.kind&tieredq_detail::live_rows_file_kind)!=0);
       TieredQIndex index(TieredQ::deserialize(file.model),kind==tieredq_detail::fast_index_file_kind ? TieredQIndexMode::fast : TieredQIndexMode::full);
       file.model=std::vector<uint8_t>();
       if (!index.manifold_buckets_.empty()) {

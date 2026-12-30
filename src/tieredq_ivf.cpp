@@ -29,8 +29,8 @@ using tieredq_detail::CoarseQuantizer;
 using tieredq_detail::CoarseRouter;
 // An external tier's payload is the external version and the tier layout before the version 6 or 7 payload.
 constexpr uint32_t packed_payload_version=6,multi_manifold_payload_version=7,external_tier_payload_version=8;
-// Indexes with caller ids or deleted rows put this version and their LiveRows before any of those.
-constexpr uint32_t live_rows_payload_version=9;
+// This version and the LiveRows come before any of those; the untrained one lacks their training fit and is only read.
+constexpr uint32_t live_rows_payload_version=10,untrained_live_rows_payload_version=9;
 constexpr uint32_t oldest_nested_version=2,newest_nested_version=4;
 constexpr uint32_t narrowest_fine_tier_bits=8,widest_scan_bits=8;
 
@@ -949,8 +949,8 @@ TieredQIVFIndex TieredQIVFIndex::read_payload(TieredQ model,Reader& reader) {
   std::vector<uint8_t> added_tier;
   uint32_t prefix_bits=0,prefix_width=0,tier_order=uint32_t(TieredQTierOrder::stored);
   TierFile tier_file;
-  if (version==live_rows_payload_version) {
-    live=tieredq_detail::LiveRows::read(reader);
+  if (version==live_rows_payload_version || version==untrained_live_rows_payload_version) {
+    live=tieredq_detail::LiveRows::read(reader,version==live_rows_payload_version);
     prefix_bits=reader.u32();
     prefix_width=reader.u32();
     const uint32_t grown=reader.u32();

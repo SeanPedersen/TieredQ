@@ -176,7 +176,7 @@ void LiveRows::write(Writer& writer) const {
   for (double value : {training.distance, training.added_distance, training.imbalance}) writer.u64(std::bit_cast<uint64_t>(value));
 }
 
-template<class Reader> LiveRows LiveRows::read(Reader& reader) {
+template<class Reader> LiveRows LiveRows::read(Reader& reader, bool with_training) {
   LiveRows out;
   const auto words = [&](std::vector<uint64_t>& values, uint64_t count) {
     if (count > reader.remaining() / sizeof(uint64_t)) bad("truncated row ids");
@@ -196,11 +196,13 @@ template<class Reader> LiveRows LiveRows::read(Reader& reader) {
     out.dead_count_ = count_bits(out.dead_.data(), 0, out.dead_.size() * word_bits);
     if (out.dead_count_ != count_bits(out.dead_.data(), 0, out.rows_)) bad("invalid deleted rows");
   }
-  out.training.rows = reader.u64();
-  out.training.added = reader.u64();
-  for (double* value : {&out.training.distance, &out.training.added_distance, &out.training.imbalance}) {
-    *value = std::bit_cast<double>(reader.u64());
-    if (!std::isfinite(*value) || *value < 0) bad("invalid training fit");
+  if (with_training) {
+    out.training.rows = reader.u64();
+    out.training.added = reader.u64();
+    for (double* value : {&out.training.distance, &out.training.added_distance, &out.training.imbalance}) {
+      *value = std::bit_cast<double>(reader.u64());
+      if (!std::isfinite(*value) || *value < 0) bad("invalid training fit");
+    }
   }
   if (!given) return out;
   out.explicit_ = true;
@@ -214,6 +216,6 @@ template<class Reader> LiveRows LiveRows::read(Reader& reader) {
     }
   return out;
 }
-template LiveRows LiveRows::read(Reader&);
-template LiveRows LiveRows::read(StreamReader&);
+template LiveRows LiveRows::read(Reader&, bool);
+template LiveRows LiveRows::read(StreamReader&, bool);
 }  // namespace tq::tieredq_detail

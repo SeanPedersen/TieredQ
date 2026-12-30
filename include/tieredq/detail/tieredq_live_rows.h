@@ -84,7 +84,8 @@ class LiveRows {
   LiveRows compacted() const;
   size_t allocated_bytes() const;
   void write(Writer& writer) const;
-  template<class Reader> static LiveRows read(Reader& reader);
+  // with_training: whether the file's version has the training fit.
+  template<class Reader> static LiveRows read(Reader& reader, bool with_training);
 
  private:
   size_t slot_of(uint64_t id) const;
