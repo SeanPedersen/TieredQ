@@ -42,7 +42,7 @@ inline void reserve_fast_rows(FastScanCache& cache,size_t total) {
 }
 // Appends to flat indexes over-allocate by half; lists by an eighth, since an index grows by small shares of itself.
 constexpr size_t append_growth_divisor=2,list_growth_divisor=8;
-template<class T> void reserve_growing(std::vector<T>& values,size_t required,size_t growth_divisor) {
+template<class C> void reserve_growing(C& values,size_t required,size_t growth_divisor) {
   if (required<=values.capacity()) return;
   const size_t headroom=values.capacity()/growth_divisor;
   const size_t grown=headroom>values.max_size()-values.capacity() ? required : values.capacity()+headroom;
@@ -174,7 +174,7 @@ inline std::vector<uint8_t> serialize_fast_storage(const FastScanCache& cache,ui
     write_fast_bytes(writer,cache.factor_q);
     write_fast_bytes(writer,cache.correction_q);
   } else {
-    writer.halves(cache.factor);writer.halves(cache.correction);
+    writer.halves(cache.factor.owned());writer.halves(cache.correction.owned());
   }
   if (!(flags&fast_flag_implicit_centroid)) write_fast_bytes(writer,cache.centroid);
   write_fast_bytes(writer,cache.lookup->codes);
@@ -200,7 +200,7 @@ template<class R> void read_fast_storage(R& reader,FastScanCache& cache,size_t c
     read_fast_bytes(reader,cache.factor_q,padded);
     read_fast_bytes(reader,cache.correction_q,padded);
   } else {
-    auto halves=[&](std::vector<uint16_t>& values) {
+    auto halves=[&](BlockArray<uint16_t>& values) {
       if (reader.u64()!=padded || padded>reader.remaining()/sizeof(uint16_t)) bad("invalid fast metadata length");
       std::vector<uint8_t> bytes(product(padded,sizeof(uint16_t)));reader.bytes(bytes.data(),bytes.size());
       values.resize(padded);

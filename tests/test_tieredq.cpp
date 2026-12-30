@@ -357,6 +357,7 @@ void tieredq_ivf_tier_tests();
 void tieredq_ivf_live_tests();
 void tieredq_index_live_tests();
 void tieredq_fast_fine_tests();
+void tieredq_list_blocks_tests();
 void tieredq_defaults_tests();
 void tieredq_manifolds_tests();
 int main() {
@@ -383,6 +384,7 @@ int main() {
     tieredq_ivf_live_tests();
     tieredq_index_live_tests();
     tieredq_fast_fine_tests();
+    tieredq_list_blocks_tests();
     tieredq_defaults_tests();
     tieredq_manifolds_tests();
     fast_scan_test();

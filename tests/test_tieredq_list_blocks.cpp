@@ -1,0 +1,205 @@
+// TieredQListBlocks: row round trips, overwritten slots, short tails, read-only blocks that end at an unmapped page,
+// scores against TieredQ::score, rescoring apart from the block, scan-row decoding and the persisted block layout.
+#include "tieredq/tieredq_list_blocks.h"
+#include "portable_normal.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+void require(bool condition,const std::string& message) { if (!condition) throw std::runtime_error("list blocks: "+message); }
+constexpr uint32_t dimensions=64;
+constexpr size_t training_rows=2048,queries=4;
+using Blocks=tq::TieredQListBlocks;
+
+std::vector<float> decaying_rows(size_t count,uint32_t seed) {
+  std::mt19937 random(seed);
+  std::normal_distribution<float> normal;
+  std::vector<float> data(count*dimensions);
+  for (size_t i=0;i<count;++i) for (uint32_t j=0;j<dimensions;++j)
+    data[i*dimensions+j]=float(normal(random)*std::pow(0.95,j))+(j ? 0.f : 0.5f);
+  return data;
+}
+
+// Bytes ending right before an unmapped page, so any read past them faults; read-only once sealed.
+class GuardedBytes {
+ public:
+  explicit GuardedBytes(const std::vector<uint8_t>& bytes) {
+    const size_t page=size_t(sysconf(_SC_PAGESIZE));
+    usable_=(bytes.size()+page-1)/page*page;
+    mapped_=usable_+page;
+    base_=static_cast<uint8_t*>(mmap(nullptr,mapped_,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
+    require(base_!=MAP_FAILED,"mmap failed");
+    data_=base_+usable_-bytes.size();
+    if (!bytes.empty()) std::memcpy(data_,bytes.data(),bytes.size());
+    require(!mprotect(base_,usable_,PROT_READ) && !mprotect(base_+usable_,page,PROT_NONE),"mprotect failed");
+  }
+  ~GuardedBytes() { munmap(base_,mapped_); }
+  GuardedBytes(const GuardedBytes&)=delete;
+  GuardedBytes& operator=(const GuardedBytes&)=delete;
+  const uint8_t* data() const { return data_; }
+ private:
+  uint8_t *base_,*data_;
+  size_t usable_,mapped_;
+};
+
+struct Case { const char* name; uint32_t code_bits,prefix_bits; bool fine_tiers,splits; tq::TieredQMetric metric; };
+
+void round_trip_and_score_test(const Case& test,const tq::TieredQ& codec,size_t capacity,size_t live) {
+  const std::string name=std::string(test.name)+" capacity "+std::to_string(capacity)+" live "+std::to_string(live);
+  const Blocks blocks(codec,test.prefix_bits);
+  require((blocks.fine_bytes()>0)==test.splits,name+": unexpected split");
+  const size_t stride=codec.bytes_per_vector(),scan_stride=blocks.scan_row_bytes(),fine_stride=blocks.fine_bytes();
+  const auto data=decaying_rows(live,uint32_t(capacity+1));
+  const auto rows=codec.encode(data.data(),live);
+  const auto other=codec.encode(decaying_rows(live,99).data(),live);
+
+  std::vector<uint8_t> block(blocks.block_bytes(capacity)),fine(capacity*fine_stride+Blocks::fine_read_slack);
+  for (size_t i=0;i<live;++i) blocks.write_row(block.data(),fine.data(),capacity,i,other.data()+i*stride);
+  for (size_t i=live;i-->0;) blocks.write_row(block.data(),fine.data(),capacity,i,rows.data()+i*stride);
+
+  // Overwriting slot by slot leaves the bytes of a bulk write of the split rows.
+  std::vector<uint8_t> scan_rows(live*scan_stride+Blocks::fine_read_slack),bulk_fine(fine.size()),bulk(block.size(),0xff);
+  blocks.split_rows(rows.data(),live,scan_rows.data(),bulk_fine.data());
+  blocks.write_scan_rows(bulk.data(),capacity,scan_rows.data(),live);
+  require(bulk==block && bulk_fine==fine,name+": overwritten slots differ from a bulk write");
+
+  std::vector<uint32_t> slots(live);
+  std::iota(slots.rbegin(),slots.rend(),0u);
+  const GuardedBytes mapped(block),mapped_fine(fine);
+  std::vector<uint8_t> back(live*stride),scan_back(live*scan_stride);
+  blocks.read_rows(mapped.data(),mapped_fine.data(),capacity,slots.data(),live,back.data());
+  blocks.read_scan_rows(mapped.data(),capacity,slots.data(),live,scan_back.data());
+  for (size_t i=0;i<live;++i) {
+    require(!std::memcmp(back.data()+i*stride,rows.data()+slots[i]*stride,stride),name+": row round trip");
+    require(!std::memcmp(scan_back.data()+i*scan_stride,scan_rows.data()+slots[i]*scan_stride,scan_stride),name+": scan row round trip");
+  }
+
+  Blocks::Scanner scanner(blocks);
+  const auto query_data=decaying_rows(queries,7);
+  for (size_t q=0;q<queries;++q) {
+    const float* query=query_data.data()+q*dimensions;
+    std::vector<float> exact(live);
+    codec.score(rows.data(),live,codec.query(query),exact.data());
+    codec.map_scores(query,exact.data(),live);
+    const auto [low,high]=std::minmax_element(exact.begin(),exact.end());
+    // Rounding errors scale with the scores, whose spread vanishes for a single row.
+    const float spread=std::max({*high-*low,std::fabs(*high),std::fabs(*low),1.f});
+    constexpr float untouched=12345.f;
+    std::vector<float> scores(live+1,untouched);
+    scanner.set_query(query);
+    scanner.score(mapped.data(),capacity,live,scores.data());
+    require(scores[live]==untouched,name+": wrote past the live slots");
+    if (!test.splits) {
+      // The scan rounds its tables to 8 bits.
+      for (size_t i=0;i<live;++i) require(std::fabs(scores[i]-exact[i])<=0.02f*spread,name+": scan score");
+      continue;
+    }
+    std::vector<uint32_t> some;
+    for (uint32_t i=0;i<live;i+=3) some.push_back(i);
+    std::vector<float> rescored=scores,detached(live);
+    scanner.rescore(mapped_fine.data(),some.data(),some.size(),rescored.data());
+    std::vector<const uint8_t*> fine_rows;
+    for (size_t i=0;i<live;++i) fine_rows.push_back(fine.data()+i*fine_stride);
+    scanner.rescore_rows(scan_rows.data(),fine_rows.data(),live,detached.data());
+    for (uint32_t i=0;i<live;++i) {
+      require(std::fabs(detached[i]-exact[i])<=1e-4f*spread,name+": detached rescoring");
+      if (i%3) require(rescored[i]==scores[i],name+": rescoring touched another slot");
+      else require(std::fabs(rescored[i]-exact[i])<=1e-4f*spread,name+": rescoring");
+    }
+  }
+}
+
+double squared_error(const std::vector<float>& a,const std::vector<float>& b) {
+  double sum=0;
+  for (size_t i=0;i<a.size();++i) sum+=double(a[i]-b[i])*(a[i]-b[i]);
+  return sum;
+}
+// A prefix reconstructs its rows worse than the whole code, but far better than their mean.
+void decode_test(const tq::TieredQ& codec,uint32_t prefix_bits) {
+  constexpr size_t count=512;
+  const Blocks blocks(codec,prefix_bits);
+  auto data=decaying_rows(count,5);
+  if (codec.config().metric==tq::TieredQMetric::cosine)  // decoded rows are normalized
+    for (size_t i=0;i<count;++i) {
+      float* row=data.data()+i*dimensions;
+      const float norm=std::sqrt(std::inner_product(row,row+dimensions,row,0.f));
+      for (uint32_t j=0;j<dimensions;++j) row[j]/=norm;
+    }
+  const auto rows=codec.encode(data.data(),count);
+  std::vector<uint8_t> scan_rows(count*blocks.scan_row_bytes()),fine_rows(count*blocks.fine_bytes());
+  blocks.split_rows(rows.data(),count,scan_rows.data(),fine_rows.data());
+  std::vector<float> whole(data.size()),prefix(data.size());
+  codec.decode(rows.data(),count,whole.data());
+  blocks.decode_scan_rows(scan_rows.data(),count,prefix.data());
+  const double energy=squared_error(data,std::vector<float>(data.size())),coarse=squared_error(data,prefix);
+  require(squared_error(data,whole)<coarse && coarse<0.5*energy,"scan row reconstruction");
+}
+
+// Recomputes a block from the documented layout, for a codec whose tiers are all 4 bits wide: one code per nibble.
+void layout_test() {
+  tq::TieredQConfig config{dimensions,4*dimensions,4};
+  config.fine_tiers=false;
+  const auto data=decaying_rows(training_rows,1);
+  const auto codec=tq::TieredQ::train(config,data.data(),training_rows);
+  const Blocks blocks(codec,dimensions);
+  constexpr size_t capacity=272,run=256,count=270;
+  const size_t stride=blocks.scan_row_bytes(),code_bytes=stride-tq::TieredQ::metadata_bytes;
+  const auto rows=codec.encode(data.data(),count);
+  std::vector<uint8_t> scan_rows(count*stride),fine(count*blocks.fine_bytes()),block(blocks.block_bytes(capacity));
+  blocks.split_rows(rows.data(),count,scan_rows.data(),fine.data());
+  blocks.write_scan_rows(block.data(),capacity,scan_rows.data(),count);
+  const size_t codes=(capacity*tq::TieredQ::metadata_bytes+Blocks::alignment-1)/Blocks::alignment*Blocks::alignment;
+  const size_t pairs=(block.size()-codes-Blocks::alignment)/capacity;
+  require(block.size()==codes+capacity*pairs+Blocks::alignment && pairs>=code_bytes,"block size");
+  for (size_t i=0;i<count;++i) {
+    const uint8_t* metadata=scan_rows.data()+i*stride+code_bytes;
+    require(block[4*capacity+i]==metadata[0] && !std::memcmp(block.data()+2*i,metadata+1,2) &&
+            !std::memcmp(block.data()+2*capacity+2*i,metadata+3,2),"metadata layout");
+    // Prefixes of one width fill their pair bytes in code order.
+    const bool tail=i>=run;
+    const uint8_t* first=block.data()+codes+(tail ? run*pairs+i-run : i);
+    if (pairs==code_bytes) for (size_t p=0;p<pairs;++p)
+      require(first[p*(tail ? capacity-run : run)]==scan_rows[i*stride+p],"code layout");
+  }
+  require(pairs==code_bytes,"layout test needs a prefix of whole nibbles");
+}
+
+template<class Call> void rejects(Call call,const char* message) {
+  try { call(); } catch (const std::exception&) { return; }
+  require(false,message);
+}
+} // namespace
+
+void tieredq_list_blocks_tests() {
+  using Metric=tq::TieredQMetric;
+  const auto data=decaying_rows(training_rows,1);
+  const Case cases[]={{"2-bit",128,0,false,false,Metric::inner_product},
+                      {"2-bit cosine",128,0,false,false,Metric::cosine},
+                      {"2-bit l2",128,0,false,false,Metric::l2},
+                      {"8-bit automatic split",512,0,true,true,Metric::inner_product},
+                      {"4-bit code, 1-bit prefix",256,64,true,true,Metric::cosine},
+                      {"6-bit code, 2-bit prefix, l2",384,128,true,true,Metric::l2}};
+  for (const auto& test:cases) {
+    tq::TieredQConfig config{dimensions,test.code_bits,4};
+    config.metric=test.metric; config.fine_tiers=test.fine_tiers;
+    if (!test.splits) config.max_scan_bits=4;
+    const auto codec=tq::TieredQ::train(config,data.data(),training_rows);
+    for (const auto& [capacity,live]:{std::pair<size_t,size_t>{16,1},{48,37},{80,80},{256,256},{272,257},{592,585}})
+      round_trip_and_score_test(test,codec,capacity,live);
+    if (test.splits) decode_test(codec,test.prefix_bits);
+    const Blocks blocks(codec,test.prefix_bits);
+    require(!blocks.block_bytes(0) && Blocks::round_capacity(17)==32,"capacity");
+    rejects([&] { blocks.block_bytes(17); },"accepted an unaligned capacity");
+    rejects([&] { Blocks(codec,1u<<20); },"accepted a prefix wider than the code");
+    rejects([&] { Blocks::Scanner(blocks).score(nullptr,16,1,nullptr); },"scanned without a query");
+  }
+  layout_test();
+}

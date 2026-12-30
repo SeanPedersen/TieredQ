@@ -174,6 +174,7 @@ struct TieredQPanels {
 };
 class TieredQRowFileWriter;
 class TieredQIndex;
+class TieredQListBlocks;
 class TieredQ {
  public:
   static TieredQ train(TieredQConfig config, const float* sample, size_t rows, uint64_t seed = 0);
@@ -305,6 +306,7 @@ class TieredQ {
  private:
   friend class TieredQIndex;
   friend class TieredQIVFIndex;
+  friend class TieredQListBlocks;
   friend struct tieredq_detail::FastQueryBasis;
   friend struct tieredq_detail::TieredQAccess;
   TieredQ() = default;
@@ -318,7 +320,7 @@ class TieredQ {
   void decode_block(const tieredq_detail::DecodeRows& in, size_t first, size_t count, TieredQReconstruction mode,
                     tieredq_detail::DecodeScratch& scratch) const;
   // Code levels scaled to projected-residual coordinates (coded_dimensions() floats).
-  void unpack_projected(const uint8_t* code, double factor, float* projected) const;
+  void unpack_projected(const tieredq_detail::DecodeRows& in, const uint8_t* code, double factor, float* projected) const;
   TieredQQuery query_multi_manifold(const float* vector) const;
   void score_multi_manifold(const uint8_t* payload, size_t count, const TieredQQuery& query,
                             float* scores, TieredQKernel kernel) const;

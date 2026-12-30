@@ -206,6 +206,7 @@ Link `TieredQ::TieredQ` via `find_package(TieredQ CONFIG REQUIRED)` or `FetchCon
 
 - `<tieredq/ivf_graph.h>` — `tq::IVFGraphIndex` (`IVFGraphFinal::sq8`, `fp16`, `tieredq`)
 - `<tieredq/tieredq.h>` — `tq::TieredQ`, `tq::TieredQIndex`, `tq::TieredQIVFIndex`
+- `<tieredq/tieredq_list_blocks.h>` — `tq::TieredQListBlocks`: scan rows in list memory you own (see below)
 - `<tieredq/tieredq_rows.h>` — `tq::TieredQRowSource`, `tq::TieredQMemoryRows`, `tq::TieredQFileRows` (`io_uring`), `tq::TieredQSQ8Rows`
 
 ```cpp
@@ -220,6 +221,28 @@ cfg.final_metric = tq::TieredQMetric::cosine;
 auto index = tq::IVFGraphIndex::build(cfg, rows, count);
 index.search(queries, nq, /*k=*/10, /*effort=*/1.0, scores, ids);
 ```
+
+### Codes in your own inverted lists
+
+`TieredQListBlocks` gives databases the fast scan kernels over memory they own, such as heap lists, read-only mappings or disk pages, without copying. The caller keeps ids, deletes, filters and top-k. The block layout is versioned and the same on every CPU.
+
+```cpp
+#include <tieredq/tieredq_list_blocks.h>
+
+tq::TieredQListBlocks lists(codec);                     // codec: a trained tq::TieredQ
+const size_t capacity = lists.round_capacity(rows);     // multiples of 16
+std::vector<uint8_t> block(lists.block_bytes(capacity));
+std::vector<uint8_t> fine(rows * lists.fine_bytes() + lists.fine_read_slack);
+for (size_t i = 0; i < rows; ++i)                       // append or overwrite single slots
+  lists.write_row(block.data(), fine.data(), capacity, i, codes + i * codec.bytes_per_vector());
+
+tq::TieredQListBlocks::Scanner scanner(lists);          // one per thread
+scanner.set_query(query);
+scanner.score(block.data(), capacity, rows, scores);    // larger is better, for every metric
+if (lists.fine_bytes()) scanner.rescore(fine.data(), candidates, count, scores);
+```
+
+Codes too wide for the kernels are split into a scanned prefix and a fine row that rescores the best `candidate_depth(k, rows)` candidates. Passing `prefix_bits` splits any code, so that the fine rows can stay on disk.
 
 ## Benchmarks
 

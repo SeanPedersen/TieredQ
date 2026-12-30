@@ -1,5 +1,6 @@
 // Shared fast-cache geometry, metadata and builders for nibble lookup.
 #pragma once
+#include "tieredq_block_array.h"
 #include "tieredq_layout.h"
 #include "tieredq_lookup_layout.h"
 #include "tieredq/tieredq.h"
@@ -18,11 +19,11 @@ struct FastScanLookupCache;
 struct FastScanCache {
   size_t count = 0, dimensions = 0, blocks = 0;
   std::shared_ptr<FastScanLookupCache> lookup; // query-specific byte tables for narrow tiers
-  // Per-document scale and correction as binary16 bits (legacy) or compact per-centroid
+  // Per-document scale and correction as binary16 bits (legacy / ListBlocks) or compact per-centroid
   // 8+8 metadata: y = f_lo[cid] + f_step[cid] * factor_q, factor = y * y; correction = c_lo[cid] + c_step[cid] * correction_q.
   bool compact_meta = false;
-  std::vector<uint16_t> factor, correction;
-  std::vector<uint8_t> factor_q, correction_q;
+  BlockArray<uint16_t> factor, correction;
+  BlockArray<uint8_t> factor_q, correction_q;
   std::vector<float> f_lo, f_step, c_lo, c_step;
   std::vector<uint8_t> cal_seen;
   float factor_at(size_t doc, int fixed_cid = -1) const {
@@ -36,7 +37,7 @@ struct FastScanCache {
     const size_t cid = fixed_cid >= 0 ? size_t(fixed_cid) : size_t(centroid[doc]);
     return c_lo[cid] + c_step[cid] * float(correction_q[doc]);
   }
-  std::vector<uint8_t> centroid;
+  BlockArray<uint8_t> centroid;
 };
 
 inline uint32_t read_code(const uint8_t* doc, uint32_t offset, uint32_t bits) {
