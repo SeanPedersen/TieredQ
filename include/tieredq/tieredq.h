@@ -444,6 +444,11 @@ class TieredQIndex {
   void finish_scores(const float* query, float* scores, size_t count) const;
   // Appends rows already encoded by codec() (bytes_per_vector() each).
   static TieredQIndex make_external_fine(TieredQ, uint32_t, uint32_t = 0);
+  // Fast storage of IVF lists: a split code's prefix rows get metadata fitted to the prefix (#54, +4 B/row), so
+  // the scan ranks its candidates better than with the full code's pair.
+  static TieredQIndex make_list_storage(TieredQ codec);
+  // Moves a split index to such metadata, recomputed from the stored codes; briefly holds both storages.
+  void refit_prefix();
   void configure_split_pieces(const std::vector<std::pair<uint32_t,uint8_t>>& pieces);
   void configure_split(const std::vector<uint32_t>& widths);
   using FineSink = std::function<void(const uint8_t*, size_t)>;

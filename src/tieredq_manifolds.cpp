@@ -1068,7 +1068,7 @@ void TieredQIVFIndex::build_multi_manifold(const RowLoader& rows, size_t count,
         TieredQ sub = model.manifold(m);
         auto docs = std::make_unique<TieredQIndex>(external_fine_ ?
             TieredQIndex::make_external_fine(sub,target_prefix_bits_,max_prefix_width_) :
-            TieredQIndex(sub,TieredQIndexMode::fast));
+            TieredQIndex::make_list_storage(sub));
         const size_t stride = sub.bytes_per_vector();
 
         auto append=[&](const uint8_t* data,size_t n) {
@@ -1564,6 +1564,7 @@ TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ model, Reader& read
       }
       if (pr.remaining()) bad("trailing multi-manifold fast payload");
     }
+    docs.refit_prefix();  // files from before #54 share the full code's metadata
     index.manifold_docs_.push_back(std::move(docs));
   }
   if (index.external_fine_) {

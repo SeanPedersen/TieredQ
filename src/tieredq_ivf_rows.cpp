@@ -31,9 +31,10 @@ void TieredQIVFIndex::document_rows(const uint32_t* documents,size_t count,uint8
     const size_t pstride=fine.prefix.bytes_per_vector();
     std::vector<uint8_t> prefix_rows(tieredq_detail::product(count,pstride));
     fine.reader->read(*documents_.fast_,documents,count,prefix_rows.data(),cids.empty() ? nullptr : cids.data());
-    std::vector<uint8_t> fine_rows(tieredq_detail::product(count,fine.fine_bytes));
+    const size_t fine_stride=fine.fine_row_bytes();
+    std::vector<uint8_t> fine_rows(tieredq_detail::product(count,fine_stride));
     for (size_t i=0;i<count;++i)
-      std::memcpy(fine_rows.data()+i*fine.fine_bytes,documents_.fine_.data()+size_t(documents[i])*fine.fine_bytes,fine.fine_bytes);
+      std::memcpy(fine_rows.data()+i*fine_stride,documents_.fine_.data()+size_t(documents[i])*fine_stride,fine_stride);
     fine.join(model,prefix_rows.data(),fine_rows.data(),count,rows);
     return;
   }

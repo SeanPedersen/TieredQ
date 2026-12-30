@@ -74,7 +74,7 @@ std::vector<uint32_t> probe_order(const float* closeness,const std::vector<uint3
 } // namespace
 
 TieredQIVFIndex::TieredQIVFIndex(TieredQ codec,uint32_t lists,uint64_t seed)
-    : documents_(std::move(codec),TieredQIndexMode::fast),
+    : documents_(TieredQIndex::make_list_storage(std::move(codec))),
       coarse_lists_(lists),seed_(seed),
       input_space_coarse_(lists && documents_.codec().config().metric==TieredQMetric::l2) {
   if (lists>=TieredQRouterConfig::automatic_lists) router_config_=std::make_shared<const TieredQRouterConfig>();
@@ -522,7 +522,7 @@ void TieredQIVFIndex::encode_lists(const RowLoader& rows,size_t count,TieredQRow
   std::fill(source.begin()+count,source.end(),count ? source[count-1] : 0);
   // Documents go to the fast storage a chunk at a time, so a build holds one chunk of codes besides it.
   TieredQIndex documents=external_fine_ ? TieredQIndex::make_external_fine(model,target_prefix_bits_,max_prefix_width_) :
-      TieredQIndex(model,TieredQIndexMode::fast);
+      TieredQIndex::make_list_storage(model);
   std::vector<uint8_t> chunk_codes;
   for (size_t first=0;first<stored;first+=ivf_build_chunk) {
     const size_t n=std::min(ivf_build_chunk,stored-first);
@@ -870,6 +870,7 @@ TieredQIVFIndex TieredQIVFIndex::read_lists(TieredQ model,Reader& reader) {
   if (configured>1 || (configured && !coarse)) bad("invalid IVF router section");
   if (configured) index.read_router(reader);
   index.documents_.read_fast_payload(reader,stored,!coarse);
+  index.documents_.refit_prefix();  // files from before #54 share the full code's metadata
   index.external_fine_=index.documents_.is_external_fine();
   index.target_prefix_bits_=index.documents_.target_prefix_bits_;
   return index;

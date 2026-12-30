@@ -11,6 +11,7 @@ constexpr uint32_t fast_flag_fine_tiers = 2;
 constexpr uint32_t fast_flag_compact_meta = 4;
 constexpr uint32_t fast_flag_external_fine = 8;
 constexpr uint32_t fast_flag_custom_split = 16;
+constexpr uint32_t fast_flag_refitted_prefix = 32;
 constexpr size_t fast_metadata_bytes=sizeof(uint16_t)*2+sizeof(uint8_t);
 constexpr size_t fast_compact_metadata_bytes=sizeof(uint8_t)*2+sizeof(uint8_t);
 inline size_t fast_storage_bytes(const FastScanCache& cache) {

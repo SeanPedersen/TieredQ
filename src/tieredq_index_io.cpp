@@ -15,6 +15,7 @@ std::vector<uint8_t> TieredQIndex::fast_payload() const {
   if (implicit) flags|=tieredq_detail::fast_flag_implicit_centroid;
   if (fine_tiers_) flags|=tieredq_detail::fast_flag_fine_tiers;
   if (storage->compact_meta) flags|=tieredq_detail::fast_flag_compact_meta;
+  if (fine_tiers_ && fine_tiers_->refitted && !external_fine_) flags|=tieredq_detail::fast_flag_refitted_prefix;
   std::vector<std::pair<uint32_t,uint8_t>> pieces;
   if (fine_tiers_ && (external_fine_ || target_prefix_bits_)) {
     flags|=tieredq_detail::fast_flag_custom_split;
@@ -24,7 +25,7 @@ std::vector<uint8_t> TieredQIndex::fast_payload() const {
   auto payload=tieredq_detail::serialize_fast_storage(*storage,flags,pieces);
   if (!fine_tiers_ || external_fine_) return payload;
   tieredq_detail::Writer fine{std::move(payload)};
-  tieredq_detail::write_fast_bytes(fine,std::span(fine_).first(product(size(),fine_tiers_->fine_bytes)));
+  tieredq_detail::write_fast_bytes(fine,std::span(fine_).first(product(size(),fine_bytes())));
   return std::move(fine.data);
 }
 void TieredQIndex::save(const std::string& path) const {

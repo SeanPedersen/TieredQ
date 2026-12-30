@@ -60,7 +60,33 @@ void same_up_to_ties(const Results& a,const Results& b,const char* message) {
     }
   }
 }
-// Full probe equals the flat fast index; single and batched searches agree.
+// Codes wider than a nibble scan a prefix first. The IVF fits that prefix its own metadata (#54) and the flat index does
+// not, so their shortlists differ.
+bool splits(const TieredQ& codec) {
+  constexpr uint32_t nibble_bits=4;
+  return std::any_of(codec.tiers().begin(),codec.tiers().end(),[](const auto& tier) { return tier.bits>nibble_bits; });
+}
+// A split IVF's full probe keeps at least the flat index's share of the full code's top k. Rows both return have equal
+// scores where the flat index also rescores with binary16 metadata (above 2.25 bits per dimension).
+void better_shortlist(const TieredQ& codec,const std::vector<float>& data,const std::vector<float>& probes,
+                      const Results& ivf,const Results& flat) {
+  constexpr double tolerance=0.01;
+  const bool binary16=codec.config().code_bits*4>codec.config().dimensions*9;
+  TieredQIndex full(codec,TieredQIndexMode::full); full.add(data.data(),rows);
+  size_t ivf_agree=0,flat_agree=0;
+  for (size_t q=0;q<queries;++q) {
+    const auto exact=full.search(probes.data()+q*dimensions,k);
+    const auto listed=[&](uint32_t id) { return std::any_of(exact.begin(),exact.end(),[&](const auto& hit) { return hit.id==id; }); };
+    for (size_t i=q*k;i<(q+1)*k;++i) {
+      ivf_agree+=listed(ivf.ids[i]); flat_agree+=listed(flat.ids[i]);
+      const auto begin=flat.ids.begin()+q*k,match=std::find(begin,begin+k,ivf.ids[i]);
+      if (binary16 && match!=begin+k)
+        require(flat.scores[size_t(match-flat.ids.begin())]==ivf.scores[i],"split IVF and flat index score a row differently");
+    }
+  }
+  require(double(ivf_agree)>=double(flat_agree)-tolerance*queries*k,"split IVF finds fewer of the full code's neighbours than the flat index");
+}
+// Full probe equals the flat fast index for unsplit codes; single and batched searches agree.
 void full_probe_test(TieredQMetric metric,uint32_t code_bits,uint32_t lists=0) {
   const auto codec=train(metric,code_bits);
   const auto data=clustered_rows(rows,11),probes=clustered_rows(queries,13);
@@ -77,7 +103,8 @@ void full_probe_test(TieredQMetric metric,uint32_t code_bits,uint32_t lists=0) {
   Results expected{std::vector<float>(queries*k),std::vector<uint32_t>(queries*k)};
   flat.search_batch(probes.data(),queries,k,expected.scores.data(),expected.ids.data());
   const auto full=run(ivf,probes,list_count);
-  same(full,expected,"full-probe IVF differs from the flat fast index");
+  if (splits(codec)) better_shortlist(codec,data,probes,full,expected);
+  else same(full,expected,"full-probe IVF differs from the flat fast index");
   for (size_t q=0;q<queries;++q) {
     const auto hits=ivf.search(probes.data()+q*dimensions,k,list_count);
     require(hits.size()==k,"single IVF search size");
@@ -185,7 +212,9 @@ void fixed_lists_test(TieredQMetric metric) {
   const auto probes=clustered_rows(queries,43);
   Results expected{std::vector<float>(queries*k),std::vector<uint32_t>(queries*k)};
   flat.search_batch(probes.data(),queries,k,expected.scores.data(),expected.ids.data());
-  same_up_to_ties(run(fresh,probes,lists),expected,"full probe over fixed lists differs from the flat index");
+  const auto full=run(fresh,probes,lists);
+  if (splits(codec)) better_shortlist(codec,second,probes,full,expected);
+  else same_up_to_ties(full,expected,"full probe over fixed lists differs from the flat index");
   bool rejected=false;
   try { TieredQIVFIndex plain(codec); plain.train_lists(sample.data(),rows); } catch (const std::runtime_error&) { rejected=true; }
   require(rejected,"train_lists without coarse lists accepted");

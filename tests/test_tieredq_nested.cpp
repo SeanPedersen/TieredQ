@@ -103,7 +103,12 @@ void prefix_coverage_test(TieredQMetric metric,uint32_t manifolds) {
       [&](const uint32_t* ids,size_t count,float* out) {
         for (size_t i=0;i<count;++i) std::copy_n(data.data()+size_t(ids[i])*dimensions,dimensions,out+i*dimensions);
       },rows);
-  const auto narrow=built(train(data,prefix_bits,metric),data);
+  // The nibble cap keeps the standalone model to one pass, as the prefix scan is; wider tiers would rescore.
+  constexpr uint32_t nibble_bits=4;
+  auto narrow_config=TieredQConfig::target_code_bits(dimensions,prefix_bits);
+  narrow_config.num_centroids=centroids; narrow_config.metric=metric; narrow_config.fine_tiers=false;
+  narrow_config.max_scan_bits=nibble_bits;
+  const auto narrow=built(TieredQ::train(narrow_config,data.data(),rows,seed),data);
   std::vector<float> scores(probes_count*shortlist);
   std::vector<uint32_t> ids(probes_count*shortlist);
   auto coverage=[&] {

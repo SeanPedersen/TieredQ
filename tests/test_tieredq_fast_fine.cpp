@@ -2,6 +2,7 @@
 // the scanned prefix candidates at every prefix width, batch/single agreement, rejected targets and indexes, the
 // flat and IVF indexes' and fast blocks' agreement, and persistence.
 #include "tieredq/tieredq.h"
+#include "portable_normal.h"
 #include "tieredq_fast_fine.h"
 #include "tieredq_train_codebook.h"
 #include "tieredq_train_codebook_data.h"
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -182,6 +184,45 @@ void ivf_test(const tq::TieredQ& codec,const std::vector<float>& data,const std:
       require(again_ids==ids && again_scores==scores,"fine-tier IVF changed hits on reload");
     }
   }
+}
+
+// Split IVF files written before #54 shared the full code's metadata with the prefix scan. Loading refits the prefix
+// rows from the stored codes: hits whose candidates cover every row keep their scores, and the upgraded index persists.
+// tests/data files hold u64 index bytes, the index, then the old build's ids and scores for these queries.
+void legacy_split_test(const std::string& file) {
+  constexpr uint32_t file_dimensions=32,query_seed=55;
+  constexpr size_t file_rows=128,file_queries=8;
+  constexpr double query_decay=0.85;
+  std::ifstream in(std::string(TIEREDQ_TEST_DATA)+"/"+file,std::ios::binary);
+  uint64_t length=0;
+  in.read(reinterpret_cast<char*>(&length),sizeof length);
+  require(bool(in),"missing legacy split fixture");
+  std::vector<uint8_t> bytes(length);
+  std::vector<uint32_t> old_ids(file_queries*k); std::vector<float> old_scores(file_queries*k);
+  in.read(reinterpret_cast<char*>(bytes.data()),std::streamsize(length));
+  in.read(reinterpret_cast<char*>(old_ids.data()),std::streamsize(old_ids.size()*sizeof(uint32_t)));
+  in.read(reinterpret_cast<char*>(old_scores.data()),std::streamsize(old_scores.size()*sizeof(float)));
+  require(bool(in),"truncated legacy split fixture");
+  std::mt19937 random(query_seed); PortableNormal normal;
+  std::vector<float> probe(file_queries*file_dimensions);
+  for (size_t i=0;i<probe.size();++i) probe[i]=float(normal(random)*std::pow(query_decay,i%file_dimensions));
+
+  const auto index=tq::TieredQIVFIndex::deserialize(bytes);
+  require(index.size()==file_rows,"legacy split index changed its row count");
+  const auto check=[&](const tq::TieredQIVFIndex& loaded) {
+    std::vector<uint32_t> ids(file_queries*k); std::vector<float> scores(file_queries*k);
+    loaded.search_batch(probe.data(),file_queries,k,loaded.lists(),scores.data(),ids.data());
+    require(ids==old_ids,"legacy split index changed its hits");
+    for (size_t i=0;i<scores.size();++i)
+      require(std::fabs(scores[i]-old_scores[i])<=score_tolerance*(1+std::fabs(old_scores[i])),"legacy split index changed its scores");
+  };
+  check(index);
+  const auto upgraded=index.serialize();
+  require(upgraded.size()>=bytes.size()+file_rows*tq::tieredq_detail::FastFine::full_metadata_bytes,
+          "legacy split index kept the shared metadata");
+  const auto reloaded=tq::TieredQIVFIndex::deserialize(upgraded);
+  check(reloaded);
+  require(reloaded.serialize()==upgraded,"upgraded split index does not round-trip");
 }
 
 // Fine-tier fast search of a fast target (per-tier prefix scan) or a full target (nibble prefix scan): batch equals single
@@ -599,6 +640,7 @@ void tieredq_fast_fine_tests() {
   }
   explicit_prefix_test();
   refined_book_test();
+  for (const char* file:{"ivf-v6-split.bin","ivf-v7-split.bin"}) legacy_split_test(file);
   policy_test();
   tiny_wide_test();
   for (uint32_t bits_per_dim=tq::tieredq_detail::min_fine_prefix_bits;bits_per_dim<=tq::tieredq_detail::widest_code_bits;++bits_per_dim)
