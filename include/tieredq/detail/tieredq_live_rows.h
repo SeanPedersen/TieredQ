@@ -46,15 +46,30 @@ std::shared_ptr<const RowDocuments> extended(std::shared_ptr<const RowDocuments>
 // Unique per index content, so that a filter serves an unchanged index and its copies only.
 uint64_t next_revision();
 
+// How far rows sit from the trained model that stores them: the last build's rows, and the ones added since.
+struct TrainingFit {
+  static constexpr size_t sample_rows = 2048;  // measured where measuring every row would cost much
+  uint64_t rows = 0, added = 0;                // rows 0: unknown, as in files from before #54
+  double distance = 0, added_distance = 0;     // mean squared distances
+  double imbalance = 0;                        // of the built lists
+  bool known() const { return rows != 0; }
+  void add(size_t count, double mean_distance);
+  // Row numbers to measure of count rows, evenly spread.
+  static std::vector<uint32_t> sample(size_t count);
+};
+// Mean list length a row sees over the mean list length: 1 for equal lists.
+double list_imbalance(const std::vector<uint32_t>& list_rows);
+
 class LiveRows {
  public:
+  TrainingFit training;
   // Rows 0..rows, all live, with their row numbers as ids.
   void reset(size_t rows);
   size_t rows() const { return rows_; }
   size_t live() const { return rows_ - dead_count_; }
   bool any_dead() const { return dead_count_ != 0; }
-  // Whether ids are row numbers and nothing was deleted, so there is nothing to save.
-  bool plain() const { return !explicit_ && !dead_count_; }
+  // Whether ids are row numbers, nothing was deleted and the training is unknown, so there is nothing to save.
+  bool plain() const { return !explicit_ && !dead_count_ && !training.known(); }
   bool alive(size_t row) const { return dead_.empty() || !test_bit(dead_.data(), row); }
   uint64_t id(size_t row) const { return explicit_ ? ids_[row] : row; }
   // The live row holding id.

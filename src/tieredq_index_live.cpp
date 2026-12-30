@@ -4,6 +4,7 @@
 #include "tieredq_heap.h"
 #include "tieredq_io.h"
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -45,6 +46,46 @@ template<class Change> void change_bit(DocumentBits& bits,const RowDocuments* pl
   else change(bits.front(),row);
 }
 }
+
+double TieredQ::mean_code_distance(const float* rows,size_t count) const {
+  const size_t d=config().dimensions;
+  const auto sample=tieredq_detail::TrainingFit::sample(count);
+  if (sample.empty()) return 0;
+  std::vector<float> input(tieredq_detail::product(sample.size(),d)),decoded(input.size());
+  for (size_t i=0;i<sample.size();++i) std::copy_n(rows+size_t(sample[i])*d,d,input.data()+i*d);
+  decode(encode(input.data(),sample.size()).data(),sample.size(),decoded.data());
+  double total=0;
+  for (size_t i=0;i<sample.size();++i) {
+    const float* row=input.data()+i*d;
+    double norm2=0;
+    for (size_t j=0;j<d;++j) norm2+=double(row[j])*row[j];
+    const double scale=config().metric==TieredQMetric::cosine && norm2>0 ? 1/std::sqrt(norm2) : 1;
+    for (size_t j=0;j<d;++j) {
+      const double off=row[j]*scale-decoded[i*d+j];
+      total+=off*off;
+    }
+  }
+  return total/double(sample.size());
+}
+
+namespace tieredq_detail {
+TieredQDrift drift_of(const LiveRows& rows,size_t pending,double imbalance) {
+  const double stored=double(std::max<size_t>(1,rows.rows()));
+  const TrainingFit& fit=rows.training;
+  TieredQDrift drift;
+  drift.pending_share=double(pending)/stored;
+  drift.deleted_share=double(rows.rows()-rows.live())/stored;
+  drift.imbalance=imbalance;
+  drift.known=fit.known();
+  if (!drift.known) return drift;
+  drift.grown_share=double(fit.added)/double(fit.rows);
+  drift.built_imbalance=fit.imbalance;
+  if (fit.added && fit.distance>0) drift.distance_ratio=fit.added_distance/fit.distance;
+  return drift;
+}
+}
+
+TieredQDrift TieredQIndex::drift() const { return tieredq_detail::drift_of(rows_.ids,0,0); }
 
 void TieredQIndex::set_live_documents() {
   if (!rows_.ids.any_dead()) return;

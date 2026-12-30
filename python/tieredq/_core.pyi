@@ -110,6 +110,16 @@ class TieredQIndex:
 
     def __setstate__(self, arg: bytes, /) -> None: ...
 
+    def drift(self) -> dict:
+        """
+        Whether the index still fits its rows. compact() clears pending_share (rows added since the build or the last
+        compact(), which searches scan apart) and deleted_share. Only a build on the vectors changes the rest:
+        grown_share, the rows added since the build over the rows built; distance_ratio, the mean squared distance of
+        added rows to the trained model over that of the built rows (1: they fit as well); imbalance and
+        built_imbalance, a list's expected scan over that of equal lists (0: no lists). None: a file from before
+        these were kept.
+        """
+
     def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> None:
         """
         Adds rows under uint64 ids. An id that is in the index or repeated raises ValueError and nothing is added.
@@ -534,6 +544,16 @@ class TieredQIVFIndex:
         padded ids are ignored). Needs no attached refine rows.
         """
 
+    def drift(self) -> dict:
+        """
+        Whether the index still fits its rows. compact() clears pending_share (rows added since the build or the last
+        compact(), which searches scan apart) and deleted_share. Only a build on the vectors changes the rest:
+        grown_share, the rows added since the build over the rows built; distance_ratio, the mean squared distance of
+        added rows to the trained model over that of the built rows (1: they fit as well); imbalance and
+        built_imbalance, a list's expected scan over that of equal lists (0: no lists). None: a file from before
+        these were kept.
+        """
+
     def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> None:
         """
         Adds rows under uint64 ids. An id that is in the index or repeated raises ValueError and nothing is added.
@@ -689,6 +709,16 @@ class IVFGraphIndex:
     def __getstate__(self) -> bytes: ...
 
     def __setstate__(self, arg: bytes, /) -> None: ...
+
+    def drift(self) -> dict:
+        """
+        Whether the index still fits its rows. compact() clears pending_share (rows added since the build or the last
+        compact(), which searches scan apart) and deleted_share. Only a build on the vectors changes the rest:
+        grown_share, the rows added since the build over the rows built; distance_ratio, the mean squared distance of
+        added rows to the trained model over that of the built rows (1: they fit as well); imbalance and
+        built_imbalance, a list's expected scan over that of equal lists (0: no lists). None: a file from before
+        these were kept.
+        """
 
     def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> None:
         """

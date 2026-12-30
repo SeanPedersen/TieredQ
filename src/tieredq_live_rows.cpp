@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -46,6 +47,27 @@ std::shared_ptr<const RowDocuments> extended(std::shared_ptr<const RowDocuments>
 uint64_t next_revision() {
   static std::atomic<uint64_t> revisions{0};
   return ++revisions;
+}
+
+void TrainingFit::add(size_t count, double mean_distance) {
+  if (!known() || !count) return;
+  added += count;
+  added_distance += (mean_distance - added_distance) * double(count) / double(added);
+}
+
+std::vector<uint32_t> TrainingFit::sample(size_t count) {
+  std::vector<uint32_t> rows(std::min(count, sample_rows));
+  for (size_t i = 0; i < rows.size(); ++i) rows[i] = uint32_t(i * count / rows.size());
+  return rows;
+}
+
+double list_imbalance(const std::vector<uint32_t>& list_rows) {
+  double rows = 0, squares = 0;
+  for (const double count : list_rows) {
+    rows += count;
+    squares += count * count;
+  }
+  return rows > 0 ? squares * double(list_rows.size()) / (rows * rows) : 0;
 }
 
 void LiveRows::reset(size_t rows) {
@@ -125,7 +147,7 @@ void LiveRows::append(const uint64_t* ids, size_t count) {
 }
 
 LiveRows LiveRows::compacted() const {
-  if (plain()) return *this;
+  if (!explicit_ && !dead_count_) return *this;
   LiveRows out;
   out.explicit_ = true;
   out.ids_.reserve(live());
@@ -133,6 +155,7 @@ LiveRows LiveRows::compacted() const {
     if (alive(row)) out.ids_.push_back(id(row));
   out.rows_ = out.ids_.size();
   out.next_id_ = next_id_;
+  out.training = training;
   out.rehash();
   return out;
 }
@@ -148,6 +171,9 @@ void LiveRows::write(Writer& writer) const {
   for (uint64_t id : ids_) writer.u64(id);
   writer.u32(dead_count_ != 0);
   if (dead_count_) for (uint64_t word : dead_) writer.u64(word);
+  writer.u64(training.rows);
+  writer.u64(training.added);
+  for (double value : {training.distance, training.added_distance, training.imbalance}) writer.u64(std::bit_cast<uint64_t>(value));
 }
 
 template<class Reader> LiveRows LiveRows::read(Reader& reader) {
@@ -169,6 +195,12 @@ template<class Reader> LiveRows LiveRows::read(Reader& reader) {
     words(out.dead_, bit_words(out.rows_));
     out.dead_count_ = count_bits(out.dead_.data(), 0, out.dead_.size() * word_bits);
     if (out.dead_count_ != count_bits(out.dead_.data(), 0, out.rows_)) bad("invalid deleted rows");
+  }
+  out.training.rows = reader.u64();
+  out.training.added = reader.u64();
+  for (double* value : {&out.training.distance, &out.training.added_distance, &out.training.imbalance}) {
+    *value = std::bit_cast<double>(reader.u64());
+    if (!std::isfinite(*value) || *value < 0) bad("invalid training fit");
   }
   if (!given) return out;
   out.explicit_ = true;

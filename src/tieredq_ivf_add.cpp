@@ -70,6 +70,7 @@ void TieredQIVFIndex::add(const float* rows,size_t count,const uint64_t* ids,con
     build(row_loader,count,tier_path);
     fixed_lists_=fixed;
     numbered.append(ids,count);
+    numbered.training=live_.training;
     live_=std::move(numbered);
     if (external_fine_ && !tier_) attach_tier(build_tier(row_loader));
     return;
@@ -87,6 +88,16 @@ void TieredQIVFIndex::add(const float* rows,size_t count,const uint64_t* ids,con
   for (size_t first=0;first<count;first+=add_chunk_rows)
     add_chunk(rows+first*d,std::min(add_chunk_rows,count-first),nearest.empty() ? nullptr : nearest.data()+first,
               ids ? ids+first : nullptr);
+  if (live_.training.known()) {
+    const auto sample=tieredq_detail::TrainingFit::sample(count);
+    std::vector<float> measured(product(sample.size(),d));
+    std::vector<uint32_t> lists_of(nearest.empty() ? 0 : sample.size());
+    for (size_t i=0;i<sample.size();++i) {
+      std::copy_n(rows+size_t(sample[i])*d,d,measured.data()+i*d);
+      if (!nearest.empty()) lists_of[i]=nearest[sample[i]];
+    }
+    live_.training.add(count,mean_distance(measured.data(),sample.size(),lists_of.data()));
+  }
   revision_=tieredq_detail::next_revision();
 }
 

@@ -53,4 +53,6 @@ void decode_cell(const IVFGraphIndex::State& s, size_t position, float* centroid
 void finalize_sketch_terms(IVFGraphIndex::State& s, SketchTermBuffers& terms);
 // SQ8 (per-dimension min/max), FP16, or TieredQ rows in record order.
 void encode_final(IVFGraphIndex::State& s, const float* rows);
+// Records how far the built rows sit from their lists, for drift().
+void measure_training(IVFGraphIndex::State& s, const float* rows);
 }  // namespace tq::ivf_graph

@@ -521,6 +521,14 @@ void TieredQIVFIndex::build(const RowLoader& rows,size_t count,const std::string
   if (codec().manifolds()>1) build_multi_manifold(rows,count,writer ? &*writer : nullptr,full,stride);
   else encode_lists(rows,count,writer ? &*writer : nullptr,full,stride);
   reset_live_rows();
+  if (count) {
+    auto sample=tieredq_detail::TrainingFit::sample(count);
+    std::vector<float> measured(product(sample.size(),codec().config().dimensions));
+    rows(sample.data(),sample.size(),measured.data());
+    const auto nearest=coarse_lists_ ? nearest_lists(measured.data(),sample.size()) : std::vector<uint32_t>();
+    live_.training={.rows=count,.distance=mean_distance(measured.data(),sample.size(),nearest.data()),
+                    .imbalance=tieredq_detail::list_imbalance(list_rows_)};
+  }
   if (writer) {
     writer->finish(tier_fingerprint());
     attach_written_tier(tier_path,read_as);

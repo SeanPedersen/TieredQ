@@ -11,6 +11,7 @@ INITIAL_ROWS = 257
 CODE_WORD_BITS = 32
 CODE_WORD_BYTES = 4
 FAST_PAYLOAD_VERSION = 8
+LIVE_ROWS_BYTES = 64  # ids by row number, nothing deleted, and the training fit, before the fast payload
 FAST_METADATA_BYTES = 2 * np.dtype(np.float16).itemsize + np.dtype(np.uint8).itemsize
 
 
@@ -120,7 +121,7 @@ def check_wide_split(code_bits, metric, tmp_path):
     path = tmp_path / "index.tq"
     index.save(str(path))
     data = path.read_bytes()
-    payload = struct.unpack_from("<Q", data, 32)[0]
+    payload = struct.unpack_from("<Q", data, 32)[0] + LIVE_ROWS_BYTES
     version, flags = struct.unpack_from("<II", data, payload)
     assert version == FAST_PAYLOAD_VERSION and flags & 2
     queries = rows[:16]
@@ -174,7 +175,7 @@ def test_rejects_malformed_fast_only_files(tmp_path, corruption):
     path = tmp_path / "index.tq"
     index.save(str(path))
     data = bytearray(path.read_bytes())
-    payload = struct.unpack_from("<Q", data, 32)[0]
+    payload = struct.unpack_from("<Q", data, 32)[0] + LIVE_ROWS_BYTES
     assert struct.unpack_from("<II", data, payload) == (FAST_PAYLOAD_VERSION, 0)
     padded = struct.unpack_from("<Q", data, payload + 8)[0]
     invalid_flags = {"unknown_flag": 0x8000, "external_fine": 8, "custom_split": 16, "implicit_centroid": 1}
@@ -190,7 +191,7 @@ def test_rejects_malformed_fast_only_files(tmp_path, corruption):
         data[payload + 32 + padded * 4] = 255
     else:
         data.append(0)
-        struct.pack_into("<Q", data, 40, len(data) - payload)
+        struct.pack_into("<Q", data, 40, len(data) - payload + LIVE_ROWS_BYTES)
     rewrite_payload_checksum(data)
     path.write_bytes(data)
     if isinstance(corruption, int):

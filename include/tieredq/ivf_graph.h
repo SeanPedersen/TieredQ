@@ -119,6 +119,7 @@ class IVFGraphIndex {
 
   size_t size() const;       // stored rows, deleted ones included
   size_t live_size() const;
+  TieredQDrift drift() const;
   size_t added_rows() const;    // stored rows behind the built ones
   size_t clipped_rows() const;  // sq8 rows added with values outside the trained range that cost more than rounding does
   uint32_t dimensions() const;

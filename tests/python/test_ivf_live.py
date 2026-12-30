@@ -257,3 +257,41 @@ def test_bytes_and_pickle(tmp_path):
         damaged[len(damaged) // 2] ^= 1
         with pytest.raises(RuntimeError, match="checksum"):
             type(index).from_bytes(bytes(damaged))
+
+
+def test_drift(tmp_path):
+    rng = np.random.default_rng(5)  # enough rows that the models do not overfit the built ones
+    rows = (rng.normal(size=(6000, DIMENSIONS)) * np.exp(-np.arange(DIMENSIONS) / 8)).astype(np.float32)
+    same, moved = rows[4000:], rows[4000:] + 4 * rng.normal(size=DIMENSIONS).astype(np.float32)
+    build = dict(metric="l2", lists=8)
+    for make in (lambda: TieredQIndex(DIMENSIONS, 4 * DIMENSIONS, metric="l2"),
+                 lambda: TieredQIVFIndex(DIMENSIONS, 4 * DIMENSIONS, **build),
+                 lambda: TieredQIVFIndex(DIMENSIONS, 4 * DIMENSIONS, metric="l2", lists=0),
+                 lambda: TieredQIVFIndex(DIMENSIONS, 4 * DIMENSIONS, manifolds=2, **build), None):
+        def built():
+            if make is None:
+                return IVFGraphIndex.build(rows[:4000], coarse_lists=4)
+            index = make()
+            index.add(rows[:4000])
+            return index
+
+        index = built()
+        flat = isinstance(index, TieredQIndex)
+        fresh = index.drift()
+        assert fresh["pending_share"] == fresh["deleted_share"] == fresh["grown_share"] == 0
+        assert fresh["distance_ratio"] == 1 and (fresh["imbalance"] == 0 if flat else fresh["imbalance"] >= 1)
+        assert fresh["imbalance"] == pytest.approx(fresh["built_imbalance"])
+        index.save(tmp_path / "index.tq")
+        index = type(index).load(tmp_path / "index.tq")
+        index.add(same)
+        index.remove(np.arange(600, dtype=np.uint64))
+        drift = index.drift()
+        assert drift["grown_share"] == 0.5 and drift["deleted_share"] == pytest.approx(0.1)
+        assert drift["pending_share"] == (0 if flat else pytest.approx(1 / 3))
+        assert 0.7 < drift["distance_ratio"] < 1.5
+        index.compact()
+        assert index.drift()["pending_share"] == index.drift()["deleted_share"] == 0
+        assert index.drift()["distance_ratio"] == drift["distance_ratio"]
+        shifted = built()
+        shifted.add(moved)
+        assert shifted.drift()["distance_ratio"] > 1.5 * drift["distance_ratio"]

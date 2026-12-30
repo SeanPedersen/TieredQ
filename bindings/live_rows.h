@@ -73,6 +73,27 @@ template<class Self> void bind_live_rows(nb::class_<Self>& index) {
     return self.read([id](const auto& i) { return i.contains(id); });
   };
   index
+      .def("drift", [](const Self& self) {
+        tq::TieredQDrift drift;
+        {
+          nb::gil_scoped_release release;
+          drift = self.read([](const auto& i) { return i.drift(); });
+        }
+        const auto known = [&](double value) { return drift.known ? nb::cast(value) : nb::none(); };
+        nb::dict out;
+        out["pending_share"] = drift.pending_share;
+        out["deleted_share"] = drift.deleted_share;
+        out["grown_share"] = known(drift.grown_share);
+        out["distance_ratio"] = known(drift.distance_ratio);
+        out["imbalance"] = drift.imbalance;
+        out["built_imbalance"] = known(drift.built_imbalance);
+        return out;
+      }, "Whether the index still fits its rows. compact() clears pending_share (rows added since the build or the last\n"
+         "compact(), which searches scan apart) and deleted_share. Only a build on the vectors changes the rest:\n"
+         "grown_share, the rows added since the build over the rows built; distance_ratio, the mean squared distance of\n"
+         "added rows to the trained model over that of the built rows (1: they fit as well); imbalance and\n"
+         "built_imbalance, a list's expected scan over that of equal lists (0: no lists). None: a file from before\n"
+         "these were kept.")
       .def("add_with_ids", [](Self& self, Matrix rows, IdVector ids) {
         nb::gil_scoped_release release;
         self.add(rows, ids);

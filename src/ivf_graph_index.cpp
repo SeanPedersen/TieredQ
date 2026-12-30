@@ -1,4 +1,5 @@
 // IVFGraphIndex: batched search over thread pool workers, accessors and the versioned, checksummed byte format.
+#include "ivf_graph_build.h"
 #include "ivf_graph_engine.h"
 #include "ivf_graph_state.h"
 #include "tieredq_io.h"
@@ -116,7 +117,9 @@ IVFGraphIndex& IVFGraphIndex::operator=(IVFGraphIndex&&) noexcept = default;
 IVFGraphIndex::~IVFGraphIndex() = default;
 
 IVFGraphIndex IVFGraphIndex::build(const IVFGraphConfig& config, const float* rows, size_t count) {
-  return IVFGraphIndex(ivf_graph::build_state(config, rows, count));
+  IVFGraphIndex index(ivf_graph::build_state(config, rows, count));
+  ivf_graph::measure_training(*index.state_, rows);
+  return index;
 }
 
 IVFGraphSearch IVFGraphIndex::search_params(double effort) const {

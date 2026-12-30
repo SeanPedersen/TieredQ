@@ -297,7 +297,7 @@ void reject_legacy_ivf_versions_test() {
   uint64_t model_size=0;
   for (size_t i=0;i<8;++i) model_size|=uint64_t(bytes.at(i))<<(8*i);
   const size_t offset=8+model_size;
-  require(bytes.at(offset)==6,"expected packed IVF version 6");
+  require(bytes.at(offset)==9,"expected an IVF payload that starts with its live rows");
   for (uint32_t version:{2u,3u,4u,5u,99u}) {
     bytes[offset]=uint8_t(version);
     bool rejected=false;

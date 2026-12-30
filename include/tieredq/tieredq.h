@@ -235,6 +235,8 @@ class TieredQ {
   // Optional output receives the stored, rounded centroid correction for each row.
   // Metadata uses round-to-nearest-even binary16 and rejects overflow/nonfinite values.
   void encode(const float* rows, size_t count, uint8_t* out, float* corrections = nullptr) const;
+  // Mean squared distance between rows (normalized for cosine) and their codes, over a sample of a large batch.
+  double mean_code_distance(const float* rows, size_t count) const;
   TieredQQuery query(const float* vector) const;
   // Projection and centroid terms without LUTs or scan groups, for weight-based fast scans.
   // Use query() to prepare input for score() and score_planes().
@@ -379,6 +381,19 @@ class TieredQ {
   uint32_t local_centroids_stride_ = 0;
   size_t manifold_code_bytes_ = 0;
 };
+
+// Whether an index still fits its rows: compact() brings pending_share and deleted_share to 0, and only build() on the
+// vectors retrains the model that the other values describe.
+struct TieredQDrift {
+  double pending_share = 0;    // stored rows added since the build or the last compact() that searches scan apart
+  double deleted_share = 0;    // stored rows that are deleted
+  double grown_share = 0;      // rows added since the build, also compacted ones, over the rows it trained on
+  double distance_ratio = 1;   // mean squared distance to the trained model, added rows over built ones; 1: they fit as well
+  double imbalance = 0;        // expected scan of a list over that of equal lists, now and when built (0: no lists)
+  double built_imbalance = 0;
+  bool known = false;          // false for files from before these were kept: grown_share, distance_ratio, built_imbalance
+};
+namespace tieredq_detail { TieredQDrift drift_of(const LiveRows& rows, size_t pending, double imbalance); }
 // An allow list prepared by an index's make_filter(), reusable across searches until the index changes.
 class TieredQFilter {
  public:
@@ -439,6 +454,7 @@ class TieredQIndex {
   void add(const float* rows, size_t count, const uint64_t* ids = nullptr);
   // Searches that write uint64 ids return caller ids; the others count stored rows, deleted ones included. Deleted
   // rows are never returned: batches of the latter pad with id UINT32_MAX and score -inf, single searches end early.
+  TieredQDrift drift() const;
   size_t live_size() const { return rows_.ids.live(); }
   bool contains(uint64_t id) const { return rows_.ids.find(id).has_value(); }
   // Deletes the rows with these ids and returns how many there were; unknown ids are skipped.
@@ -790,6 +806,7 @@ class TieredQIVFIndex {
   void compact(const std::string& tier_path = {});
   // Rows of the last build() or compact(), which row sources of an external tier hold; size() counts added rows as well.
   size_t built_rows() const { return size_ - added_.count(); }
+  TieredQDrift drift() const;
   size_t live_size() const { return live_.live(); }
   bool contains(uint64_t id) const;
   // Deletes the rows with these ids and returns how many there were; unknown ids are skipped.
@@ -881,6 +898,8 @@ class TieredQIVFIndex {
     const DocumentBits* documents = nullptr;
     const std::vector<uint32_t>* list_rows = nullptr;
   };
+  // Mean squared distance of rows to their lists' centroids, or without a coarse quantizer to their codes.
+  double mean_distance(const float* rows, size_t count, const uint32_t* nearest) const;
   void reset_live_rows();
   std::shared_ptr<const RowDocuments> row_documents() const;
   void extend_row_documents(const std::vector<uint32_t>& documents, const std::vector<uint8_t>& storages);

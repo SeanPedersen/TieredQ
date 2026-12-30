@@ -2,6 +2,7 @@
 // document, tested only on documents that beat a query's current top k.
 #include "tieredq/tieredq.h"
 #include "tieredq_io.h"
+#include "tieredq_ivf_coarse.h"
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -79,8 +80,28 @@ void TieredQIVFIndex::set_ids(const uint64_t* ids,size_t count) {
   tieredq_detail::LiveRows given;
   given.check_new(ids,count);
   given.append(ids,count);
+  given.training=live_.training;
   live_=std::move(given);
   revision_=next_revision();
+}
+
+TieredQDrift TieredQIVFIndex::drift() const {
+  return tieredq_detail::drift_of(live_,added_.count(),tieredq_detail::list_imbalance(searchable_rows()));
+}
+
+double TieredQIVFIndex::mean_distance(const float* rows,size_t count,const uint32_t* nearest) const {
+  if (!coarse_lists_) return codec().mean_code_distance(rows,count);
+  if (!count) return 0;
+  std::vector<float> lifted;
+  const float* points=coarse_rows(rows,0,count,lifted);
+  const size_t d=coarse_dimensions();
+  double total=0;
+  for (size_t i=0;i<count;++i)
+    for (size_t k=0;k<d;++k) {
+      const double off=double(points[i*d+k])-coarse_->centroid(nearest[i],k);
+      total+=off*off;
+    }
+  return total/double(count);
 }
 
 bool TieredQIVFIndex::contains(uint64_t id) const { return live_.find(id).has_value(); }

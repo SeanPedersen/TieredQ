@@ -113,6 +113,8 @@ void TieredQIndex::add(const float* rows,size_t count,const uint64_t* ids) {
     rows_.documents.store(tieredq_detail::extended(std::move(map),documents,manifolds));
   }
   rows_.ids.append(ids,count);
+  if (!before) rows_.ids.training={.rows=count,.distance=codec_.mean_code_distance(rows,count)};
+  else if (rows_.ids.training.known()) rows_.ids.training.add(count,codec_.mean_code_distance(rows,count));
   for (size_t m=0;m<rows_.live.size();++m)
     rows_.live[m].resize(tieredq_detail::bit_words(manifold_buckets_.empty() ? size() : manifold_sizes_[m]),~uint64_t(0));
   rows_.revision=tieredq_detail::next_revision();

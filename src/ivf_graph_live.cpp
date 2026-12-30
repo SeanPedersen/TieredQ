@@ -43,22 +43,13 @@ std::shared_ptr<const std::vector<uint32_t>> built_records(const State& s) {
 // The record of a row: added rows are stored in row order.
 size_t record_of(const State& s, const std::vector<uint32_t>& built, size_t row) { return row < s.rows ? built[row] : row; }
 
-// Encodes rows as the build encodes records, on the trained grids: out's arrays in input order, and their cells.
-State encode_rows(const State& s, const float* rows, size_t count) {
+// Rows projected and routed to their nearest cells a chunk at a time: visit(first, n, z, outside, centroids) gets the
+// chunk's projections, the energies they miss and the cells' centroids. cells receives every row's cell.
+template <class Visit>
+void for_each_routed_chunk(const State& s, const float* rows, size_t count, std::vector<uint32_t>& cells, const Visit& visit) {
   constexpr size_t chunk = 8192, block = ivf_graph::QueryEngine::block_queries;
   const size_t pca = s.pca_dims;
-  State out;
-  ivf_graph::encode_final_rows(s, rows, count, out);
-  out.ids.resize(count);
-  std::iota(out.ids.begin(), out.ids.end(), 0u);
-  out.record_cell.resize(count);  // of a row's centroid in its chunk's centroids
-  out.added_cell.resize(count);
-  ivf_graph::for_each_record_array(s, [&](auto array, size_t width) { (out.*array).resize(count * width); });
-  ivf_graph::SketchTermBuffers terms;
-  terms.hi.resize(2 * count);
-  terms.full.resize(s.config.graph_k ? 0 : 2 * count);
-  terms.nav.resize(s.has_nav() ? 2 * count : 0);
-
+  cells.resize(count);
   IVFGraphSearch nearest;
   nearest.shortlist = uint32_t(std::min<size_t>(s.lists, assign_lists));
   nearest.fine_cells = 1;
@@ -75,21 +66,65 @@ State encode_rows(const State& s, const float* rows, size_t count) {
       for (size_t b; (b = next.fetch_add(1, std::memory_order_relaxed)) < blocks;) {
         const size_t begin = b * block, queries = std::min(block, n - begin);
         lease->engine.route_projected(z.data() + begin * pca, outside.data() + first + begin, queries);
-        for (size_t j = 0; j < queries; ++j) {
-          const size_t i = begin + j;
-          out.added_cell[first + i] = lease->engine.nearest_cell(j);
-          out.record_cell[first + i] = uint32_t(i);
-          ivf_graph::decode_cell(s, out.added_cell[first + i], centroids.data() + i * pca);
+        for (size_t i = begin; i < begin + queries; ++i) {
+          cells[first + i] = lease->engine.nearest_cell(i - begin);
+          ivf_graph::decode_cell(s, cells[first + i], centroids.data() + i * pca);
         }
       }
       s.engines->release(std::move(lease));
     });
-    ivf_graph::encode_sketches(s, out, terms, first, n, z.data(), true, outside.data(), centroids);
+    visit(first, n, z, outside, centroids);
   }
+}
+
+// Sum of the squared distances between a chunk's rows and their coarse lists' centroids, which span the leading
+// dimensions. Fine cells hold so few rows that the built rows would seem closer than any added ones.
+double list_distances(const State& s, size_t n, const uint32_t* cells, const std::vector<float>& z, const float* outside) {
+  double sum = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const float* row = z.data() + i * s.pca_dims;
+    const float* centroid = s.coarse.data() + size_t(cells[i] / s.fine_per_coarse) * s.coarse_dims;
+    sum += outside[i];
+    for (size_t p = 0; p < s.pca_dims; ++p) {
+      const double off = double(row[p]) - (p < s.coarse_dims ? centroid[p] : 0.0f);
+      sum += off * off;
+    }
+  }
+  return sum;
+}
+
+// Encodes rows as the build encodes records, on the trained grids: out's arrays in input order, and their cells.
+// distance receives their mean squared distance to their coarse lists' centroids.
+State encode_rows(const State& s, const float* rows, size_t count, double& distance) {
+  State out;
+  ivf_graph::encode_final_rows(s, rows, count, out);
+  out.ids.resize(count);
+  std::iota(out.ids.begin(), out.ids.end(), 0u);
+  out.record_cell.resize(count);  // of a row's centroid in its chunk's centroids
+  ivf_graph::for_each_record_array(s, [&](auto array, size_t width) { (out.*array).resize(count * width); });
+  ivf_graph::SketchTermBuffers terms;
+  terms.hi.resize(2 * count);
+  terms.full.resize(s.config.graph_k ? 0 : 2 * count);
+  terms.nav.resize(s.has_nav() ? 2 * count : 0);
+  distance = 0;
+  for_each_routed_chunk(s, rows, count, out.added_cell, [&](size_t first, size_t n, const std::vector<float>& z,
+                                                          const std::vector<float>& outside, const std::vector<float>& centroids) {
+    std::iota(out.record_cell.begin() + std::ptrdiff_t(first), out.record_cell.begin() + std::ptrdiff_t(first + n), 0u);
+    distance += list_distances(s, n, out.added_cell.data() + first, z, outside.data() + first) / double(count);
+    ivf_graph::encode_sketches(s, out, terms, first, n, z.data(), true, outside.data(), centroids);
+  });
   ivf_graph::encode_affine_u16_terms(terms.hi, s.sketch_hi_affine, out.sketch_hi_terms);
   ivf_graph::encode_affine_u16_terms(terms.full, s.sketch_full_affine, out.sketch_full_terms);
   ivf_graph::encode_affine_u16_terms(terms.nav, s.nav_affine, out.nav_terms);
   return out;
+}
+
+std::vector<uint32_t> list_sizes(const State& s) {
+  std::vector<uint32_t> sizes(s.lists);
+  for (size_t list = 0; list < s.lists; ++list)
+    sizes[list] = uint32_t(s.record_offsets[(list + 1) * s.fine_per_coarse] - s.record_offsets[list * s.fine_per_coarse]);
+  for (const uint32_t cell : s.added_cell) ++sizes[cell / s.fine_per_coarse];
+  return sizes;
 }
 
 void append_rows(State& s, const State& rows, size_t count) {
@@ -110,6 +145,25 @@ void require_finite(const float* values, size_t count) {
     throw std::invalid_argument("IVFGraphIndex: vectors must be finite");
 }
 }  // namespace
+
+void ivf_graph::measure_training(State& s, const float* rows) {
+  const size_t dims = s.dimensions();
+  const auto sample = tqd::TrainingFit::sample(s.rows);
+  std::vector<float> measured(tqd::product(sample.size(), dims));
+  for (size_t i = 0; i < sample.size(); ++i)
+    std::copy_n(rows + size_t(sample[i]) * dims, dims, measured.data() + i * dims);
+  double distance = 0;
+  std::vector<uint32_t> cells;
+  for_each_routed_chunk(s, measured.data(), sample.size(), cells, [&](size_t first, size_t n, const std::vector<float>& z,
+                                                                     const std::vector<float>& outside, const std::vector<float>&) {
+    distance += list_distances(s, n, cells.data() + first, z, outside.data() + first) / double(sample.size());
+  });
+  s.live.training = {.rows = s.rows, .distance = distance, .imbalance = tqd::list_imbalance(list_sizes(s))};
+}
+
+TieredQDrift IVFGraphIndex::drift() const {
+  return tqd::drift_of(state_->live, state_->added, tqd::list_imbalance(list_sizes(*state_)));
+}
 
 void ivf_graph::mark_deleted_records(State& s) {
   s.live_records.clear();
@@ -135,8 +189,10 @@ void IVFGraphIndex::add(const float* rows, size_t count, const uint64_t* ids) {
   if (count >= row_limit - s.total()) throw std::invalid_argument("IVFGraphIndex: at most 2^31 - 1 rows");
   require_finite(rows, tqd::product(count, s.dimensions()));
   if (ids) s.live.check_new(ids, count);
-  append_rows(s, encode_rows(s, rows, count), count);
+  double distance = 0;
+  append_rows(s, encode_rows(s, rows, count, distance), count);
   s.live.append(ids, count);
+  s.live.training.add(count, distance);
   if (!s.live_records.empty()) {
     s.live_records.resize(tqd::bit_words(s.total()), 0);
     for (size_t rec = s.total() - count; rec < s.total(); ++rec) tqd::set_bit(s.live_records, rec);
