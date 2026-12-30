@@ -33,6 +33,8 @@ class QueryEngine {
   void route(const float* queries, size_t count);
   // Same from projected rows z (count x pca_dims) and their energy outside the PCA subspace.
   void route_projected(const float* z, const float* outside2, size_t count);
+  // Position of the fine cell nearest to a routed row, for a row to add.
+  uint32_t nearest_cell(size_t slot);
   // Best k of routed query `slot` (query: its float row, may be null when nav_only), ascending squared distance.
   void finish(size_t slot, const float* query, size_t k, std::vector<Scored>& out);
 
@@ -41,6 +43,7 @@ class QueryEngine {
   void search_rows(size_t slot, const float* query, size_t k, const RowScope& scope, std::vector<Scored>& out);
 
  private:
+  void begin_query();
   struct Weights {
     float scale = 1, offset = 0;  // <z, decoded> ~ offset + scale * sum_d w_d code_d
   };
@@ -136,4 +139,7 @@ class HeldProjections;
 // from a fast IVF self-search + forward/reverse RNG pruning, deterministic independent of thread count.
 void build_graph(IVFGraphIndex::State& state, const float* rows, const HeldProjections* held,
                  const float* outside2, const IVFGraphSearch& params);
+// The graph of next, whose records are the records source of old (merged_state()): keeps the edges between them, links
+// the neighbours of deleted records to each other, and searches edges for added ones.
+void repair_graph(const IVFGraphIndex::State& old, const std::vector<uint32_t>& source, IVFGraphIndex::State& next);
 }  // namespace tq::ivf_graph

@@ -106,11 +106,9 @@ class IVFGraphIndex {
   // Deleted rows leave every result at once and their storage at compact(). Returns how many ids were live.
   size_t remove(const uint64_t* ids, size_t count);
   bool remove(uint64_t id) { return remove(&id, 1) == 1; }
-  // Rebuilds the index over its live rows, which keep their ids. The rows' final codes are kept, so their scores do not
-  // change; the partition and graph are built from the decoded codes. With vectors (count x dimensions, row i belonging
-  // to ids[i] or, without ids, to id i; they must cover every live id) everything is trained and encoded anew. Below
-  // 256 live rows the trained model stays and the codes are kept as added rows.
-  void compact(const float* vectors = nullptr, const uint64_t* ids = nullptr, size_t count = 0);
+  // Drops deleted rows and moves added ones into the partition and the graph, without retraining: ids, stored codes
+  // and so scores stay, and the work follows the number of changed rows.
+  void compact();
   // An allow list for searches until the index changes; an unknown id throws std::out_of_range.
   TieredQFilter make_filter(const uint64_t* ids, size_t count) const;
   // min(k, live rows or allowed rows): the results per query of the search below, which never pads.

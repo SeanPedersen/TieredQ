@@ -58,6 +58,26 @@ void pack_bitplane(const uint8_t* codes, size_t pca, uint8_t* hi, uint8_t* suffi
     }
 }
 
+}  // namespace
+
+void decode_cell(const State& s, size_t position, float* centroid) {
+  const uint8_t* hi = s.fine_hi.data() + position * plane_bytes;
+  const uint8_t* suffix = s.fine_suffix.data() + position * suffix_bytes(s.pca_dims);
+  const auto value = [&](size_t d, uint8_t code) { centroid[d] = s.fine_lo[d] + s.fine_step[d] * float(code); };
+  for (size_t d = 0; d < plane_dims; ++d) {
+    const size_t byte = d % plane_bytes, shift = 2 * (d / plane_bytes);
+    value(d, uint8_t((hi[byte] >> shift & 3) << 2 | (suffix[byte] >> shift & 3)));
+  }
+  for (size_t b = 0; b < suffix_blocks(s.pca_dims); ++b)
+    for (size_t j = 0; j < block_dims / 2; ++j) {
+      const size_t d = plane_dims + b * block_dims + j;
+      const uint8_t pair = suffix[plane_bytes + b * block_dims / 2 + j];
+      value(d, pair & 15);
+      value(d + block_dims / 2, pair >> 4);
+    }
+}
+
+namespace {
 // Visit order of points (count x dims): a greedy nearest-neighbour chain from the point farthest from their mean;
 // skipped points go last. Points close in space become neighbours in memory.
 std::vector<uint32_t> chain_order(const float* points, size_t count, size_t dims, const std::vector<bool>& skip) {
@@ -248,18 +268,18 @@ void set_nav_grid(State& s, const std::vector<double>& sum, const std::vector<do
   terms.nav.resize(2 * n);
 }
 
-void encode_sketches(State& s, SketchTermBuffers& terms, size_t first, size_t count, const float* z, bool record_order,
+void encode_sketches(const State& s, State& out, SketchTermBuffers& terms, size_t first, size_t count, const float* z, bool record_order,
                      const float* outside2, const std::vector<float>& decoded) {
   const size_t pca = s.pca_dims, suffix = suffix_bytes(pca);
-  const bool full_sketch = !s.sketch_suffix.empty();
+  const bool full_sketch = !out.sketch_suffix.empty();
   const bool do_nav = s.has_nav();
   const size_t n_blocks = s.nav_blocks(), n_bytes = s.nav_bytes();
   tieredq_detail::parallel_for_chunks(count, [&](size_t chunk_begin, size_t chunk_end, size_t) {
     std::vector<uint8_t> codes(pca), nav_codes(do_nav ? pca : 0);
     for (size_t rec = first + chunk_begin; rec < first + chunk_end; ++rec) {
-      const size_t row = s.ids[rec];
+      const size_t row = out.ids[rec];
       const float* zr = z + (record_order ? rec - first : row) * pca;
-      const float* c = decoded.data() + size_t(s.record_cell[rec]) * pca;
+      const float* c = decoded.data() + size_t(out.record_cell[rec]) * pca;
       const float outside = outside2[row];
       float hi_term = 0, tail2 = 0;
       if (full_sketch) {
@@ -275,7 +295,7 @@ void encode_sketches(State& s, SketchTermBuffers& terms, size_t first, size_t co
           const float v = s.sketch_lo[d] + s.sketch_step[d] * (1.5f + 4.0f * float(codes[d] >> 2));
           hi_term += v * v + 2.0f * c[d] * v;
         }
-        pack_bitplane(codes.data(), pca, s.sketch_hi.data() + rec * plane_bytes, s.sketch_suffix.data() + rec * suffix);
+        pack_bitplane(codes.data(), pca, out.sketch_hi.data() + rec * plane_bytes, out.sketch_suffix.data() + rec * suffix);
         terms.full[2 * rec] = norm2 + 2.0f * cross + outside;
         terms.full[2 * rec + 1] = std::sqrt(outside);
       } else {
@@ -290,7 +310,7 @@ void encode_sketches(State& s, SketchTermBuffers& terms, size_t first, size_t co
           const float e = zr[d] - c[d];
           tail2 += e * e;
         }
-        uint8_t* hi_dst = s.sketch_hi.data() + rec * plane_bytes;
+        uint8_t* hi_dst = out.sketch_hi.data() + rec * plane_bytes;
         for (size_t j = 0; j < plane_bytes; ++j) {
           uint8_t msb = 0;
           for (size_t part = 0; part < 4; ++part) msb |= uint8_t((codes[part * plane_bytes + j] >> 2) << (2 * part));
@@ -307,7 +327,7 @@ void encode_sketches(State& s, SketchTermBuffers& terms, size_t first, size_t co
           const float v = s.nav_lo[d] + s.nav_step[d] * float(nav_codes[d]);
           nav_norm2 += v * v;
         }
-        uint8_t* dst = s.nav_q4.data() + rec * n_bytes;
+        uint8_t* dst = out.nav_q4.data() + rec * n_bytes;
         for (size_t b = 0; b < n_blocks; ++b)
           for (size_t j = 0; j < block_dims / 2; ++j) {
             const size_t d = b * block_dims + j;
@@ -318,6 +338,18 @@ void encode_sketches(State& s, SketchTermBuffers& terms, size_t first, size_t co
       }
     }
   });
+}
+
+void encode_affine_u16_terms(const std::vector<float>& src, const TermAffine& affine, std::vector<uint16_t>& dst) {
+  constexpr float u16_max = 65535.0f;
+  const float inv0 = affine.step[0] > 0.0f ? 1.0f / affine.step[0] : 0.0f;
+  const float inv1 = affine.step[1] > 0.0f ? 1.0f / affine.step[1] : 0.0f;
+  const size_t pairs = src.size() / 2;
+  dst.resize(src.size());
+  tieredq_detail::parallel_for(pairs, [&](size_t i) {
+    dst[2 * i] = inv0 > 0.0f ? uint16_t(std::clamp(std::rint((src[2 * i] - affine.lo[0]) * inv0), 0.0f, u16_max)) : 0;
+    dst[2 * i + 1] = inv1 > 0.0f ? uint16_t(std::clamp(std::rint((src[2 * i + 1] - affine.lo[1]) * inv1), 0.0f, u16_max)) : 0;
+  }, pairs >= 4096 ? 0 : 1);
 }
 
 void pack_affine_u16_terms(const std::vector<float>& src, std::vector<uint16_t>& dst, TermAffine& affine) {
@@ -341,13 +373,7 @@ void pack_affine_u16_terms(const std::vector<float>& src, std::vector<uint16_t>&
   affine.lo[1] = min1;
   affine.step[0] = max0 > min0 ? (max0 - min0) / u16_max : 0.0f;
   affine.step[1] = max1 > min1 ? (max1 - min1) / u16_max : 0.0f;
-  const float inv0 = affine.step[0] > 0.0f ? 1.0f / affine.step[0] : 0.0f;
-  const float inv1 = affine.step[1] > 0.0f ? 1.0f / affine.step[1] : 0.0f;
-  dst.resize(src.size());
-  tieredq_detail::parallel_for(pairs, [&](size_t i) {
-    dst[2 * i] = inv0 > 0.0f ? uint16_t(std::clamp(std::rint((src[2 * i] - min0) * inv0), 0.0f, u16_max)) : 0;
-    dst[2 * i + 1] = inv1 > 0.0f ? uint16_t(std::clamp(std::rint((src[2 * i + 1] - min1) * inv1), 0.0f, u16_max)) : 0;
-  }, pairs >= 4096 ? 0 : 1);
+  encode_affine_u16_terms(src, affine, dst);
 }
 
 void finalize_sketch_terms(State& s, SketchTermBuffers& terms) {
@@ -440,15 +466,14 @@ uint8_t compact_code(float value, float lo, float step) {
 }
 }  // namespace
 
-FinalRows encode_added(const State& s, const float* rows, size_t count) {
+void encode_final_rows(const State& s, const float* rows, size_t count, State& out) {
   const size_t dims = s.dimensions();
-  FinalRows out;
   if (s.config.final_stage == IVFGraphFinal::fp16) {
     out.fp16.resize(tqd::product(count, dims));
     tqd::parallel_for(count, [&](size_t i) {
       for (size_t d = 0; d < dims; ++d) out.fp16[i * dims + d] = tqd::half_encode(rows[i * dims + d]);
     });
-    return out;
+    return;
   }
   if (s.config.final_stage == IVFGraphFinal::sq8) {
     out.sq8.resize(tqd::product(count, dims));
@@ -459,14 +484,14 @@ FinalRows encode_added(const State& s, const float* rows, size_t count) {
       clipped[i] = clips(s, rows + i * dims);
     });
     out.clipped = size_t(std::count(clipped.begin(), clipped.end(), 1));
-    return out;
+    return;
   }
   const size_t raw_stride = s.tq_codec->bytes_per_vector(), code_bytes = s.tq_codec->code_bytes();
   std::vector<uint8_t> raw(tqd::product(count, raw_stride));
   s.tq_codec->encode(rows, count, raw.data());
   if (!s.tq_plan.compact_meta) {
-    out.tq_codes = std::move(raw);
-    return out;
+    out.tq_codes.assign(raw.begin(), raw.end());
+    return;
   }
   const tqd::Layout layout{code_bytes};
   const size_t stride = s.tq_plan.row_bytes;
@@ -485,7 +510,6 @@ FinalRows encode_added(const State& s, const float* rows, size_t count) {
         compact_code(std::sqrt(std::max(0.0f, layout.factor(source))), plan.f_lo[c], plan.f_step[c]);
     target[code_bytes + 2] = compact_code(layout.correction(source), plan.c_lo[c], plan.c_step[c]);
   }
-  return out;
 }
 
 void encode_final(State& s, const float* rows) {

@@ -597,12 +597,10 @@ class IVFGraphIndex:
         the build or the last compact(), so compact once they are more than a few percent.
         """
 
-    def compact(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None) -> None:
+    def compact(self) -> None:
         """
-        Rebuilds the index over its live rows, which keep their ids. Their final codes and so their scores stay; the
-        partition and graph are built from the decoded codes. Given float32 vectors with their ids (None: row i has
-        id i) that cover every live id, everything is trained and encoded anew. Below 256 live rows the trained
-        model is kept.
+        Drops deleted rows and moves added ones into the partition and the graph, without retraining or vectors.
+        Rows keep their ids and scores.
         """
 
     def search_params(self, effort: float = 1.0) -> dict:

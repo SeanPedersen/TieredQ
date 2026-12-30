@@ -11,7 +11,7 @@ option(TIEREDQ_TESTS "Build TieredQ tests" ${TIEREDQ_STANDALONE})
 option(TIEREDQ_EXAMPLES "Build standalone example/benchmark" ${TIEREDQ_STANDALONE})
 find_package(Threads REQUIRED)
 add_library(tieredq STATIC src/tieredq.cpp src/tieredq_decode.cpp src/tieredq_index.cpp src/tieredq_index_io.cpp src/tieredq_ivf.cpp src/tieredq_ivf_router.cpp src/tieredq_elias_fano.cpp src/tieredq_ivf_rows.cpp src/tieredq_rows.cpp src/tieredq_ivf_tier.cpp src/tieredq_ivf_live.cpp src/tieredq_live_rows.cpp src/tieredq_index_live.cpp src/tieredq_added_rows.cpp src/tieredq_ivf_add.cpp src/tieredq_ivf_compact.cpp src/tieredq_manifolds.cpp src/tieredq_linalg_gemm.cpp src/tieredq_linalg_lapack.cpp
-  src/ivf_graph_build.cpp src/ivf_graph_encode.cpp src/ivf_graph_engine.cpp src/ivf_graph_rng.cpp src/ivf_graph_index.cpp src/ivf_graph_live.cpp)
+  src/ivf_graph_build.cpp src/ivf_graph_encode.cpp src/ivf_graph_engine.cpp src/ivf_graph_rng.cpp src/ivf_graph_index.cpp src/ivf_graph_live.cpp src/ivf_graph_compact.cpp)
 add_library(TieredQ::TieredQ ALIAS tieredq)
 set_target_properties(tieredq PROPERTIES POSITION_INDEPENDENT_CODE ON EXPORT_NAME TieredQ)
 target_compile_features(tieredq PUBLIC cxx_std_20)

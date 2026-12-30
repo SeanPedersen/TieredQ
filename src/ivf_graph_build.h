@@ -43,10 +43,12 @@ void set_sketch_grid(IVFGraphIndex::State& s, const ResidualMoments& moments, Sk
 // Optional 4-bit PCA navigation grid (when dimensions > pca_dims and graph_k > 0), from z's per-dim sum and sum2.
 void set_nav_grid(IVFGraphIndex::State& s, const std::vector<double>& sum, const std::vector<double>& sum2,
                   SketchTermBuffers& terms);
-// Sketch codes and score terms of records [first, first + count). z holds those records' projections in record order
+// Sketch codes and score terms on s's grids of out's records [first, first + count). z holds those records' projections in record order
 // (record_order) or all rows in input order; outside2 is by input row. Also encodes nav_q4 when allocated.
-void encode_sketches(IVFGraphIndex::State& s, SketchTermBuffers& terms, size_t first, size_t count, const float* z,
+void encode_sketches(const IVFGraphIndex::State& s, IVFGraphIndex::State& out, SketchTermBuffers& terms, size_t first, size_t count, const float* z,
                      bool record_order, const float* outside2, const std::vector<float>& decoded);
+// The dequantized centroid of the fine cell at a position (pca_dims).
+void decode_cell(const IVFGraphIndex::State& s, size_t position, float* centroid);
 // Compacts temporary FP32 term buffers into overflow-safe scaled binary16 serving arrays and releases the temporaries.
 void finalize_sketch_terms(IVFGraphIndex::State& s, SketchTermBuffers& terms);
 // SQ8 (per-dimension min/max), FP16, or TieredQ rows in record order.

@@ -161,9 +161,6 @@ def test_graph_index(options, tmp_path):
     for actual, wanted in zip(loaded.search(QUERIES, k=K), results):
         np.testing.assert_array_equal(actual, wanted)
     kept = ~np.isin(expected, dropped)
-    with pytest.raises(ValueError):
-        loaded.compact(VECTORS[:100], expected[:100])
-    for vectors in [(), (VECTORS, expected)]:
-        loaded.compact(*vectors)
-        assert loaded.added_rows == 0 and len(loaded) == ROWS - 5
-        assert np.mean(loaded.search(VECTORS[kept], k=1, effort=4.0)[1][:, 0] == expected[kept]) > 0.95
+    loaded.compact()
+    assert loaded.added_rows == 0 and len(loaded) == ROWS - 5
+    assert np.mean(loaded.search(VECTORS[kept], k=1, effort=4.0)[1][:, 0] == expected[kept]) > 0.95

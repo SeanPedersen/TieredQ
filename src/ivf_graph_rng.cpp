@@ -1,12 +1,15 @@
 // IVFGraphIndex navigable RNG graph builder: fast MSB-only IVF self-search (returning C candidates per record
 // scored on record-ordered SQ8 or high-dim 128-B nav_q4) with immediate forward RNG pruning, followed by
-// deterministic reverse-edge merging and RNG pruning into CSR (graph_offsets, graph). Bit-for-bit deterministic
+// deterministic reverse-edge merging and RNG pruning into CSR (graph_offsets, graph). compact() repairs an existing
+// graph with the same steps, for the records that changed. Bit-for-bit deterministic
 // independent of configured worker count, and avoids allocating an N x C candidate matrix.
 #include "ivf_graph_engine.h"
 #include "ivf_graph_kernels.h"
 #include "ivf_graph_projector.h"
 #include "tieredq_layout.h"
+#include "tieredq_io.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -123,61 +126,53 @@ size_t rng_prune(const std::vector<Scored>& cands, size_t max_deg, float alpha2,
   }
   return kept;
 }
-}  // namespace
 
-void build_graph(IVFGraphIndex::State& state, const float* rows, const HeldProjections* held,
-                 const float* outside2, const IVFGraphSearch& params) {
-  const size_t n = state.rows, max_deg = state.config.graph_k;
-  if (n <= 1 || max_deg == 0) {
-    state.graph_offsets.assign(n + 1, 0);
-    state.graph.clear();
-    state.graph_k = uint32_t(max_deg);
-    return;
-  }
+// Up to config.graph_k outgoing edges per record, before their reverse edges are merged in.
+struct ForwardEdges {
+  std::vector<uint32_t> flat, degree;  // rows x graph_k, rows
+  ForwardEdges(size_t rows, size_t max_deg) : flat(rows * max_deg, 0), degree(rows, 0) {}
+};
 
-  const size_t pca = state.pca_dims, dims = state.dimensions(), block = QueryEngine::block_queries;
-  const size_t cand_k = std::min<size_t>(n, std::max<size_t>(48, 2 * max_deg) + 1);
-  IVFGraphSearch self = params;
-  self.ef = 0;
-  self.rerank = std::max<uint32_t>(self.rerank, uint32_t(cand_k));
-  self.refine = state.sketch_suffix.empty() ? 0u : std::max<uint32_t>(self.refine, uint32_t(cand_k) * 2);
+// Widths of a self-search for cand_k candidates.
+IVFGraphSearch self_search(const IVFGraphIndex::State& state, IVFGraphSearch params, size_t cand_k) {
+  params.ef = 0;
+  params.rerank = std::max<uint32_t>(params.rerank, uint32_t(cand_k));
+  params.refine = state.sketch_suffix.empty() ? 0u : std::max<uint32_t>(params.refine, uint32_t(cand_k) * 2);
+  return params;
+}
+size_t candidate_count(const IVFGraphIndex::State& state) {
+  return std::min<size_t>(state.rows, std::max<size_t>(48, 2 * size_t(state.config.graph_k)) + 1);
+}
+// Whether edges are scored on float rows, in input order (RecordScorer).
+bool scores_float_rows(const IVFGraphIndex::State& state) {
+  return !state.has_nav() && state.config.final_stage == IVFGraphFinal::tieredq;
+}
 
-  // Stage 1: Self-search every record and immediately RNG-prune forward edges into flat n x max_deg.
-  std::vector<uint32_t> fwd_flat(n * max_deg, 0);
-  std::vector<uint32_t> fwd_deg(n, 0);
+// Self-searches count records and RNG-prunes their candidates into edges right away. record(i): the i-th record;
+// route(engine, first, count, block): routes records [first, first + count) and returns their float rows (null with nav
+// codes), for which it may use block (block_queries x dimensions, allocated on use).
+template <class Record, class Route>
+void search_edges(const IVFGraphIndex::State& state, const float* rows, const IVFGraphSearch& params, size_t count,
+                  const Record& record, const Route& route, ForwardEdges& edges) {
+  const size_t max_deg = state.config.graph_k, block = QueryEngine::block_queries, cand_k = candidate_count(state);
+  const IVFGraphSearch self = self_search(state, params, cand_k);
   const Kernels& k = kernels(self.kernel);
-  const size_t blocks = (n + block - 1) / block;
-  const float* graph_input_rows =
-      (!state.has_nav() && state.config.final_stage == IVFGraphFinal::tieredq) ? rows : nullptr;
+  const size_t blocks = (count + block - 1) / block;
   std::atomic<size_t> next{0};
   tieredq_detail::parallel_workers(tieredq_detail::choose_workers(blocks), [&](size_t) {
-    QueryEngine engine(state, self, graph_input_rows, state.has_nav(), true);
+    QueryEngine engine(state, self, scores_float_rows(state) ? rows : nullptr, state.has_nav(), true);
     RecordScorer scorer(state, k, rows);
-    std::vector<float> z_block(held ? block * pca : 0), outside_block(held ? block : 0);
-    std::vector<float> query_block(held ? 0 : block * dims);
+    std::vector<float> query_block, pair_scratch;
     std::vector<Scored> best, cands;
-    std::vector<float> pair_scratch;
     cands.reserve(cand_k);
     while (true) {
       const size_t b = next.fetch_add(1, std::memory_order_relaxed);
       if (b >= blocks) break;
-      const size_t first = b * block, count = std::min(block, n - first);
-      if (held) {
-        for (size_t j = 0; j < count; ++j) {
-          const size_t row = state.ids[first + j];
-          held->copy_row(row, z_block.data() + j * pca);
-          outside_block[j] = outside2[row];
-        }
-        engine.route_projected(z_block.data(), outside_block.data(), count);
-      } else {
-        for (size_t j = 0; j < count; ++j)
-          std::copy_n(rows + size_t(state.ids[first + j]) * dims, dims, query_block.data() + j * dims);
-        engine.route(query_block.data(), count);
-      }
-      for (size_t j = 0; j < count; ++j) {
-        const uint32_t rec = uint32_t(first + j);
-        const float* q_row = state.has_nav() ? nullptr : (rows + size_t(state.ids[rec]) * dims);
-        engine.finish(j, q_row, cand_k, best);
+      const size_t first = b * block, queries = std::min(block, count - first);
+      const float* query_rows = route(engine, first, queries, query_block);
+      for (size_t j = 0; j < queries; ++j) {
+        const uint32_t rec = record(first + j);
+        engine.finish(j, state.has_nav() ? nullptr : query_rows + j * state.dimensions(), cand_k, best);
         cands.clear();
         if (state.has_nav()) {
           scorer.prepare(rec);
@@ -188,16 +183,26 @@ void build_graph(IVFGraphIndex::State& state, const float* rows, const HeldProje
           for (const auto& item : best)
             if (item.second != rec) cands.emplace_back(std::max(0.0f, item.first), item.second);
         }
-        fwd_deg[rec] = uint32_t(rng_prune(cands, max_deg, rng_alpha2, scorer, fwd_flat.data() + size_t(rec) * max_deg,
-                                          pair_scratch));
-    }
+        edges.degree[rec] = uint32_t(rng_prune(cands, max_deg, rng_alpha2, scorer,
+                                               edges.flat.data() + size_t(rec) * max_deg, pair_scratch));
+      }
     }
   });
+}
 
-  // Stage 2: Build reverse-edge CSR deterministically and merge + RNG-prune overflowing nodes into final CSR.
+// Writes state's graph from the forward edges, with reverse edges from the records for which links_back(record).
+template <class LinksBack>
+void finish_graph(IVFGraphIndex::State& state, const float* rows, ForwardEdges edges, TieredQKernel kernel,
+                  const LinksBack& links_back) {
+  const size_t n = state.rows, max_deg = state.config.graph_k;
+  const Kernels& k = kernels(kernel);
+  auto& fwd_flat = edges.flat;
+  auto& fwd_deg = edges.degree;
+  // Build the reverse-edge CSR deterministically and merge + RNG-prune overflowing nodes into final CSR.
   std::vector<std::atomic<uint32_t>> rev_deg(n);
   for (auto& d : rev_deg) d.store(0, std::memory_order_relaxed);
   tieredq_detail::parallel_for(n, [&](size_t r) {
+    if (!links_back(r)) return;
     for (uint32_t e = 0; e < fwd_deg[r]; ++e)
       rev_deg[fwd_flat[r * max_deg + e]].fetch_add(1, std::memory_order_relaxed);
   });
@@ -207,6 +212,7 @@ void build_graph(IVFGraphIndex::State& state, const float* rows, const HeldProje
   for (size_t r = 0; r < n; ++r) rev_deg[r].store(0, std::memory_order_relaxed);
   std::vector<uint32_t> rev_edges(rev_offsets[n]);
   tieredq_detail::parallel_for(n, [&](size_t r) {
+    if (!links_back(r)) return;
     for (uint32_t e = 0; e < fwd_deg[r]; ++e) {
       const uint32_t dst = fwd_flat[r * max_deg + e];
       rev_edges[rev_offsets[dst] + rev_deg[dst].fetch_add(1, std::memory_order_relaxed)] = uint32_t(r);
@@ -264,5 +270,123 @@ void build_graph(IVFGraphIndex::State& state, const float* rows, const HeldProje
     std::copy_n(out_flat.data() + r * max_deg, out_deg[r], state.graph.data() + state.graph_offsets[r]);
   });
   state.graph_k = uint32_t(max_deg);
+}
+
+void clear_graph(IVFGraphIndex::State& state) {
+  state.graph_offsets.assign(state.rows + 1, 0);
+  state.graph.clear();
+  state.graph_k = state.config.graph_k;
+}
+
+// Every record's decoded row, in input order.
+std::vector<float> decoded_input_rows(const IVFGraphIndex::State& state) {
+  constexpr size_t chunk = 256;
+  const size_t dims = state.dimensions();
+  std::vector<float> rows(tieredq_detail::product(state.rows, dims));
+  tieredq_detail::parallel_for((state.rows + chunk - 1) / chunk, [&](size_t c) {
+    std::array<uint32_t, chunk> records;
+    const size_t first = c * chunk, count = std::min(chunk, state.rows - first);
+    std::iota(records.begin(), records.begin() + std::ptrdiff_t(count), uint32_t(first));
+    std::vector<float> decoded(count * dims);
+    decode_records(state, records.data(), count, decoded.data());
+    for (size_t i = 0; i < count; ++i)
+      std::copy_n(decoded.data() + i * dims, dims, rows.data() + size_t(state.ids[first + i]) * dims);
+  });
+  return rows;
+}
+}  // namespace
+
+void build_graph(IVFGraphIndex::State& state, const float* rows, const HeldProjections* held,
+                 const float* outside2, const IVFGraphSearch& params) {
+  const size_t n = state.rows, max_deg = state.config.graph_k, pca = state.pca_dims, dims = state.dimensions();
+  if (n <= 1 || max_deg == 0) return clear_graph(state);
+  ForwardEdges edges(n, max_deg);
+  const auto route = [&](QueryEngine& engine, size_t first, size_t count, std::vector<float>& block) {
+    if (held) {
+      std::array<float, QueryEngine::block_queries> outside;
+      std::vector<float> z(count * pca);
+      for (size_t j = 0; j < count; ++j) {
+        const size_t row = state.ids[first + j];
+        held->copy_row(row, z.data() + j * pca);
+        outside[j] = outside2[row];
+      }
+      engine.route_projected(z.data(), outside.data(), count);
+      if (state.has_nav()) return static_cast<const float*>(nullptr);
+    }
+    block.resize(QueryEngine::block_queries * dims);
+    for (size_t j = 0; j < count; ++j)
+      std::copy_n(rows + size_t(state.ids[first + j]) * dims, dims, block.data() + j * dims);
+    if (!held) engine.route(block.data(), count);
+    return static_cast<const float*>(block.data());
+  };
+  search_edges(state, rows, params, n, [](size_t i) { return uint32_t(i); }, route, edges);
+  finish_graph(state, rows, std::move(edges), params.kernel, [](size_t) { return true; });
+}
+
+void repair_graph(const IVFGraphIndex::State& old, const std::vector<uint32_t>& source, IVFGraphIndex::State& next) {
+  const size_t n = next.rows, max_deg = next.config.graph_k, dims = next.dimensions();
+  if (n <= 1 || max_deg == 0) return clear_graph(next);
+  const auto params = next.config.graph_search.value_or(IVFGraphConfig::automatic_graph_search(uint32_t(next.lists)));
+  const Kernels& k = kernels(params.kernel);
+  std::vector<uint32_t> moved(old.total(), no_row);  // old record -> new one
+  for (size_t rec = 0; rec < n; ++rec) moved[source[rec]] = uint32_t(rec);
+  const auto rows = scores_float_rows(next) ? decoded_input_rows(next) : std::vector<float>();
+
+  // Kept records: their live neighbours and, for each deleted one, its live neighbours.
+  ForwardEdges edges(n, max_deg);
+  std::vector<uint8_t> unlinked(n, 0);
+  tieredq_detail::parallel_for_chunks(n, [&](size_t begin, size_t end, size_t) {
+    RecordScorer scorer(next, k, rows.data());
+    std::vector<uint32_t> neighbours;
+    std::vector<Scored> cands;
+    std::vector<float> pair_scratch;
+    for (size_t rec = begin; rec < end; ++rec) {
+      const uint32_t before = source[rec];
+      if (before >= old.rows) {
+        unlinked[rec] = 1;
+        continue;
+      }
+      neighbours.clear();
+      bool lost = false;
+      const auto live_edges = [&](uint32_t node, const auto& on_deleted) {
+        for (uint32_t e = old.graph_offsets[node]; e < old.graph_offsets[node + 1]; ++e) {
+          const uint32_t neighbour = moved[old.graph[e]];
+          if (neighbour == no_row) on_deleted(old.graph[e]);
+          else if (neighbour != rec) neighbours.push_back(neighbour);
+        }
+      };
+      live_edges(before, [&](uint32_t deleted) {
+        lost = true;
+        live_edges(deleted, [](uint32_t) {});
+      });
+      uint32_t* out = edges.flat.data() + rec * max_deg;
+      if (!lost) {
+        std::copy(neighbours.begin(), neighbours.end(), out);
+        edges.degree[rec] = uint32_t(neighbours.size());
+        continue;
+      }
+      std::sort(neighbours.begin(), neighbours.end());
+      neighbours.erase(std::unique(neighbours.begin(), neighbours.end()), neighbours.end());
+      scorer.prepare(uint32_t(rec));
+      cands.clear();
+      for (const uint32_t neighbour : neighbours) cands.emplace_back(scorer.dist_to(neighbour), neighbour);
+      std::sort(cands.begin(), cands.end());
+      edges.degree[rec] = uint32_t(rng_prune(cands, max_deg, rng_alpha2, scorer, out, pair_scratch));
+      unlinked[rec] = cands.empty();
+    }
+  });
+
+  std::vector<uint32_t> searched;
+  for (size_t rec = 0; rec < n; ++rec)
+    if (unlinked[rec]) searched.push_back(uint32_t(rec));
+  const auto route = [&](QueryEngine& engine, size_t first, size_t count, std::vector<float>& block) {
+    block.resize(QueryEngine::block_queries * dims);
+    decode_records(next, searched.data() + first, count, block.data());
+    engine.route(block.data(), count);
+    return static_cast<const float*>(block.data());
+  };
+  if (!searched.empty())
+    search_edges(next, rows.data(), params, searched.size(), [&](size_t i) { return searched[i]; }, route, edges);
+  finish_graph(next, rows.data(), std::move(edges), params.kernel, [&](size_t rec) { return unlinked[rec] != 0; });
 }
 }  // namespace tq::ivf_graph

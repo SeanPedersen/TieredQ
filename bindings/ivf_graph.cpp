@@ -83,12 +83,6 @@ class PythonIVFGraphIndex {
     std::unique_lock lock(*mutex_);
     index_.add(rows.data(), rows.shape(0), ids ? ids->data() : nullptr);
   }
-  void compact(const std::optional<Matrix>& rows, const std::optional<IdVector>& ids) {
-    if (ids && (!rows || ids->shape(0) != rows->shape(0))) throw std::invalid_argument("ids need one value per row");
-    if (rows) require_width(rows->shape(1), index_.dimensions());
-    std::unique_lock lock(*mutex_);
-    index_.compact(rows ? rows->data() : nullptr, ids ? ids->data() : nullptr, rows ? rows->shape(0) : 0);
-  }
   template<class Read> auto read(Read action) const {
     std::shared_lock lock(*mutex_);
     return action(index_);
@@ -193,11 +187,9 @@ void bind_ivf_graph(nb::module_& module) {
            "Adds float32 rows under the ids after the largest one ever used. Every search scores all rows added since\n"
            "the build or the last compact(), so compact once they are more than a few percent.",
            nb::call_guard<nb::gil_scoped_release>())
-      .def("compact", &PythonIVFGraphIndex::compact, "vectors"_a.noconvert() = nb::none(), "ids"_a = nb::none(),
-           "Rebuilds the index over its live rows, which keep their ids. Their final codes and so their scores stay; the\n"
-           "partition and graph are built from the decoded codes. Given float32 vectors with their ids (None: row i has\n"
-           "id i) that cover every live id, everything is trained and encoded anew. Below 256 live rows the trained\n"
-           "model is kept.",
+      .def("compact", [](PythonIVFGraphIndex& self) { self.change([](tq::IVFGraphIndex& i) { i.compact(); }); },
+           "Drops deleted rows and moves added ones into the partition and the graph, without retraining or vectors.\n"
+           "Rows keep their ids and scores.",
            nb::call_guard<nb::gil_scoped_release>())
       .def("search_params", [](const PythonIVFGraphIndex& self, double effort) {
         return params_dict(self.read([&](const auto& i) { return i.search_params(effort); }));

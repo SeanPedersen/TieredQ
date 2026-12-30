@@ -1,15 +1,17 @@
-// Rows added to a built IVFGraphIndex, caller ids, deletion, allow lists and the rebuild that folds the changes in (#54).
-// Records are laid out by cell and linked by the graph, so an added row goes behind them into the final store only,
-// where every search scores it. Deleted rows stay graph nodes that searches pass through but do not return.
+// Rows added to a built IVFGraphIndex, caller ids, deletion and allow lists (#54). Records are laid out by cell and
+// linked by the graph, so an added row goes behind them, fully encoded, and every search scores it on the final store
+// until compact() moves it into its cell. Deleted rows stay graph nodes that searches pass through but do not return.
+#include "ivf_graph_build.h"
 #include "ivf_graph_engine.h"
+#include "ivf_graph_projector.h"
 #include "ivf_graph_state.h"
 #include "tieredq_heap.h"
 #include "tieredq_io.h"
 #include "tieredq_layout.h"
 #include "tieredq_parallel.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
-#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -20,8 +22,7 @@ using State = IVFGraphIndex::State;
 
 namespace {
 constexpr size_t row_limit = size_t{1} << 31;
-// Fewer rows would train a poor model for the rows that follow, and scoring them all is cheap.
-constexpr size_t min_build_rows = 256;
+constexpr uint32_t assign_lists = 16;  // coarse lists whose cells compete for an added row
 
 // Room for more values, growing by an eighth at least so that single additions rarely copy.
 template <class V> void reserve_more(V& values, size_t more) {
@@ -42,143 +43,66 @@ std::shared_ptr<const std::vector<uint32_t>> built_records(const State& s) {
 // The record of a row: added rows are stored in row order.
 size_t record_of(const State& s, const std::vector<uint32_t>& built, size_t row) { return row < s.rows ? built[row] : row; }
 
-std::vector<uint32_t> live_row_numbers(const State& s) {
-  std::vector<uint32_t> rows;
-  rows.reserve(s.live.live());
-  for (size_t row = 0; row < s.total(); ++row)
-    if (s.live.alive(row)) rows.push_back(uint32_t(row));
-  return rows;
+// Encodes rows as the build encodes records, on the trained grids: out's arrays in input order, and their cells.
+State encode_rows(const State& s, const float* rows, size_t count) {
+  constexpr size_t chunk = 8192, block = ivf_graph::QueryEngine::block_queries;
+  const size_t pca = s.pca_dims;
+  State out;
+  ivf_graph::encode_final_rows(s, rows, count, out);
+  out.ids.resize(count);
+  std::iota(out.ids.begin(), out.ids.end(), 0u);
+  out.record_cell.resize(count);  // of a row's centroid in its chunk's centroids
+  out.added_cell.resize(count);
+  ivf_graph::for_each_record_array(s, [&](auto array, size_t width) { (out.*array).resize(count * width); });
+  ivf_graph::SketchTermBuffers terms;
+  terms.hi.resize(2 * count);
+  terms.full.resize(s.config.graph_k ? 0 : 2 * count);
+  terms.nav.resize(s.has_nav() ? 2 * count : 0);
+
+  IVFGraphSearch nearest;
+  nearest.shortlist = uint32_t(std::min<size_t>(s.lists, assign_lists));
+  nearest.fine_cells = 1;
+  const ivf_graph::Projector projector(s, rows);
+  const size_t room = std::min(count, chunk);
+  std::vector<float> slab(projector.slab_floats(room)), z(room * pca), centroids(room * pca), outside(count);
+  for (size_t first = 0; first < count; first += chunk) {
+    const size_t n = std::min(chunk, count - first), blocks = (n + block - 1) / block;
+    projector.project(first, nullptr, n, slab.data(), z.data(), outside.data() + first, n > 1);
+    projector.outside_energy(z.data(), n, outside.data() + first);
+    std::atomic<size_t> next{0};
+    tqd::parallel_workers(tqd::choose_workers(blocks, blocks > 1 ? 0 : 1), [&](size_t) {
+      auto lease = s.engines->acquire(s, nearest);
+      for (size_t b; (b = next.fetch_add(1, std::memory_order_relaxed)) < blocks;) {
+        const size_t begin = b * block, queries = std::min(block, n - begin);
+        lease->engine.route_projected(z.data() + begin * pca, outside.data() + first + begin, queries);
+        for (size_t j = 0; j < queries; ++j) {
+          const size_t i = begin + j;
+          out.added_cell[first + i] = lease->engine.nearest_cell(j);
+          out.record_cell[first + i] = uint32_t(i);
+          ivf_graph::decode_cell(s, out.added_cell[first + i], centroids.data() + i * pca);
+        }
+      }
+      s.engines->release(std::move(lease));
+    });
+    ivf_graph::encode_sketches(s, out, terms, first, n, z.data(), true, outside.data(), centroids);
+  }
+  ivf_graph::encode_affine_u16_terms(terms.hi, s.sketch_hi_affine, out.sketch_hi_terms);
+  ivf_graph::encode_affine_u16_terms(terms.full, s.sketch_full_affine, out.sketch_full_terms);
+  ivf_graph::encode_affine_u16_terms(terms.nav, s.nav_affine, out.nav_terms);
+  return out;
 }
 
-void append_final_rows(State& s, const ivf_graph::FinalRows& rows, size_t count) {
-  reserve_more(s.sq8, rows.sq8.size());
-  reserve_more(s.sq8_norm2, rows.sq8_norm2.size());
-  reserve_more(s.fp16, rows.fp16.size());
-  reserve_more(s.tq_codes, rows.tq_codes.size());
+void append_rows(State& s, const State& rows, size_t count) {
+  // Reserved first, so that running out of memory leaves the index as it was.
+  ivf_graph::for_each_record_array(s, [&](auto array, size_t) { reserve_more(s.*array, (rows.*array).size()); });
   reserve_more(s.ids, count);
-  append(s.sq8, rows.sq8);
-  append(s.sq8_norm2, rows.sq8_norm2);
-  append(s.fp16, rows.fp16);
-  append(s.tq_codes, rows.tq_codes);
+  reserve_more(s.added_cell, count);
+  ivf_graph::for_each_record_array(s, [&](auto array, size_t) { append(s.*array, rows.*array); });
+  append(s.added_cell, rows.added_cell);
   s.ids.resize(s.ids.size() + count);
   std::iota(s.ids.end() - std::ptrdiff_t(count), s.ids.end(), uint32_t(s.total()));
   s.added += count;
   s.clipped += rows.clipped;
-}
-
-ivf_graph::FinalRows stored_rows(const State& s, const std::vector<uint32_t>& rows) {
-  ivf_graph::FinalRows out;
-  const auto built = built_records(s);
-  const auto copy = [&](const auto& store, auto& target, size_t width) {
-    if (store.empty()) return;
-    for (const uint32_t row : rows) {
-      const auto first = store.begin() + std::ptrdiff_t(record_of(s, *built, row) * width);
-      target.insert(target.end(), first, first + std::ptrdiff_t(width));
-    }
-  };
-  copy(s.sq8, out.sq8, s.dimensions());
-  copy(s.sq8_norm2, out.sq8_norm2, 1);
-  copy(s.fp16, out.fp16, s.dimensions());
-  copy(s.tq_codes, out.tq_codes, s.tq_plan.row_bytes);
-  return out;
-}
-
-// Makes rows the added rows of the model there is, without built ones.
-void keep_as_added(State& s, const std::vector<uint32_t>& rows) {
-  const auto kept = stored_rows(s, rows);
-  s.rows = s.added = s.clipped = 0;
-  s.record_offsets.assign(s.record_offsets.size(), 0);
-  s.fine_hi_bias.assign(s.fine_hi_bias.size(), std::numeric_limits<float>::infinity());
-  s.sketch_hi = {}; s.sketch_suffix = {}; s.sketch_hi_terms = {}; s.sketch_full_terms = {};
-  s.record_cell = {}; s.nav_terms = {}; s.nav_q4 = {}; s.graph = {};
-  s.graph_offsets.assign(s.graph_k ? 1 : 0, 0);
-  s.sq8 = {}; s.sq8_norm2 = {}; s.fp16 = {}; s.tq_codes = {}; s.ids = {};
-  append_final_rows(s, kept, rows.size());
-}
-
-// TieredQ rows as the codec stores them, from the serving layout.
-std::vector<uint8_t> codec_rows(const State& s, const std::vector<uint8_t>& served, size_t count) {
-  if (!s.tq_plan.compact_meta) return served;
-  const size_t code_bytes = s.tq_plan.code_bytes, served_stride = s.tq_plan.row_bytes;
-  const size_t stride = s.tq_codec->bytes_per_vector();
-  const tqd::Layout layout{code_bytes};
-  std::vector<uint8_t> out(tqd::product(count, stride));
-  for (size_t i = 0; i < count; ++i) {
-    const uint8_t* source = served.data() + i * served_stride;
-    uint8_t* target = out.data() + i * stride;
-    std::copy_n(source, code_bytes + 1, target);
-    const uint8_t centroid = source[code_bytes];
-    const auto& plan = s.tq_plans.empty() ? s.tq_plan : s.tq_plans[s.tq_codec->manifold_of_centroid(centroid)];
-    const size_t c = centroid - plan.cid_offset;
-    const float root = plan.f_lo[c] + plan.f_step[c] * float(source[code_bytes + 1]);
-    layout.store_half(target, layout.factor_offset(), root * root);
-    layout.store_half(target, layout.correction_offset(), plan.c_lo[c] + plan.c_step[c] * float(source[code_bytes + 2]));
-  }
-  return out;
-}
-
-// Rows as their stored codes describe them.
-std::vector<float> decoded_rows(const State& s, const ivf_graph::FinalRows& stored, size_t count) {
-  const size_t dims = s.dimensions();
-  std::vector<float> out(tqd::product(count, dims));
-  if (s.config.final_stage == IVFGraphFinal::tieredq) {
-    s.tq_codec->decode(codec_rows(s, stored.tq_codes, count).data(), count, out.data(),
-                       TieredQReconstruction::score_equivalent);
-    return out;
-  }
-  const bool halves = s.config.final_stage == IVFGraphFinal::fp16;
-  tqd::parallel_for(count, [&](size_t i) {
-    for (size_t d = 0; d < dims; ++d) {
-      const size_t at = i * dims + d;
-      out[at] = halves ? tqd::half_decode(stored.fp16[at]) : s.sq8_lo[d] + s.sq8_step[d] * float(stored.sq8[at]);
-    }
-  });
-  return out;
-}
-
-// Gives a rebuilt index the final store of the old one: its model and the stored rows, reordered into next's records.
-void take_stored(const State& s, const ivf_graph::FinalRows& stored, State& next) {
-  const auto reorder = [&](const auto& source, auto& target, size_t width) {
-    if (source.empty()) return;
-    target.resize(next.rows * width);
-    for (size_t rec = 0; rec < next.rows; ++rec)
-      std::copy_n(source.data() + size_t(next.ids[rec]) * width, width, target.data() + rec * width);
-  };
-  next.sq8_lo = s.sq8_lo;
-  next.sq8_step = s.sq8_step;
-  next.tq_codec = s.tq_codec;
-  next.tq_plan = s.tq_plan;
-  next.tq_plans = s.tq_plans;
-  reorder(stored.sq8, next.sq8, s.dimensions());
-  reorder(stored.sq8_norm2, next.sq8_norm2, 1);
-  reorder(stored.fp16, next.fp16, s.dimensions());
-  reorder(stored.tq_codes, next.tq_codes, s.tq_plan.row_bytes);
-  next.clipped = s.clipped;
-}
-
-// The caller's vectors of rows, which must all be there.
-std::vector<float> given_rows(const State& s, const std::vector<uint32_t>& rows, const float* vectors,
-                              const uint64_t* ids, size_t count) {
-  constexpr size_t missing = std::numeric_limits<size_t>::max();
-  std::vector<size_t> source(s.total(), missing);
-  for (size_t i = 0; i < count; ++i)
-    if (const auto row = s.live.find(ids ? ids[i] : i)) source[*row] = i;
-  const size_t dims = s.dimensions();
-  std::vector<float> out(tqd::product(rows.size(), dims));
-  for (size_t i = 0; i < rows.size(); ++i) {
-    if (source[rows[i]] == missing)
-      throw std::invalid_argument("IVFGraphIndex: no vector for id " + std::to_string(s.live.id(rows[i])));
-    std::copy_n(vectors + source[rows[i]] * dims, dims, out.data() + i * dims);
-  }
-  return out;
-}
-
-// The build options, with a list count for the new size unless the caller had chosen one.
-IVFGraphConfig rebuild_config(const State& s, size_t rows) {
-  IVFGraphConfig config = s.config;
-  const bool automatic = !s.rows || config.coarse_lists == IVFGraphConfig::automatic_lists(s.rows);
-  config.coarse_lists = automatic ? 0 : uint32_t(std::min<size_t>(config.coarse_lists, rows));
-  return config;
 }
 
 void require_finite(const float* values, size_t count) {
@@ -211,7 +135,7 @@ void IVFGraphIndex::add(const float* rows, size_t count, const uint64_t* ids) {
   if (count >= row_limit - s.total()) throw std::invalid_argument("IVFGraphIndex: at most 2^31 - 1 rows");
   require_finite(rows, tqd::product(count, s.dimensions()));
   if (ids) s.live.check_new(ids, count);
-  append_final_rows(s, ivf_graph::encode_added(s, rows, count), count);
+  append_rows(s, encode_rows(s, rows, count), count);
   s.live.append(ids, count);
   if (!s.live_records.empty()) {
     s.live_records.resize(tqd::bit_words(s.total()), 0);
@@ -258,33 +182,9 @@ size_t IVFGraphIndex::result_width(size_t k, const TieredQFilter* filter) const 
   return std::min(k, filter ? filter->size() : live_size());
 }
 
-void IVFGraphIndex::compact(const float* vectors, const uint64_t* ids, size_t count) {
-  State& s = *state_;
-  if (!vectors && !s.added && !s.live.any_dead()) return;
-  const auto rows = live_row_numbers(s);
-  auto live = s.live.compacted();
-  if (rows.size() < min_build_rows) {
-    keep_as_added(s, rows);
-    s.live = std::move(live);
-    s.records.store(nullptr);
-    ivf_graph::mark_deleted_records(s);
-    s.revision = tqd::next_revision();
-    s.engines = std::make_shared<ivf_graph::EnginePool>();
-    return;
-  }
-  const auto config = rebuild_config(s, rows.size());
-  std::unique_ptr<State> next;
-  if (vectors) {
-    const auto source = given_rows(s, rows, vectors, ids, count);
-    require_finite(source.data(), source.size());
-    next = ivf_graph::build_state(config, source.data(), rows.size());
-  } else {
-    const auto stored = stored_rows(s, rows);
-    const auto source = decoded_rows(s, stored, rows.size());
-    next = ivf_graph::build_state(config, source.data(), rows.size(), [&](State& built) { take_stored(s, stored, built); });
-  }
-  next->live = std::move(live);
-  *this = IVFGraphIndex(std::move(next));
+void IVFGraphIndex::compact() {
+  if (!state_->added && !state_->live.any_dead()) return;
+  *this = IVFGraphIndex(ivf_graph::merged_state(*state_));
   tqd::release_freed_heap();
 }
 }  // namespace tq

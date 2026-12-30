@@ -16,7 +16,7 @@
 
 namespace {
 using namespace tq;
-constexpr size_t min_build_rows = 256, refill = 400;
+constexpr size_t refill = 400;
 constexpr size_t rows = 1500, queries = 20, k = 10;
 void require(bool condition, const std::string& message) {
   if (!condition) throw std::runtime_error("ivf_graph live: " + message);
@@ -67,8 +67,8 @@ std::vector<std::pair<float, uint64_t>> by_score_and_id(const Results& results) 
 
 class Lifecycle {
  public:
-  Lifecycle(const Layout& layout, bool from_vectors)
-      : layout_(layout), from_vectors_(from_vectors), data_(clustered(rows, layout.dims, 1)), probes_(clustered(queries, layout.dims, 2)),
+  explicit Lifecycle(const Layout& layout)
+      : layout_(layout), data_(clustered(rows, layout.dims, 1)), probes_(clustered(queries, layout.dims, 2)),
         index_(IVFGraphIndex::build(config(), data_.data(), built)), random_(layout.dims + layout.graph_k) {
     for (size_t row = 0; row < built; ++row) alive_[row] = uint32_t(row), known_.push_back(row);
   }
@@ -103,8 +103,7 @@ class Lifecycle {
     check("refilled");
     reload();
     compact();
-    require(index_.added_rows() == 0, "compact() left added rows");
-    check("rebuilt from a refilled index");
+    check("compacted after a refill");
   }
 
  private:
@@ -159,24 +158,11 @@ class Lifecycle {
     alive_.erase(alive_.begin());
   }
   void compact() {
-    if (!from_vectors_ || alive_.size() < min_build_rows) {
-      const auto before = search(rows, nullptr);
-      index_.compact();
-      const auto after = search(rows, nullptr);
-      require(by_score_and_id(before) == by_score_and_id(after), "compact() changed scores");
-    } else {
-      std::vector<float> vectors;
-      std::vector<uint64_t> ids;
-      for (auto entry = alive_.rbegin(); entry != alive_.rend(); ++entry) {
-        ids.push_back(entry->first);
-        const auto row = data_.begin() + std::ptrdiff_t(size_t(entry->second) * layout_.dims);
-        vectors.insert(vectors.end(), row, row + layout_.dims);
-      }
-      rejects<std::invalid_argument>([&] { index_.compact(vectors.data(), ids.data(), ids.size() - 1); },
-                                     "compact() accepted a missing vector");
-      index_.compact(vectors.data(), ids.data(), ids.size());
-    }
-    require(index_.size() == alive_.size(), "compact() kept deleted rows");
+    const auto before = search(rows, nullptr);
+    index_.compact();
+    require(index_.size() == alive_.size() && index_.added_rows() == 0, "compact() kept deleted or added rows");
+    const auto after = search(rows, nullptr);
+    require(by_score_and_id(before) == by_score_and_id(after), "compact() changed scores");
   }
   void reload() {
     const std::string path = "ivf_graph_live_test.tq";
@@ -239,7 +225,6 @@ class Lifecycle {
   }
 
   Layout layout_;
-  bool from_vectors_;  // compact() gets the vectors
   std::vector<float> data_, probes_;
   IVFGraphIndex index_;
   std::mt19937 random_;
@@ -271,7 +256,7 @@ void ivf_graph_live_tests() {
                                Layout{320, 0, fp16, 0, 0.002, 0.9}, Layout{128, 16, tieredq, 512, 0.25, 0.7},
                                Layout{288, 16, tieredq, 288 * 2, 0.5, 0.5}, Layout{128, 0, tieredq, 512, 0.25, 0.7}})
     try {
-      for (const bool from_vectors : {false, true}) Lifecycle(layout, from_vectors).run();
+      Lifecycle(layout).run();
     } catch (const std::exception& error) {
       throw std::runtime_error(std::to_string(layout.dims) + "d graph_k=" + std::to_string(layout.graph_k) + " final " +
                                std::to_string(int(layout.final_stage)) + ", " + error.what());

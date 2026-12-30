@@ -70,6 +70,8 @@ void check_index(const State& s) {
     if (rec < n ? s.ids[rec] >= n : s.ids[rec] != rec) tqd::bad("IVFGraphIndex: invalid record");
   for (const uint32_t cell : s.record_cell)
     if (cell >= fines) tqd::bad("IVFGraphIndex: invalid record cell");
+  for (const uint32_t cell : s.added_cell)
+    if (cell >= fines) tqd::bad("IVFGraphIndex: invalid cell of an added row");
   if (s.graph_k > 0) {
     if (s.graph_offsets.size() != n + 1 || s.graph_offsets.front() != 0 || s.graph_offsets.back() != s.graph.size() ||
         !std::is_sorted(s.graph_offsets.begin(), s.graph_offsets.end()))
@@ -241,19 +243,19 @@ IVFGraphBuildStats IVFGraphIndex::build_stats() const { return state_->stats; }
 
 size_t IVFGraphIndex::storage_bytes() const {
   const State& s = *state_;
+  const auto held = [](const auto& array) { return array.capacity() * sizeof(array[0]); };  // with room to add rows
   size_t total = bytes_of(s.mean) + bytes_of(s.basis) + bytes_of(s.basis_offset) + bytes_of(s.coarse) +
                  bytes_of(s.coarse_norm) + bytes_of(s.fine_lo) + bytes_of(s.fine_step) + bytes_of(s.sketch_lo) +
                  bytes_of(s.sketch_step) + bytes_of(s.fine_hi) + bytes_of(s.fine_suffix) + bytes_of(s.fine_bias) +
-                 bytes_of(s.fine_hi_bias) + bytes_of(s.record_offsets) + bytes_of(s.sketch_hi) +
-                 bytes_of(s.sketch_suffix) + bytes_of(s.sketch_hi_terms) + bytes_of(s.sketch_full_terms) +
-                 bytes_of(s.record_cell) + bytes_of(s.ids) + bytes_of(s.sq8) + bytes_of(s.sq8_lo) +
-                 bytes_of(s.sq8_step) + bytes_of(s.sq8_norm2) + bytes_of(s.fp16) + bytes_of(s.nav_lo) +
-                 bytes_of(s.nav_step) + bytes_of(s.nav_terms) + bytes_of(s.nav_q4) + bytes_of(s.graph_offsets) +
+                 bytes_of(s.fine_hi_bias) + bytes_of(s.record_offsets) + bytes_of(s.record_cell) + held(s.added_cell) +
+                 held(s.ids) + bytes_of(s.sq8_lo) + bytes_of(s.sq8_step) + bytes_of(s.nav_lo) + bytes_of(s.nav_step) +
+                 bytes_of(s.graph_offsets) +
                  bytes_of(s.graph);
   if (s.tq_codec) {
-    total += s.tq_codec->memory_bytes() + bytes_of(s.tq_codes) + bytes_of(s.tq_plan.f_lo) +
+    total += s.tq_codec->memory_bytes() + bytes_of(s.tq_plan.f_lo) +
              bytes_of(s.tq_plan.f_step) + bytes_of(s.tq_plan.c_lo) + bytes_of(s.tq_plan.c_step);
   }
+  ivf_graph::for_each_record_array(s, [&](auto array, size_t) { total += held(s.*array); });
   total += s.live.allocated_bytes() + s.live_records.capacity() * sizeof(uint64_t);
   if (const auto records = s.records.load()) total += bytes_of(*records);
   return total;
@@ -279,6 +281,7 @@ void write_state(Sink& out, const State& s) {
   if (changed) {
     out.u64(s.added);
     out.u64(s.clipped);
+    write_array(out, s.added_cell);
     tqd::Writer live;
     s.live.write(live);
     write_array(out, live.data);
@@ -346,6 +349,8 @@ template <class R> std::unique_ptr<State> read_state(R& in) {
   if (changed) {
     s->added = in.u64();
     s->clipped = in.u64();
+    if (s->added > in.remaining()) tqd::bad("IVFGraphIndex: invalid header");
+    s->added_cell = read_array<std::vector<uint32_t>>(in, s->added);
     const uint64_t live_bytes = in.u64();
     if (live_bytes > in.remaining()) tqd::bad("IVFGraphIndex: invalid row ids");
     std::vector<uint8_t> live(static_cast<size_t>(live_bytes));
@@ -361,7 +366,7 @@ template <class R> std::unique_ptr<State> read_state(R& in) {
   s->coarse_dims = c.coarse_dims;
   constexpr size_t row_limit = size_t{1} << 31;
   if (s->rows >= row_limit || s->added >= row_limit - s->rows || s->live.rows() != s->total() ||
-      (s->rows == 0 && !changed) || s->lists == 0 || (s->rows && s->lists > s->rows) ||
+      (s->rows == 0 && !changed) || s->lists == 0 || (!changed && s->lists > s->rows) ||
       (s->graph_k != 0 && s->graph_k != c.graph_k))
     tqd::bad("IVFGraphIndex: invalid header");
   const size_t n = s->rows, total = s->total(), dims = c.dimensions, pca = s->pca_dims, fines = s->fines();
@@ -401,15 +406,15 @@ template <class R> std::unique_ptr<State> read_state(R& in) {
   s->sketch_hi_affine = read_affine();
   s->sketch_full_affine = read_affine();
   s->nav_affine = read_affine();
-  s->sketch_hi_terms = read_array<std::vector<uint16_t>>(in, 2 * n);
-  s->sketch_full_terms = read_array<std::vector<uint16_t>>(in, has_full_sketch ? 2 * n : 0);
-  s->nav_terms = read_array<std::vector<uint16_t>>(in, has_nav ? 2 * n : 0);
+  s->sketch_hi_terms = read_array<std::vector<uint16_t>>(in, 2 * total);
+  s->sketch_full_terms = read_array<std::vector<uint16_t>>(in, has_full_sketch ? 2 * total : 0);
+  s->nav_terms = read_array<std::vector<uint16_t>>(in, has_nav ? 2 * total : 0);
   s->fine_hi = read_array<ivf_graph::LineVector<uint8_t>>(in, fines * ivf_graph::plane_bytes);
   s->fine_suffix = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(fines, suffix));
-  s->sketch_hi = read_array<ivf_graph::LineVector<uint8_t>>(in, n * ivf_graph::plane_bytes);
-  s->sketch_suffix = read_array<ivf_graph::LineVector<uint8_t>>(in, has_full_sketch ? tqd::product(n, suffix) : 0);
+  s->sketch_hi = read_array<ivf_graph::LineVector<uint8_t>>(in, total * ivf_graph::plane_bytes);
+  s->sketch_suffix = read_array<ivf_graph::LineVector<uint8_t>>(in, has_full_sketch ? tqd::product(total, suffix) : 0);
   s->sq8 = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(total, sq8_dims));
-  s->nav_q4 = read_array<ivf_graph::LineVector<uint8_t>>(in, has_nav ? tqd::product(n, s->nav_bytes()) : 0);
+  s->nav_q4 = read_array<ivf_graph::LineVector<uint8_t>>(in, has_nav ? tqd::product(total, s->nav_bytes()) : 0);
   s->record_offsets = read_array<std::vector<uint32_t>>(in, fines + 1);
   s->record_cell = read_array<std::vector<uint32_t>>(in, has_full_sketch ? n : 0);
   s->ids = read_array<std::vector<uint32_t>>(in, total);

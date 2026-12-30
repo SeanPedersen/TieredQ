@@ -1010,12 +1010,23 @@ void QueryEngine::search_rows(size_t slot, const float* query, size_t k, const R
   if (scope.rows > scope.built) merge_records(query, uint32_t(s.rows), uint32_t(s.total()), scope.allowed, k, out);
 }
 
+void QueryEngine::begin_query() {
+  if (++epoch_) return;
+  std::fill(pos_epoch_.begin(), pos_epoch_.end(), 0);
+  epoch_ = 1;
+}
+
+uint32_t QueryEngine::nearest_cell(size_t slot) {
+  begin_query();
+  select_smallest(coarse_.data() + slot * state_.lists, state_.lists, params_.shortlist, coarse_sel_, select_);
+  std::sort(coarse_sel_.begin(), coarse_sel_.end());
+  rank_fine_cells(z_.data() + slot * state_.pca_dims);
+  return fine_sel_.front();
+}
+
 void QueryEngine::finish(size_t slot, const float* query, size_t k, std::vector<Scored>& out) {
   const auto& s = state_;
-  if (++epoch_ == 0) {
-    std::fill(pos_epoch_.begin(), pos_epoch_.end(), 0);
-    epoch_ = 1;
-  }
+  begin_query();
   const float* z = z_.data() + slot * s.pca_dims;
   select_smallest(coarse_.data() + slot * s.lists, s.lists, params_.shortlist, coarse_sel_, select_);
   std::sort(coarse_sel_.begin(), coarse_sel_.end());
