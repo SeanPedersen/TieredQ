@@ -320,7 +320,7 @@ uint32_t TieredQIVFIndex::prefix_bits() const {
   if (!size_) return manifold_docs_.front().prefix_code_bits();
   uint64_t bits=0;
   for (size_t l=0;l<lists();++l)
-    bits+=uint64_t(list_rows_[l])*manifold_docs_[list_manifold_[l]].prefix_code_bits();
+    bits+=uint64_t(searchable_rows()[l])*manifold_docs_[list_manifold_[l]].prefix_code_bits();
   return uint32_t((bits+size_/2)/size_);
 }
 
@@ -440,7 +440,7 @@ void TieredQIVFIndex::write_external_tier(const std::string& path,const RowLoade
       writer.write_at(size_t(offsets[m])+list_begin_[l]+start,data.data(),n);
     }
   }
-  writer.finish();
+  writer.finish(tier_fingerprint());
 }
 
 void TieredQIVFIndex::external_rescore_query(const float* query,const ExternalQueryWeights* weights,
@@ -519,8 +519,8 @@ void TieredQIVFIndex::build(const RowLoader& rows,size_t count,const std::string
   if (stride) writer.emplace(tier_path,stride);
   if (codec().manifolds()>1) build_multi_manifold(rows,count,writer ? &*writer : nullptr,full,stride);
   else encode_lists(rows,count,writer ? &*writer : nullptr,full,stride);
-  if (writer) writer->finish();
   reset_live_rows();
+  if (writer) writer->finish(tier_fingerprint());
   // After encode_lists has freed its buffers: trimming inside it left them resident (#43: 37 MiB on VIBE arxiv at
   // 2,048 lists).
   tieredq_detail::release_freed_heap();
@@ -890,7 +890,7 @@ void TieredQIVFIndex::write_lists(tieredq_detail::Writer& writer) const {
 }
 
 void TieredQIVFIndex::write_payload(tieredq_detail::Writer& writer) const {
-  if (!live_.plain() || !added_.empty()) {
+  if (!live_.plain() || !added_.empty() || !tier_file_.path.empty()) {
     writer.u32(live_rows_payload_version);
     live_.write(writer);
     writer.u32(target_prefix_bits_);  // an index without rows has no storage to read the split from
@@ -901,6 +901,11 @@ void TieredQIVFIndex::write_payload(tieredq_detail::Writer& writer) const {
       writer.u64(added_tier_.size());
       writer.data.insert(writer.data.end(),added_tier_.begin(),added_tier_.end());
     }
+    writer.u64(tier_file_.path.size());
+    writer.data.insert(writer.data.end(),tier_file_.path.begin(),tier_file_.path.end());
+    writer.u32(tier_file_.reads);
+    writer.u32(tier_file_.queue_depth);
+    writer.u32(uint32_t(tier_order_));
   }
   if (external_fine_) {
     writer.u32(external_tier_payload_version);
@@ -930,7 +935,8 @@ TieredQIVFIndex TieredQIVFIndex::read_payload(TieredQ model,Reader& reader) {
   std::optional<tieredq_detail::LiveRows> live;
   tieredq_detail::AddedRows added;
   std::vector<uint8_t> added_tier;
-  uint32_t prefix_bits=0,prefix_width=0;
+  uint32_t prefix_bits=0,prefix_width=0,tier_order=uint32_t(TieredQTierOrder::stored);
+  TierFile tier_file;
   if (version==live_rows_payload_version) {
     live=tieredq_detail::LiveRows::read(reader);
     prefix_bits=reader.u32();
@@ -944,6 +950,14 @@ TieredQIVFIndex TieredQIVFIndex::read_payload(TieredQ model,Reader& reader) {
       added_tier.resize(size_t(bytes));
       reader.bytes(added_tier.data(),added_tier.size());
     }
+    const uint64_t length=reader.u64();
+    if (length>reader.remaining()) bad("truncated tier path");
+    tier_file.path.resize(size_t(length));
+    reader.bytes(tier_file.path.data(),tier_file.path.size());
+    tier_file.reads=reader.u32();
+    tier_file.queue_depth=reader.u32();
+    tier_order=reader.u32();
+    if (tier_file.reads>uint32_t(TieredQFileReads::direct) || tier_order>uint32_t(TieredQTierOrder::input)) bad("invalid tier file settings");
     version=reader.u32();
   }
   const bool external=version==external_tier_payload_version;
@@ -958,6 +972,8 @@ TieredQIVFIndex TieredQIVFIndex::read_payload(TieredQ model,Reader& reader) {
   index.reset_live_rows();
   if (added_tier.size()!=(external ? product(index.added_.count(),index.tier_bytes_per_vector()) : 0)) bad("invalid added tier rows");
   index.added_tier_=std::move(added_tier);
+  index.tier_file_=std::move(tier_file);
+  index.tier_order_=TieredQTierOrder(tier_order);
   if (!live) return index;
   if (!index.size_) {
     index.target_prefix_bits_=prefix_bits;
@@ -1066,7 +1082,7 @@ void TieredQIVFIndex::save(const std::string& path) const {
                             tieredq_detail::ivf_index_file_kind);
 }
 
-TieredQIVFIndex TieredQIVFIndex::load(const std::string& path) {
+TieredQIVFIndex TieredQIVFIndex::load(const std::string& path,const std::string& tier_path) {
   if (std::ifstream file(path,std::ios::binary); file) {
     std::vector<uint8_t> head(2*sizeof(uint32_t));
     if (file.read(reinterpret_cast<char*>(head.data()),std::streamsize(head.size()))) {
@@ -1095,6 +1111,7 @@ TieredQIVFIndex TieredQIVFIndex::load(const std::string& path) {
       throw;
     }
   }();
+  loaded.attach_saved_tier(path,tier_path);
   tieredq_detail::release_freed_heap();
   return loaded;
 }

@@ -165,7 +165,7 @@ index.build(vectors, tier_path="/nvme/tier.rows")      # or build(vectors), then
 index.attach_tier("/nvme/tier.rows", reads="direct")   # 32 concurrent reads; in RAM: attach_tier(encode_tier(vectors))
 scores, ids = index.search(queries, k=10, nprobe=64)
 
-index.save("ivf.tq")                                   # re-attach the tier after load()
+index.save("ivf.tq")                                   # load() attaches the tier again; or load(path, tier_path=...)
 ```
 
 Rows have `uint64` ids and can change after the build:
@@ -177,7 +177,7 @@ ivf.remove(ids)                      # one id -> bool, an array -> number remove
 scores, ids = ivf.search(queries, k=10, nprobe=64, allowlist=allowed_ids)  # or ivf.prepare_filter(allowed_ids)
 ```
 
-The first `add` trains and builds the index; later rows use that codec and those lists. Searches return `min(k, len(index))` results per query (or `min(k, allowed ids)`), and `save` keeps ids, deletions and added rows. `compact()` drops deleted rows and packs added ones into their lists, which restores the RAM and speed of a fresh build. An external tier keeps the bytes of added rows in RAM until `compact(tier_path=)` rewrites its file, to be attached again.
+The first `add` trains and builds the index; later rows use that codec and those lists. Searches return `min(k, len(index))` results per query (or `min(k, allowed ids)`), and `save` keeps ids, deletions and added rows. `compact()` drops deleted rows and packs added ones into their lists, which restores the RAM and speed of a fresh build. An external tier keeps the bytes of added rows in RAM until `compact(tier_path=)` writes and attaches a new file. A saved index still needs its old tier file, so compact to a new path, save the index, then delete the old file. Attaching a tier that was written for another index or build raises an error.
 
 Optional exact final stage: `index.attach_exact(sq8_codes_or_path, scales, offsets, finals=16)`. For external stores (databases/object storage), call `ids = index.candidates(queries, 50, nprobe=64)` and `index.rescore(queries, ids, fetched_rows, k=10)`. Files saved by the former `TieredQNestedIVFIndex` must be rebuilt.
 

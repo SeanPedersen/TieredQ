@@ -409,7 +409,12 @@ class TieredQIVFIndex:
     def save(self, path: str | os.PathLike) -> None: ...
 
     @staticmethod
-    def load(path: str | os.PathLike) -> TieredQIVFIndex: ...
+    def load(path: str | os.PathLike, *, tier_path: str | os.PathLike | None = None) -> TieredQIVFIndex:
+        """
+        An external tier that was attached from a file is attached again: tier_path, or else a file of its name
+        next to path or where it was. Without such a file the index loads without its tier; a file written for
+        another index or build raises RuntimeError.
+        """
 
     @property
     def tier(self) -> str: ...
@@ -427,6 +432,12 @@ class TieredQIVFIndex:
 
     @property
     def tier_bytes_per_vector(self) -> int: ...
+
+    @property
+    def tier_path(self) -> str | None:
+        """
+        File of the attached tier, or the one load() did not find; None for tiers in RAM.
+        """
 
     @property
     def has_tier(self) -> bool: ...
@@ -454,7 +465,7 @@ class TieredQIVFIndex:
         """
         Use 'stored' for write_tier() files or 'input' for files in input ID order. reads 'direct' bypasses the page cache; queue_depth > 1 keeps
         that many reads in flight per query (io_uring builds), which SSDs need for throughput (default: 32 for
-        direct reads, 1 for cached ones).
+        direct reads, 1 for cached ones). A tier file written for another index, build or order raises RuntimeError.
         """
 
     @overload
@@ -545,7 +556,8 @@ class TieredQIVFIndex:
     def compact(self, tier_path: str | os.PathLike | None = None) -> None:
         """
         Drops deleted rows and packs added ones into their lists, for the RAM and speed of a fresh build. Ids and
-        scores stay. An external tier moves into RAM, or with tier_path to that file, for attach_tier(tier_path).
+        scores stay. An external tier moves into RAM, or with tier_path to that file, which is then attached.
+        A saved index still needs its old tier file: compact to a new one, save, then delete the old file.
         """
 
 class TieredQFilter:

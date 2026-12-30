@@ -8,12 +8,15 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <memory>
 #include <numeric>
 #include <tuple>
 #include "tieredq_fast_fine.h"
+#include "tieredq_scan_int8.h"
 
 namespace tq {
 using tieredq_detail::bad;
@@ -66,6 +69,7 @@ void TieredQIVFIndex::require_external() const {
 
 void TieredQIVFIndex::detach_tiers() {
   tier_.reset(); exact_.reset(); finals_=0;
+  tier_file_={};
   lazy_locations_.store(nullptr);
 }
 
@@ -100,10 +104,59 @@ void TieredQIVFIndex::attach_tier(std::shared_ptr<const TieredQRowSource> tier,T
   if (!tier) bad("null tier source");
   if (tier->row_bytes()!=tier_bytes_per_vector()) bad("tier row size does not match the index");
   if (tier->rows()!=built_rows()) bad("tier row count does not match the index");
+  if (tier->fingerprint() && tier->fingerprint()!=tier_fingerprint(order))
+    bad("the tier was written for another index, another build of it, or another row order");
+  const auto* file=dynamic_cast<const TieredQFileRows*>(tier.get());
+  tier_file_=file ? TierFile{std::filesystem::absolute(file->path()).string(),uint32_t(file->reads()),uint32_t(file->queue_depth())}
+                  : TierFile{};
   tier_order_=order;
   tier_=std::move(tier);
 }
 
+uint64_t TieredQIVFIndex::tier_fingerprint(TieredQTierOrder order) const {
+  require_external();
+  uint64_t hash=tieredq_detail::checksum_seed;
+  const auto mix=[&](const auto* values,size_t count) {
+    hash=tieredq_detail::checksum_update(hash,reinterpret_cast<const uint8_t*>(values),count*sizeof(*values));
+  };
+  const auto model=codec().serialize();
+  mix(model.data(),model.size());
+  const uint32_t layout[]{uint32_t(tier_rows_),uint32_t(order)};
+  mix(layout,std::size(layout));
+  mix(list_rows_.data(),list_rows_.size());
+  mix(ids_.words().data(),ids_.words().size());
+  // Added rows stand behind the built ones in every storage, so they do not change the fingerprint.
+  std::vector<size_t> built(codec().manifolds(),0);
+  for (size_t list=0;list<lists();++list) built[storage_of(uint32_t(list))]+=list_rows_[list];
+  for (size_t m=0;m<built.size();++m) {
+    if (!built[m]) continue;
+    const uint32_t split=tier_docs(m).prefix_code_bits();
+    mix(&split,1);
+    const auto& rows=*tier_docs(m).fast_;
+    if (rows.compact_meta) { mix(rows.factor_q.data(),built[m]); mix(rows.correction_q.data(),built[m]); }
+    else { mix(rows.factor.data(),built[m]); mix(rows.correction.data(),built[m]); }
+  }
+  return hash ? hash : 1;
+}
+
+void TieredQIVFIndex::attach_saved_tier(const std::string& index_path,const std::string& tier_path) {
+  const TierFile saved=tier_file_;
+  const auto attach=[&](const std::string& path) {
+    attach_tier(std::make_shared<TieredQFileRows>(path,TieredQFileReads(saved.reads),std::max<size_t>(1,saved.queue_depth)),
+                tier_order_);
+  };
+  if (!tier_path.empty()) { require_external(); attach(tier_path); return; }
+  if (saved.path.empty()) return;
+  const auto name=std::filesystem::path(saved.path).filename();
+  std::string mismatch;
+  for (const auto& path:{(std::filesystem::path(index_path).parent_path()/name).string(),saved.path}) {
+    std::error_code ignored;
+    if (!std::filesystem::exists(path,ignored)) continue;
+    try { attach(path); return; }
+    catch (const std::exception& error) { mismatch=path+": "+error.what(); }
+  }
+  if (!mismatch.empty()) bad("cannot attach the saved tier "+mismatch);
+}
 
 const uint8_t* TieredQIVFIndex::read_tier(const ExternalCandidate* pool,const uint32_t* ids,size_t found) const {
   auto* data=tier_buffer(product(found,tier_bytes_per_vector()));
@@ -230,7 +283,7 @@ void TieredQIVFIndex::attach_exact(std::shared_ptr<const TieredQExactRows> exact
 
 void TieredQIVFIndex::search_tier(const float* queries,size_t rows,size_t k,size_t nprobe,float* scores,uint32_t* ids,
     TieredQPruning pruning,TieredQRouting routing,size_t candidates,const RowFilter* filter) const {
-  if (!tier_) bad("no tier rows attached");
+  if (!tier_) bad(tier_file_.path.empty() ? "no tier rows attached" : "no tier rows attached; the saved tier file is missing: "+tier_file_.path);
   if (!candidates) candidates=tier_candidates(k);
   if (candidates<k) bad("rescoring needs at least k candidates");
   if (!rows || !k || !size()) return;

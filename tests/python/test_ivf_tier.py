@@ -191,7 +191,8 @@ def test_nested_tier_sources_and_round_trips_answer_identically(data, layout, tm
     saved = tmp_path / "index.tqnested"
     index.save(saved)
     loaded = TieredQIVFIndex.load(saved)
-    assert loaded.tier_rows == layout and not loaded.has_tier
+    assert loaded.tier_rows == layout and loaded.tier_path == str(path)
+    assert_same(loaded.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES), expected)
     loaded.attach_tier(tier)
     assert_same(loaded.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES), expected)
 

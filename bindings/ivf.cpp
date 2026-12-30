@@ -183,7 +183,11 @@ void bind_ivf(nb::module_& module) {
         return owned_array(std::move(lists), {rows});
       }, "The list of every input row, in row order.")
       .def("save", &PythonIVFIndex::save, "path"_a, nb::call_guard<nb::gil_scoped_release>())
-      .def_static("load", &PythonIVFIndex::load, "path"_a, nb::call_guard<nb::gil_scoped_release>());
+      .def_static("load", &PythonIVFIndex::load, "path"_a, nb::kw_only(), "tier_path"_a = nb::none(),
+                  "An external tier that was attached from a file is attached again: tier_path, or else a file of its name\n"
+                  "next to path or where it was. Without such a file the index loads without its tier; a file written for\n"
+                  "another index or build raises RuntimeError.",
+                  nb::call_guard<nb::gil_scoped_release>());
   bind_ivf_tier(index);
   bind_ivf_live(module, index);
 }

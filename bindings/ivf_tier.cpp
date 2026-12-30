@@ -82,6 +82,10 @@ void bind_ivf_tier(nb::class_<PythonIVFIndex>& index) {
         return tier_rows_name(self.read([](const Index& i) { return i.tier_rows(); }));
       })
       .def_prop_ro("tier_bytes_per_vector", released_read<size_t>([](const Index& i) { return i.tier_bytes_per_vector(); }))
+      .def_prop_ro("tier_path", [](const PythonIVFIndex& self) -> std::optional<std::string> {
+        const auto path = self.read([](const Index& i) { return i.tier_path(); });
+        return path.empty() ? std::nullopt : std::optional(path);
+      }, "File of the attached tier, or the one load() did not find; None for tiers in RAM.")
       .def_prop_ro("has_tier", released_read<bool>([](const Index& i) { return i.has_tier(); }))
       .def("encode_tier", [](const PythonIVFIndex& self, Matrix rows, size_t first) {
         require_width(rows.shape(1), self.dimensions());
@@ -134,7 +138,7 @@ void bind_ivf_tier(nb::class_<PythonIVFIndex>& index) {
       }, "path"_a, nb::kw_only(), "reads"_a = "cached", "queue_depth"_a = nb::none(), "order"_a = "stored",
          "Use 'stored' for write_tier() files or 'input' for files in input ID order. reads 'direct' bypasses the page cache; queue_depth > 1 keeps\n"
          "that many reads in flight per query (io_uring builds), which SSDs need for throughput (default: 32 for\n"
-         "direct reads, 1 for cached ones).")
+         "direct reads, 1 for cached ones). A tier file written for another index, build or order raises RuntimeError.")
       .def("attach_exact", [](PythonIVFIndex& self, CodeMatrix codes, FloatVector scales, FloatVector offsets,
                               size_t finals) {
         nb::gil_scoped_release release;

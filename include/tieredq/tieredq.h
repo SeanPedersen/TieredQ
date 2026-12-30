@@ -776,7 +776,8 @@ class TieredQIVFIndex {
   void add(const float* rows, size_t count, const uint64_t* ids = nullptr);
   // Drops deleted rows and packs added ones into their lists: the RAM and speed of a fresh build with this codec and
   // these lists. Remaining rows keep their ids and scores; row numbers change. Holds a second copy of the codes while
-  // it runs. An attached external tier moves into RAM, or with a tier_path to that file, to be attached afterwards.
+  // it runs. An attached external tier moves into RAM, or with a tier_path to that file, which is then attached. A saved index still needs
+  // its old tier file: compact to a new one, save the index, then delete the old file.
   void compact(const std::string& tier_path = {});
   // Rows of the last build() or compact(), which row sources of an external tier hold; size() counts added rows as well.
   size_t built_rows() const { return size_ - added_.count(); }
@@ -811,6 +812,11 @@ class TieredQIVFIndex {
   std::vector<uint8_t> reorder_tier_to_stored(const uint8_t* input_order_rows, size_t count) const;
   void attach_tier(std::shared_ptr<const TieredQRowSource> tier, TieredQTierOrder order = TieredQTierOrder::stored);
   bool has_tier() const { return tier_ != nullptr; }
+  // Identifies the tier rows that belong to the built rows, in the given order: a hash of the codec, the lists and every
+  // row's stored metadata. Tier files carry it, and attaching one written for other content or in another order throws.
+  uint64_t tier_fingerprint(TieredQTierOrder order = TieredQTierOrder::stored) const;
+  // The file of the attached tier, or the one load() looked for and did not find; empty for tiers in RAM.
+  const std::string& tier_path() const { return tier_file_.path; }
   // Optional final stage over an external tier: its best max(k, finals) candidates are rescored with their exact rows
   // (one per indexed vector, in id order), e.g. an SQ8 store left on SSD. Null detaches it.
   void attach_exact(std::shared_ptr<const TieredQExactRows> exact, size_t finals);
@@ -833,7 +839,9 @@ class TieredQIVFIndex {
   std::vector<uint8_t> serialize() const;
   static TieredQIVFIndex deserialize(const std::vector<uint8_t>& bytes);
   void save(const std::string& path) const;
-  static TieredQIVFIndex load(const std::string& path);
+  // An external tier attached from a file is attached again: from tier_path, or else from a file of its name next to
+  // path or where it was. Without such a file the index loads without its tier; one that does not match throws.
+  static TieredQIVFIndex load(const std::string& path, const std::string& tier_path = {});
  private:
   bool external_fine_ = false;
   uint32_t target_prefix_bits_ = 0;
@@ -969,6 +977,12 @@ class TieredQIVFIndex {
   TieredQTierRows tier_rows_ = TieredQTierRows::suffix;
   TieredQTierOrder tier_order_ = TieredQTierOrder::stored;
   std::shared_ptr<const TieredQRowSource> tier_;
+  struct TierFile {
+    std::string path;  // absolute
+    uint32_t reads = 0, queue_depth = 1;  // TieredQFileReads
+  };
+  TierFile tier_file_;
+  void attach_saved_tier(const std::string& index_path, const std::string& tier_path);
   std::shared_ptr<const TieredQExactRows> exact_;
   size_t finals_ = 0;
   tieredq_detail::LiveRows live_;

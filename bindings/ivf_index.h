@@ -202,8 +202,10 @@ class PythonIVFIndex {
     trained();
     action(*index_);
   }
-  static std::unique_ptr<PythonIVFIndex> load(const std::filesystem::path& path) {
-    return std::unique_ptr<PythonIVFIndex>(new PythonIVFIndex(tq::TieredQIVFIndex::load(path.string())));
+  static std::unique_ptr<PythonIVFIndex> load(const std::filesystem::path& path,
+                                              const std::optional<std::filesystem::path>& tier_path) {
+    return std::unique_ptr<PythonIVFIndex>(new PythonIVFIndex(
+        tq::TieredQIVFIndex::load(path.string(), tier_path ? tier_path->string() : std::string())));
   }
 
  private:

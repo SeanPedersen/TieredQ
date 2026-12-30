@@ -25,6 +25,7 @@ void bind_ivf_live(nb::module_& module, nb::class_<PythonIVFIndex>& index) {
         self.change([&](Index& i) { i.compact(tier_path ? tier_path->string() : std::string()); });
       }, "tier_path"_a = nb::none(),
          "Drops deleted rows and packs added ones into their lists, for the RAM and speed of a fresh build. Ids and\n"
-         "scores stay. An external tier moves into RAM, or with tier_path to that file, for attach_tier(tier_path).");
+         "scores stay. An external tier moves into RAM, or with tier_path to that file, which is then attached.\n"
+         "A saved index still needs its old tier file: compact to a new one, save, then delete the old file.");
 }
 }  // namespace tieredq_python

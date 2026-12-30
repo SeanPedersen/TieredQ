@@ -5,8 +5,8 @@
 #include "tieredq_fast_storage.h"
 #include "tieredq_heap.h"
 #include <algorithm>
-#include <filesystem>
 #include <numeric>
+#include <optional>
 
 namespace tq {
 using tieredq_detail::bad;
@@ -64,6 +64,8 @@ void TieredQIVFIndex::compact(const std::string& tier_path) {
     list_rows[list]=uint32_t(sources.size())-list_begin[list];
   }
   std::shared_ptr<const TieredQRowSource> tier;
+  std::optional<TieredQRowFileWriter> writer;
+  const TierFile read_from=tier_file_;
   if (external_fine_ && tier_path.empty()) {
     const size_t stride=tier_bytes_per_vector();
     std::vector<uint8_t> data;
@@ -71,18 +73,9 @@ void TieredQIVFIndex::compact(const std::string& tier_path) {
     copy_tier(documents,rows,[&](const uint8_t* bytes,size_t n) { data.insert(data.end(),bytes,bytes+n*stride); });
     tier=std::make_shared<TieredQMemoryRows>(std::move(data),stride);
   } else if (external_fine_) {
-    // Renamed into place when complete: tier_path may be the file the attached tier is read from.
-    const std::string partial=tier_path+".partial";
-    try {
-      TieredQRowFileWriter writer(partial,tier_bytes_per_vector());
-      copy_tier(documents,rows,[&](const uint8_t* bytes,size_t n) { writer.append(bytes,n); });
-      writer.finish();
-    } catch (...) {
-      std::error_code ignored;
-      std::filesystem::remove(partial,ignored);
-      throw;
-    }
-    std::filesystem::rename(partial,tier_path);
+    // tier_path may be the file the attached tier is read from, which stays open.
+    writer.emplace(tier_path,tier_bytes_per_vector());
+    copy_tier(documents,rows,[&](const uint8_t* bytes,size_t n) { writer->append(bytes,n); });
   }
   auto ids=tieredq_detail::EliasFanoLists::encode(list_of,lists());
   // The only storage of a single manifold ends aligned, filled up with its last row as build() does.
@@ -101,6 +94,10 @@ void TieredQIVFIndex::compact(const std::string& tier_path) {
   tier_=std::move(tier); tier_order_=TieredQTierOrder::stored;
   reset_live_rows();
   live_=std::move(kept);
+  if (writer) {
+    writer->finish(tier_fingerprint());
+    attach_tier(std::make_shared<TieredQFileRows>(tier_path,TieredQFileReads(read_from.reads),read_from.queue_depth));
+  }
   if (router_) refresh_router();
   tieredq_detail::release_freed_heap();
 }

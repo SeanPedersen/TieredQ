@@ -93,9 +93,7 @@ def test_add(options, tmp_path):
     if options.get("tier"):
         tier = tmp_path / "tier.rows"  # the file the attached tier reads
         assert loaded.compact(tier_path=tier) is None
-        with pytest.raises(RuntimeError, match="tier"):
-            loaded.search(QUERIES, k=K, nprobe=16)
-        loaded.attach_tier(tier)
+        assert loaded.tier_path == str(tier) and not list(tmp_path.glob("*.partial"))
     else:
         loaded.compact()
     assert len(loaded) == ROWS - 100 and loaded.storage_bytes < index.storage_bytes
@@ -164,3 +162,48 @@ def test_graph_index(options, tmp_path):
     loaded.compact()
     assert loaded.added_rows == 0 and len(loaded) == ROWS - 5
     assert np.mean(loaded.search(VECTORS[kept], k=1, effort=4.0)[1][:, 0] == expected[kept]) > 0.95
+
+
+@pytest.mark.parametrize("options", [{"manifolds": 1}, {"manifolds": 2}, {"manifolds": 1, "tier_rows": "prefix_and_suffix"}])
+def test_tier_file_belongs_to_its_index(options, tmp_path):
+    index = TieredQIVFIndex(DIMENSIONS, 4 * DIMENSIONS, metric="l2", lists=16, tier="external", **options)
+    index.build(VECTORS[:700], tier_path=tmp_path / "a.rows")
+    index.attach_tier(tmp_path / "a.rows", queue_depth=2)
+    built_bits = index.prefix_bits
+    index.add(VECTORS[700:])
+    assert abs(index.prefix_bits - built_bits) <= 1
+    index.remove(np.arange(20, dtype=np.uint64))
+    index.attach_tier(tmp_path / "a.rows")  # rows added or deleted since leave the pair valid
+    results = index.search(QUERIES, k=K, nprobe=16)
+    with pytest.raises(RuntimeError, match="written for another"):
+        index.attach_tier(tmp_path / "a.rows", order="input")
+    (tmp_path / "db").mkdir()
+    index.save(tmp_path / "db/index.tq")
+
+    def assert_loads(**arguments):
+        loaded = TieredQIVFIndex.load(tmp_path / "db/index.tq", **arguments)
+        for actual, wanted in zip(loaded.search(QUERIES, k=K, nprobe=16), results):
+            np.testing.assert_array_equal(actual, wanted)
+
+    assert_loads()
+    (tmp_path / "a.rows").rename(tmp_path / "b.rows")
+    missing = TieredQIVFIndex.load(tmp_path / "db/index.tq")
+    assert not missing.has_tier and missing.tier_path == str(tmp_path / "a.rows")
+    with pytest.raises(RuntimeError, match="a.rows"):
+        missing.search(QUERIES, k=K, nprobe=16)
+    assert_loads(tier_path=tmp_path / "b.rows")
+    (tmp_path / "b.rows").rename(tmp_path / "db/a.rows")
+    assert_loads()  # found next to the index
+
+    index.compact(tier_path=tmp_path / "db/a.rows")
+    with pytest.raises(RuntimeError, match="does not match the index"):
+        TieredQIVFIndex.load(tmp_path / "db/index.tq")
+    # The same shape and lists, one vector replaced: only the stored codes tell the two apart.
+    last = len(VECTORS) - 1
+    index.remove(last)
+    index.add_with_ids(VECTORS[last:] + np.float32(1e-2), np.array([last], np.uint64))
+    index.compact(tier_path=tmp_path / "c.rows")
+    with pytest.raises(RuntimeError, match="written for another"):
+        index.attach_tier(tmp_path / "db/a.rows")
+    index.save(tmp_path / "db/index.tq")
+    assert TieredQIVFIndex.load(tmp_path / "db/index.tq").tier_path == str(tmp_path / "c.rows")
