@@ -420,6 +420,9 @@ struct FastFine {
   void refit_metadata(const PrefixRefit& refit,const Layout& full,const uint8_t* row,const Layout& narrow,
                       uint8_t* prefix_row) const {
     const double* centroid=refit.centroid_projections.data()+size_t(row[full.centroid_offset()])*refit.stride;
+    // The factor scales the ranks the prefix covers, as a codec of those ranks alone would. L2 keeps the energy of all
+    // ranks: its lifted queries weigh every rank alike, and covering only the prefix lost up to 0.3 pt recall@10 on SIFT.
+    const bool all_ranks=prefix.config().metric==TieredQMetric::l2;
     double energy=0,overlap=0,full_along=0,prefix_along=0;
     size_t book_index=0;
     for (const auto& t:tiers) {
@@ -429,7 +432,8 @@ struct FastFine {
         const uint32_t code=read_wide_code(row,t.source_offset+j*t.bits,t.bits);
         const double sigma=refit.sigma[t.start+j],shift=centroid[t.start+j];
         const double value=sigma*book[code],coarse=prefix_book ? sigma*prefix_book[code>>t.fine_bits] : 0.0;
-        energy+=value*value; overlap+=value*coarse;
+        if (prefix_book || all_ranks) energy+=value*value;
+        overlap+=value*coarse;
         full_along+=shift*value; prefix_along+=shift*coarse;
       }
     }

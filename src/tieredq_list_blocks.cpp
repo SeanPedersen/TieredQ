@@ -4,6 +4,7 @@
 #include "tieredq_decode.h"
 #include "tieredq_encode.h"
 #include "tieredq_fast_fine.h"
+#include "tieredq_list_prefix.h"
 #include "tieredq_fast_rows.h"
 #include "tieredq_fast_scan.h"
 #include <algorithm>
@@ -94,32 +95,36 @@ std::unique_ptr<Kernel> make_kernel(const FastScanCache& view,const TieredQ& cod
 
 TieredQListBlocks::TieredQListBlocks(const TieredQ& codec,uint32_t prefix_bits) : codec_(codec) {
   if (codec_.manifolds()>1) bad("list blocks take a codec of one manifold");
-  const auto widths=prefix_bits ? std::vector<uint32_t>{} :
-      FastFine::plan_split_prefix(codec_.tiers_,codec_.levels_,codec_.sigma_,codec_.config_,codec_.has_query_decoder());
-  std::vector<FastFine::SplitPiece> pieces;
-  if (prefix_bits) {
-    pieces=FastFine::plan_split_pieces(codec_.tiers_,codec_.levels_,codec_.sigma_,codec_.config_,
-                                       codec_.has_query_decoder(),prefix_bits);
-    if (std::none_of(pieces.begin(),pieces.end(),[](const auto& piece) { return piece.prefix_bits>0; }))
+  ListPrefix plan;
+  if (prefix_bits && codec_.config_.metric==TieredQMetric::l2) {
+    plan.pieces=FastFine::plan_split_pieces(codec_.tiers_,codec_.levels_,codec_.sigma_,codec_.config_,
+                                            codec_.has_query_decoder(),prefix_bits);
+    if (std::none_of(plan.pieces.begin(),plan.pieces.end(),[](const auto& piece) { return piece.prefix_bits>0; }))
       bad("prefix_bits must leave a prefix and a suffix of the code");
+  } else if (prefix_bits) {
+    if (prefix_bits<codec_.config_.code_bits)
+      plan=plan_list_prefix(codec_.tiers_,tier_variances(codec_.tiers_,codec_.sigma_),codec_.levels_,codec_.config_,prefix_bits);
+    if (plan.books.empty()) bad("prefix_bits must leave a prefix and a suffix of the code");
+  } else {
+    const auto widths=FastFine::plan_split_prefix(codec_.tiers_,codec_.levels_,codec_.sigma_,codec_.config_,
+                                                  codec_.has_query_decoder());
+    for (size_t i=0;i<widths.size();++i) plan.pieces.push_back({uint32_t(i),codec_.tiers_[i].dimensions,widths[i]});
   }
-  for (size_t i=0;i<widths.size();++i) pieces.push_back({uint32_t(i),codec_.tiers_[i].dimensions,widths[i]});
-  std::vector<std::vector<float>> books;
-  if (!pieces.empty()) {
+  if (!plan.pieces.empty()) {
     size_t fine_bytes=0;
-    auto tiers=FastFine::layout_pieces(codec_.tiers_,pieces,fine_bytes);
+    auto tiers=FastFine::layout_pieces(codec_.tiers_,plan.pieces,fine_bytes);
     if (!fine_bytes) bad("prefix_bits must leave a prefix and a suffix of the code");
     const double residual=FastFine::compute_prefix_residual(tiers,codec_.levels_,codec_.sigma_);
-    books=FastFine::build_prefix_books(tiers,codec_.levels_);
+    if (plan.books.empty()) plan.books=FastFine::build_prefix_books(tiers,codec_.levels_);
     auto prefix=codec_.prefix_view(FastFine::prefix_tiers(tiers));
     fine_=std::make_shared<const FastFine>(
-        FastFine{std::move(prefix),std::move(tiers),fine_bytes,nullptr,books,residual,/*refitted=*/true});
+        FastFine{std::move(prefix),std::move(tiers),fine_bytes,nullptr,plan.books,residual,/*refitted=*/true});
   }
   const TieredQ& scan=scan_codec();
   if (!fast_lookup_supported(scan.tiers_)) bad("unsupported fast lookup tiers");
   auto projection=build_fast_query_projection(scan.model_dimensions(),FastQueryBasis::from(scan),scan.mean_);
   geometry_=build_fast_lookup_cache(scan.levels_,scan.tiers_,std::move(projection),0,scan.bytes_per_vector(),
-                                    scan.code_bytes(),scan.config_.num_centroids,nullptr,false,std::move(books));
+                                    scan.code_bytes(),scan.config_.num_centroids,nullptr,false,std::move(plan.books));
   reader_=std::make_shared<const FastRowReader>(*geometry_,scan.coded_dimensions(),scan.code_bytes(),scan.bytes_per_vector());
 }
 

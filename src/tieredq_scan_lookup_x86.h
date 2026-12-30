@@ -254,7 +254,15 @@ inline std::shared_ptr<FastScanCache> build_fast_lookup_cache(
   lookup->projection=std::move(projection); lookup->levels=levels;
   const bool has_tier_levels=!tier_levels.empty();
   lookup->tier_levels=std::move(tier_levels);
-  lookup->splits=has_tier_levels ? AdditiveSplits{} : additive_splits(levels);
+  if (has_tier_levels) {
+    // Per-tier codebooks: 3-bit codes split only when one codebook serves all of them.
+    const auto three=std::find_if(tiers.begin(),tiers.end(),[](const auto& tier) { return tier.bits==split_code_bits; });
+    if (three!=tiers.end()) lookup->levels[split_code_bits]=lookup->tier_levels[size_t(three-tiers.begin())];
+    bool shared=three!=tiers.end();
+    for (size_t t=0;t<tiers.size();++t)
+      shared&=tiers[t].bits!=split_code_bits || lookup->tier_levels[t]==lookup->levels[split_code_bits];
+    if (shared) lookup->splits=additive_splits(lookup->levels);
+  } else lookup->splits=additive_splits(levels);
   lookup->groups=fast_lookup_groups(tiers,lookup->splits,has_tier_levels);
   uniform_lookup_sections(*lookup,lookup_scale_groups);
   lookup_code_probabilities(*lookup);

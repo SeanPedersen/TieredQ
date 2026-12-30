@@ -106,6 +106,9 @@ struct TieredQConfig {
   // fine_tiers off.
   bool fine_tiers = true;
   uint32_t max_tier_bits = 12;
+  // Training-only: fits a single-manifold model to TieredQListBlocks with this prefix_bits. Tiers and codebooks follow
+  // the scanned prefix, which then scores closer to a model of its size; whole codes keep their size. No effect for L2. 0: no prefix.
+  uint32_t prefix_bits = 0;
   // Training-only: only the top-N PCA ranks may exceed 6 bits (UINT32_MAX disables the restriction).
   uint32_t wide_dims = UINT32_MAX;
   // Training-only: the index mode whose storage layout bit allocation optimises for. Fast models with all tiers

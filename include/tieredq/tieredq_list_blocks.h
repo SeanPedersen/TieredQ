@@ -20,13 +20,14 @@
 namespace tq {
 class TieredQListBlocks {
  public:
-  static constexpr uint32_t layout_version = 1;
+  static constexpr uint32_t layout_version = 2;
   static constexpr size_t alignment = 64;             // of block starts, for speed; any even address works
   static constexpr size_t capacity_granularity = 16;  // capacities are multiples of this
   static constexpr size_t fine_read_slack = 8;        // readable bytes needed past the last fine row
 
   // A codec of one manifold (pass TieredQ::manifold(m) of others). prefix_bits: about how many leading bits of each code
-  // to scan, fewer than the code has; 0 splits only codes wider than the kernels, at an automatic width.
+  // to scan, fewer than the code has; 0 splits only codes wider than the kernels, at an automatic width. Train the codec
+  // with the same TieredQConfig::prefix_bits for the best scan scores.
   explicit TieredQListBlocks(const TieredQ& codec, uint32_t prefix_bits = 0);
 
   const TieredQ& codec() const { return codec_; }

@@ -143,13 +143,64 @@ void decode_test(const tq::TieredQ& codec,uint32_t prefix_bits) {
   require(squared_error(data,whole)<coarse && coarse<0.5*energy,"scan row reconstruction");
 }
 
-// Recomputes a block from the documented layout, for a codec whose tiers are all 4 bits wide: one code per nibble.
+// Mean squared error of the scan scores against exact inner products, apart from a constant per query.
+double scan_error(const tq::TieredQ& codec,uint32_t prefix_bits,const std::vector<float>& data,size_t count) {
+  const Blocks blocks(codec,prefix_bits);
+  const size_t capacity=Blocks::round_capacity(count);
+  const auto rows=codec.encode(data.data(),count);
+  std::vector<uint8_t> scan_rows(count*blocks.scan_row_bytes()),fine_rows(count*blocks.fine_bytes()+Blocks::fine_read_slack);
+  std::vector<uint8_t> block(blocks.block_bytes(capacity));
+  blocks.split_rows(rows.data(),count,scan_rows.data(),fine_rows.data());
+  blocks.write_scan_rows(block.data(),capacity,scan_rows.data(),count);
+  Blocks::Scanner scanner(blocks);
+  constexpr size_t error_queries=32;
+  const auto query_data=decaying_rows(error_queries,7);
+  double total=0;
+  for (size_t q=0;q<error_queries;++q) {
+    const float* query=query_data.data()+q*dimensions;
+    std::vector<float> scores(count);
+    scanner.set_query(query);
+    scanner.score(block.data(),capacity,count,scores.data());
+    double sum=0,square=0;
+    for (size_t i=0;i<count;++i) {
+      const double error=scores[i]-std::inner_product(query,query+dimensions,data.data()+i*dimensions,0.0);
+      sum+=error; square+=error*error;
+    }
+    total+=square/double(count)-sum*sum/double(count*count);
+  }
+  return total/error_queries;
+}
+// A prefix that leaves ranks uncovered scans nearly as well as a codec of its size, if the codec is trained for it.
+void prefix_quality_test() {
+  constexpr size_t count=2048;
+  const auto training=decaying_rows(training_rows,1),data=decaying_rows(count,5);
+  for (const uint32_t prefix_bits:{dimensions/4,dimensions/2}) {
+    tq::TieredQConfig small{dimensions,prefix_bits,4},wide{dimensions,6*dimensions,4};
+    small.manifolds=wide.manifolds=1;
+    const double alone=scan_error(tq::TieredQ::train(small,training.data(),training_rows),0,data,count);
+    const double unfitted=scan_error(tq::TieredQ::train(wide,training.data(),training_rows),prefix_bits,data,count);
+    wide.prefix_bits=prefix_bits;
+    const double fitted=scan_error(tq::TieredQ::train(wide,training.data(),training_rows),prefix_bits,data,count);
+    const auto ratios=std::to_string(unfitted/alone)+" unfitted, "+std::to_string(fitted/alone)+" fitted";
+    require(unfitted<1.3*alone && fitted<1.2*alone,"prefix scan error over a codec of its size: "+ratios);
+  }
+}
+void l2_ignores_prefix_training_test() {
+  const auto training=decaying_rows(training_rows,1);
+  tq::TieredQConfig config{dimensions,4*dimensions,4};
+  config.metric=tq::TieredQMetric::l2;
+  const auto plain=tq::TieredQ::train(config,training.data(),training_rows).serialize();
+  config.prefix_bits=dimensions;
+  require(tq::TieredQ::train(config,training.data(),training_rows).serialize()==plain,"prefix_bits changed an L2 model");
+}
+
+// Recomputes a block from the documented layout, for a prefix of one width: the block then keeps the order of its codes.
 void layout_test() {
   tq::TieredQConfig config{dimensions,4*dimensions,4};
   config.fine_tiers=false;
   const auto data=decaying_rows(training_rows,1);
   const auto codec=tq::TieredQ::train(config,data.data(),training_rows);
-  const Blocks blocks(codec,dimensions);
+  const Blocks blocks(codec,dimensions/4);  // one bit of each of the leading ranks
   constexpr size_t capacity=272,run=256,count=270;
   const size_t stride=blocks.scan_row_bytes(),code_bytes=stride-tq::TieredQ::metadata_bytes;
   const auto rows=codec.encode(data.data(),count);
@@ -186,6 +237,7 @@ void tieredq_list_blocks_tests() {
                       {"2-bit l2",128,0,false,false,Metric::l2},
                       {"8-bit automatic split",512,0,true,true,Metric::inner_product},
                       {"4-bit code, 1-bit prefix",256,64,true,true,Metric::cosine},
+                      {"6-bit code, 2-bit prefix",384,128,true,true,Metric::inner_product},
                       {"6-bit code, 2-bit prefix, l2",384,128,true,true,Metric::l2}};
   for (const auto& test:cases) {
     tq::TieredQConfig config{dimensions,test.code_bits,4};
@@ -202,4 +254,6 @@ void tieredq_list_blocks_tests() {
     rejects([&] { Blocks::Scanner(blocks).score(nullptr,16,1,nullptr); },"scanned without a query");
   }
   layout_test();
+  prefix_quality_test();
+  l2_ignores_prefix_training_test();
 }

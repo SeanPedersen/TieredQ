@@ -242,7 +242,7 @@ scanner.score(block.data(), capacity, rows, scores);    // larger is better, for
 if (lists.fine_bytes()) scanner.rescore(fine.data(), candidates, count, scores);
 ```
 
-Codes too wide for the kernels are split into a scanned prefix and a fine row that rescores the best `candidate_depth(k, rows)` candidates. Passing `prefix_bits` splits any code, so that the fine rows can stay on disk.
+Codes too wide for the kernels are split into a scanned prefix and a fine row that rescores the best `candidate_depth(k, rows)` candidates. Passing `prefix_bits` splits any code, so that the fine rows can stay on disk. Train the codec with the same `TieredQConfig::prefix_bits`: tiers and codebooks then follow the prefix, which scans almost as accurately as a codec of its size.
 
 ## Benchmarks
 
