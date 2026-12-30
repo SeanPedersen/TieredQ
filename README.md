@@ -4,7 +4,7 @@ TieredQ is a vector quantization algorithm for high recall at low memory usage. 
 
 At the same recall@10, TieredQ needs a median of 42% less RAM and disk space than [RaBitQ](https://github.com/VectorDB-NTU/RaBitQ-Library) and [TurboQuant+](https://github.com/qdrant/qdrant/tree/222b2e44ab1c3f17e8246396ead6558e45041df7/lib/quantization/src/turboquant) at 1, 2, and 4 bits/dim (8–64% across six datasets).
 
-Also includes highly optimized ANN indexes (IVFGraph) that beat [FAISS](https://github.com/facebookresearch/faiss) IVF-PQ+SQ8, [PiPNN](https://github.com/ParAlg/PiPNN) and [ScaNN](https://github.com/google-research/google-research/tree/master/scann) on both build time and QPS at equal recall.
+It includes ANN indexes for search in RAM and from SSD. The fastest, `IVFGraphIndex`, beats [FAISS](https://github.com/facebookresearch/faiss) IVF-PQ+SQ8, [PiPNN](https://github.com/ParAlg/PiPNN) and [ScaNN](https://github.com/google-research/google-research/tree/master/scann) on both build time and QPS at equal recall on Landmark-Nomic-768 ([results](#landmark-nomic-768)).
 
 Core TieredQ algorithm:
 1. PCA rotation (global or automatic multi-manifold local PCA)
@@ -50,19 +50,23 @@ uv add tieredq
 
 ## ANN Index
 
-| Index | Best for | Serving RAM (vs raw SQ8) | Relative speed |
-| --- | --- | --- | --- |
-| `IVFGraphIndex(final="sq8")` | Highest in-RAM QPS (`graph_k=0` for faster builds) | ~1.2–1.3× | ~57–78k QPS, 0.06–0.07 ms 1T on 760k × 768 |
-| `IVFGraphIndex(final="tieredq")` | High-QPS in-RAM search at **1.6–4× less RAM** than SQ8/FP16 | ~0.55–0.8× | ~39–53k QPS, 0.12–0.14 ms 1T on 760k × 768 |
-| `TieredQIVFIndex(refine_path=...)` | **Lowest RAM** (1-bit scan codes in RAM + the rest of 4/8-bit codes on NVMe SSD) | ~0.16× in RAM *(w/ SSD)* | 3–11k QPS (file cached in RAM) / 1–3 ms (NVMe) |
-| `TieredQIVFIndex` | Simple pure-IVF compressed scan (no graph overhead, optional 2-level router) | ~0.3–0.4× | 1–6k QPS |
-| `TieredQIndex` | Exhaustive flat scan / small datasets / codec-only use | Compressed rows | Exact over quantized codes |
+**Which one to use:** take `IVFGraphIndex` for speed: `final="sq8"` is the fastest, `final="tieredq"` needs about half its RAM. Take `TieredQIVFIndex` with `refine_path=` for the lowest RAM: it keeps about 1 bit per dimension in RAM and the rest in a file on SSD, and still reaches over 99% recall. Without an SSD, `TieredQIVFIndex` in RAM is the fallback for tight memory: much slower than the graph, but with higher recall at equal RAM. `TieredQIndex` scans every row and suits small collections.
 
-### Landmark-Nomic-768 (`760k × 768`, 8-thread i7-8550U, unit-normalized)
+| Index | Best for | RAM vs raw SQ8 | Batch QPS | Single query |
+| --- | --- | ---: | ---: | ---: |
+| `IVFGraphIndex(final="sq8")` | Speed | 1.3× | 57–78k | 0.06–0.07 ms |
+| `IVFGraphIndex(final="tieredq")` | Speed with less RAM | 0.55–0.8× | 39–53k | 0.12–0.14 ms |
+| `TieredQIVFIndex(refine_path=...)` | Lowest RAM, with an SSD | 0.15–0.2× | 1.3–2.1k | 2–4 ms |
+| `TieredQIVFIndex` | Low RAM without an SSD | 0.3–0.55× | 1–6k | 0.6–3 ms |
+| `TieredQIndex` | Small collections, codec use | 0.3–0.65× | 0.4k | 6 ms |
 
-Recall@10 uses all 1,000 queries and the supplied exact neighbors. Batch QPS is the best of three runs with eight threads. Single-query latency is the mean over the first 200 queries, one at a time on one thread. [VIBE dataset](https://huggingface.co/datasets/vector-index-bench/vibe/blob/main/landmark-nomic-768-normalized.hdf5)
+Measured on the 760k × 768 dataset below. The `refine_path` row reads from SSD; with the file cached by the OS it reaches 2–5k QPS.
 
-| Index | Index size | B/vec | Build | R@10 | 8T Batch QPS | 1T Single-Query |
+### Landmark-Nomic-768
+
+760k × 768, unit-normalized, on an 8-thread i7-8550U. Recall@10 is over all 1,000 queries; batches use eight threads, single queries one. [Dataset](https://huggingface.co/datasets/vector-index-bench/vibe/blob/main/landmark-nomic-768-normalized.hdf5), [scripts](benchmark/experiments/landmark_ann), [baseline logs](benchmark/results/landmark-ann-20261215)
+
+| Index | Index size | B/vec | Build | R@10 | Batch QPS | Single query |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `IVFGraph` (`fp16`, `eff=1.0`) | 1,277 MiB | 1,761 | 21.8s | 98.17% | 46.0k | 0.15 ms |
 | `IVFGraph` (`sq8`, `eff=0.85 / 1.0 / 2.0`) | 723 MiB | 997 | 20.6s | 97.12% / 97.70% / 98.85% | 78.3k / 74.1k / 56.7k | 0.06 / 0.06 / 0.07 ms |
@@ -70,8 +74,8 @@ Recall@10 uses all 1,000 queries and the supplied exact neighbors. Batch QPS is 
 | `IVFGraph` (`tq-4b-cos`, `eff=1.0 / 2.0`) | 450 MiB | 620 | 29.7s | 97.10% / 98.11% | 48.2k / 39.4k | 0.12 / 0.14 ms |
 | `IVFGraph` (`tq-3b-cos`, `eff=2.0`) | 380 MiB | 524 | 29.5s | 97.28% | 41.0k | 0.14 ms |
 | `IVFGraph` (`tq-2b-cos`, `eff=1.0`) | 308 MiB | 425 | 28.5s | 94.32% | 52.6k | 0.12 ms |
-| `TieredQIVF` `refine_path` (`1b→4b-cos`, `np=32`) | 295 MiB *(83 MiB w/ SSD)* | 406 | 43.5s | 98.40% | 5.4k | 0.93 ms |
-| `TieredQIVF` `refine_path` (`1b→8b-cos`, `np=32`) | 573 MiB *(83 MiB w/ SSD)* | 790 | 57.3s | 99.39% | 5.6k | 0.84 ms |
+| `TieredQIVF` `refine_path` (`1b→4b-cos`, `np=32`) | 295 MiB *(83 MiB in RAM w/ SSD)* | 406 | 43.5s | 98.40% | 5.4k | 0.93 ms |
+| `TieredQIVF` `refine_path` (`1b→8b-cos`, `np=32`) | 573 MiB *(83 MiB in RAM w/ SSD)* | 790 | 57.3s | 99.39% | 5.6k | 0.84 ms |
 | `TieredQIVF` (`3b-cos`, `np=64`) | 222 MiB | 305 | 27.2s | 96.08% | 1.4k | 2.32 ms |
 | [FAISS](https://github.com/facebookresearch/faiss) `IVF1024,PQ96x4fs,Refine(SQ8)` (`np=32,kf=32` / `np=64,kf=64`) | 602 MiB | 829 | 33.0s | 97.8% / 98.7% | 12.7k / 7.9k | 0.40 / 0.62 ms |
 | [PiPNN](https://github.com/ParAlg/PiPNN) (UINT8, `(degree, beam)=(48, 32) / (24, 48)`) | 753 MiB | 1,038 | 110.2s | 97.15% / 97.55% | 25.3k / 21.8k | 0.19 / 0.24 ms |
@@ -79,122 +83,108 @@ Recall@10 uses all 1,000 queries and the supplied exact neighbors. Batch QPS is 
 | [ScaNN](https://github.com/google-research/google-research/tree/master/scann) (autopilot, BF16 rerank, `leaves=32 / 48`) | 1,418 MiB | 1,955 | 560.1s | 97.13% / 98.02% | 10.8k / 9.3k | 0.77 / 0.86 ms |
 | [ScaNN](https://github.com/google-research/google-research/tree/master/scann) (tuned AH + BF16 rerank, `leaves=16 / 24`) | 1,263 MiB | 1,740 | 56.9s | 97.23% / 98.13% | 15.9k / 10.4k | 0.42 / 0.54 ms |
 
-The `IVFGraph` SQ8 and TieredQ rows (with a graph) and the `TieredQIVF` `refine_path` rows were re-measured on 2026-12-29 (best batch of five runs, median single-query latency). Their `IVFGraph` single-query latencies were measured again later that day through the C++ API after faster query preparation, as the median of three runs pinned to one core. The other rows and the ratios below are from the 2026-12-15 session.
+The `IVFGraph` rows with a graph (except `fp16`) and the `refine_path` rows, whose file was in RAM, are from 2026-12-29; the others from 2026-12-15. Within that earlier session, at about 97.1% recall, `IVFGraph` SQ8 had 2.3× the batch QPS of PiPNN UINT8 and 3.6× that of tuned ScaNN, and built 6.1× and 3.1× faster.
 
-At ~97.1% recall in that session, `IVFGraph` SQ8 delivered **2.3×** PiPNN UINT8's batch QPS, **3.6×** tuned ScaNN's batch QPS, and lower single-query latency (**0.14 ms** vs PiPNN's **0.19 ms**), with an **18.1s** build (**6.1×** faster than PiPNN, **3.1×** faster than tuned ScaNN). With `graph_k=0`, build drops to **12.5s** at **37.6k QPS** (`0.16 ms` 1T, 97.54% recall, **670 MiB**).
+PiPNN is upstream commit `443a328` (squared L2, fanout `10,3`, 1,024-point leaves, `alpha=1.13`, degree limit 64). Tuned ScaNN 1.4.2 is the fastest of seven configurations at equal recall (1,024 leaves, LUT16 hashing with 4 dims/block, BF16 reranking of 64 candidates); its INT8 reranking stops near 97.4% recall here.
 
-All methods ran on the same 8-thread i7-8550U host ([benchmark scripts](benchmark/experiments/landmark_ann), [baseline run logs](benchmark/results/landmark-ann-20261215)).
-
-PiPNN uses upstream commit `443a328`, squared L2, one clustering tree with fanout `10,3`, a 1,024-point leaf limit, `alpha=1.13`, and a build degree limit of 64 (FP32 search degree 24; UINT8 dataset-wide scalar quantizer, prequantized queries). ScaNN 1.4.2 runs its `autopilot` configuration (dot product, BF16 reranking) and a tuned configuration: squared L2, a 1,024-leaf tree trained on 100,000 rows, LUT16 asymmetric hashing (4 dims/block), and BF16 reranking of 64 candidates. The tuned configuration is the fastest of a seven-config sweep at equal recall. ScaNN's INT8 reranking caps Recall@10 near 97.4% on this dataset even though its candidate lists contain every true neighbor ([INT8 run](benchmark/results/landmark-ann-20261215/scann.log)). Tuned ScaNN reaches 99.2% at 8.4k QPS (`leaves=32`, 128 candidates).
-
-On DBpedia-1536 (305k) and SIFT-1M, `IVFGraphIndex(final="sq8")` reaches **1.8–2.9×** and **1.5–1.6×** the throughput of FAISS `IVF1024,PQ{d/8}x4fs,Refine(SQ8)`, respectively.
+On DBpedia-1536 (305k) and SIFT-1M, `IVFGraphIndex(final="sq8")` reaches 1.8–2.9× and 1.5–1.6× the throughput of FAISS `IVF1024,PQ{d/8}x4fs,Refine(SQ8)`, respectively.
 
 ## Python
 
-### `IVFGraphIndex` (Fastest In-RAM ANN)
+### `IVFGraphIndex`
 
-A two-level PCA-space IVF combined with a CSR RNG navigable graph and a selectable Stage-2 final store (`"sq8"`, `"fp16"`, or `"tieredq"`). Routing uses L2 — normalize rows and queries for cosine similarity.
-
-**How it works:**
-1. **Build:** Learns a top-`pca_dims` (128–256) PCA basis, clusters vectors into chain-ordered coarse lists × fine cells, quantizes fine centroids and residuals (`z - c`) into bit-plane 4-bit codes, encodes the Stage-2 store (`"sq8"`, `"fp16"`, or `"tieredq"`), and builds a CSR RNG-pruned graph (`graph_k` max degree) with 4-bit PCA navigation codes when `dimensions > pca_dims`.
-2. **Search (default):** Projects queries into PCA space, shortlists coarse lists and fine cells (2-bit MSB → 4-bit suffix), seeds candidates via 2-bit residual sketches, walks the RNG graph with a best-first beam (`ef`), and reranks top candidates on the Stage-2 store.
-3. **Pure IVF mode (`graph_k=0`):** Skips the graph and runs a 2-bit MSB sketch pass → 4-bit sketch refinement → Stage-2 rerank.
+A two-level IVF in PCA space with a navigable graph on top. A search shortlists cells, picks starting rows from 2-bit sketches, walks the graph on compressed codes and reranks the best rows from the `final` store. `graph_k=0` skips the graph: builds are faster, searches slower. Routing uses L2, so normalize rows and queries for cosine similarity.
 
 ```python
 from tieredq import IVFGraphIndex
 
-# Peak QPS (SQ8 final store, default)
-index = IVFGraphIndex.build(vectors, final="sq8")
+index = IVFGraphIndex.build(vectors)      # final="sq8", the fastest
 
-# Compact high-QPS (TieredQ final store: 1.6-4x less RAM than SQ8/FP16 IVFGraph)
-index_tq = IVFGraphIndex.build(
+index = IVFGraphIndex.build(              # less RAM
     vectors,
     final="tieredq",
-    final_code_bits=3 * vectors.shape[1],  # default: 2 * d
-    final_metric="cosine",                 # "l2" (default), "cosine", or "ip"
+    final_code_bits=3 * vectors.shape[1],
+    final_metric="cosine",
 )
-
-scores, ids = index_tq.search(queries, k=10, effort=1.0)  # scores: -|q - x|^2
-blob = index_tq.serialize()
-loaded = IVFGraphIndex.deserialize(blob)
+scores, ids = index.search(queries, k=10, effort=1.0)  # scores: -|q - x|^2
 ```
 
-`IVFGraphIndex` has the same `add`, `add_with_ids`, `remove`, `contains`, `allowlist=`, `prepare_filter`, `compact`, `save` and `load` as the other indexes, with these differences:
+`effort` trades speed for recall. `index.search_params(effort)` shows the widths it sets, and each can be overridden.
 
-- Every search scores all rows added since the build, so call `compact()` once `index.added_rows` is more than a few percent: on Landmark-768 (200k rows), 1% added rows cost about 1.7x the latency and 10% about 20x.
-- `compact()` needs no vectors for any `final`. The trained model and the stored codes stay, so scores do not change, and only the graph around added and deleted rows is repaired.
-- `index.clipped_rows` counts added `sq8` rows far outside the trained value range; build a new index when it grows.
-- Small allow lists are scored exactly. The slowest filters allow around 5% of the rows (6-11x the unfiltered latency).
-
-Key `IVFGraphIndex.build` options (keyword-only after `rows`):
+Main build options:
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `final` | `"sq8"` | Stage-2 store: `"sq8"` (`d` B/row), `"fp16"` (`2d` B/row), or `"tieredq"` (compressed TieredQ codes). |
+| `final` | `"sq8"` | Store for the last ranking: `"sq8"` (`d` bytes per row), `"fp16"` (`2d`) or `"tieredq"`. |
 | `final_code_bits` | `None` | Bit budget for `final="tieredq"` (`None` → `2 * d`, max `8 * d`). |
-| `final_metric` | `"l2"` | TieredQ final metric: `"l2"` preserves `-|q - x|^2` for any data; `"cosine"`/`"ip"` use `variance^1.5` allocation (no `d+1` lift) for unit-normalized embeddings. |
-| `graph_k` | `24` | Max RNG graph degree per row (`0` skips graph construction for faster builds and uses pure two-level IVF search). |
+| `final_metric` | `"l2"` | Metric of the TieredQ store. `"cosine"` and `"ip"` are for unit-normalized embeddings. |
+| `graph_k` | `24` | Most graph links per row; `0` builds no graph. |
 | `pca_dims` | `None` | PCA subspace width (`None` → `clamp(ceil64(d), 128, 256)`). |
 | `coarse_lists` | `None` | Coarse IVF list count (`None` → power of two nearest `sqrt(N)`). |
 | `projections` | `None` | Build projection cache: `"fp32"`, `"fp16"`, or `"stream"` (`None` picks `"stream"` when `d <= 2 * pca_dims`, else `"fp16"`). |
 
-The TieredQ final store always uses one manifold, which keeps query projection batched.
+### `TieredQIVFIndex`
 
-Search takes `effort=1.0` (scales beam `ef`, seeding cells, and `rerank` automatically; inspect with `index.search_params(effort)` or override any width explicitly).
-
-### `TieredQIVFIndex` (Compressed IVF, Optional SSD Tier)
-
-Single-tier compressed IVF without graph memory. Scales list count (`automatic_lists`), automatically selects multi-manifold local PCA when beneficial (`manifolds=0`), switches to mini-batch e-means and a two-level compressed router at ≥8,192 lists, and supports exact or statistical range-checkpoint pruning via `TieredQPruning(confidence=8)`.
+Compressed IVF. The number of lists, the local PCA models (`manifolds`) and, from 8,192 lists, a two-level router are chosen automatically.
 
 ```python
-from tieredq import TieredQIVFIndex, TieredQPruning
+from tieredq import TieredQIVFIndex
 
-ivf = TieredQIVFIndex(dimensions=d, code_bits=2 * d, metric="cosine")  # manifolds=0 (auto), 1 (single), or 2..16
-ivf.build(vectors)
-scores, ids = ivf.search(queries, k=10, nprobe=32, pruning=TieredQPruning(confidence=8))
-ivf.save("ivf.tq")
+# Lowest RAM: 1 bit per dimension in RAM, the rest in a file on SSD
+index = TieredQIVFIndex(dimensions=d, code_bits=8 * d, metric="cosine", refine_path="refine.rows")
+index.build(vectors)                                 # writes and attaches the file
+index.attach_refine("refine.rows", reads="direct")   # optional: bypass the OS file cache
+scores, ids = index.search(queries, k=10, nprobe=32)
+
+# Everything in RAM
+index = TieredQIVFIndex(dimensions=d, code_bits=4 * d, metric="cosine")
+index.build(vectors)
 ```
 
-Codes wider than about 2 bits per dimension are split: the scan reads their leading bits and the best `candidates=` rows are refined with the rest. The split is automatic; `scan_bits=` sets it.
+- A search scans the leading bits of each code and refines the best `candidates=` rows with the rest. `scan_bits=` sets the split: by default 1 bit per dimension with `refine_path`, automatic in RAM.
+- `TieredQPruning(confidence=8)`, passed as `pruning=`, skips rows early for faster, approximate scans.
+- `build` also takes memory-mapped SQ8 data (`codes=`, `scales=`, `offsets=`) or a chunk `loader=`.
+- `store_refine=False` leaves the refine rows to your own store: save `encode_refine(vectors)`, then call `candidates()` and `rescore()`.
+- `attach_exact(...)` adds a last ranking stage on SQ8 vectors.
 
-**Lowest RAM:** `refine_path=` keeps only the scanned bits (`scan_bits=`, 1 per dimension by default) in RAM. The rest is a file on NVMe SSD (`io_uring` direct reads on Linux), which refines the best `max(40, 2k)` candidates. Builds accept float32 arrays, memory-mapped SQ8 stores (`codes=`, `scales=`, `offsets=`), or a chunk `loader=`.
-
-```python
-index = TieredQIVFIndex(dimensions=d, code_bits=8 * d, metric="cosine", refine_path="/nvme/refine.rows")
-index.build(vectors)                                      # writes and attaches the file
-index.attach_refine("/nvme/refine.rows", reads="direct")  # optional: 32 concurrent reads that bypass the page cache
-scores, ids = index.search(queries, k=10, nprobe=64)
-
-index.save("ivf.tq")                                      # load() attaches the file again; or load(path, refine_path=...)
-```
-
-Rows have `uint64` ids and can change after the build:
-
-```python
-ivf.add_with_ids(vectors, ids)       # or add(vectors): the ids after the largest one ever used
-ivf.remove(ids)                      # one id -> bool, an array -> number removed
-42 in ivf, ivf.contains(ids)
-scores, ids = ivf.search(queries, k=10, nprobe=64, allowlist=allowed_ids)  # or ivf.prepare_filter(allowed_ids)
-```
-
-The first `add` trains and builds the index; later rows use that codec and those lists. Searches return `min(k, len(index))` results per query (or `min(k, allowed ids)`), and `save` keeps ids, deletions and added rows. `to_bytes()`, `from_bytes(data)` and pickle work on all three index classes. `drift()` tells when to `compact()` (shares of rows added and deleted since) and when to rebuild from the vectors: `distance_ratio` well above 1 means added rows no longer fit the trained model, and `grown_share` how far the index outgrew its training. `compact()` drops deleted rows and packs added ones into their lists, which restores the RAM and speed of a fresh build. With `refine_path`, the refine rows of added vectors stay in RAM until `compact()` writes and attaches a new file next to the old one (`refine.1.rows`). A saved index still needs the old file: `save()` the index, then delete it. Attaching a file that was written for another index or build raises an error.
-
-Optional exact final stage: `index.attach_exact(sq8_codes_or_path, scales, offsets, finals=16)`. To keep the refine rows in your own store (database, object storage), create the index with `store_refine=False`, store `encode_refine(vectors)`, and call `ids = index.candidates(queries, 50, nprobe=64)` and `index.rescore(queries, ids, fetched_rows, k=10)`. Files saved by the former `TieredQNestedIVFIndex` must be rebuilt.
-
-### `TieredQIndex` (Flat Codec & Exhaustive Scan)
+### `TieredQIndex`
 
 ```python
 from tieredq import TieredQIndex
 
-index = TieredQIndex(dimensions=d, code_bits=2 * d, metric="cosine")  # "ip", "cosine", or "l2"
-index.add(vectors)  # first add trains on a seeded sample (up to 32,768 rows)
+index = TieredQIndex(dimensions=d, code_bits=2 * d, metric="cosine")  # or "ip", "l2"
+index.add(vectors)  # the first add trains the codec
 scores, ids = index.search(queries, k=10)
-index.save("flat.tq")
 ```
 
-`add_with_ids`, `remove`, `contains`, `allowlist=`, `prepare_filter` and `compact()` work as on `TieredQIVFIndex`; `search` returns `uint64` ids.
+`manifolds=0` picks 1 to 8 local PCA models by their gain on held-out rows. `scale_search_stride=4` builds faster for slightly lower recall. `set_query_decoder(...)`, also on `TieredQIVFIndex`, installs a query projection trained for ranking; it is not saved with the index.
 
-Key options: `mode="fast" | "full"`, `metric="ip" | "cosine" | "l2"`, `manifolds=0` (`0` = auto, `1` = single global PCA, `2..16` = explicit local manifolds), `fine_tiers=True` (enables 9–12 bit Lloyd-Max training on top PCA ranks up to `max_tier_bits=12`; wide tiers >4 bits always serve through unified per-tier `FastFine` ≤4-bit nibble scanning with exact Pass-2 candidate rescoring, while `mode="full"` scores bit-planes directly), `allocation_power=None`, `scale_search_stride=1`. With `manifolds=0`, training selects `M ∈ {1, 2, 4, 8}` by comparing held-out distortion savings against exact serving RAM overhead (gaining +1.3–6.3 pt R@10 at matched RAM on SIFT-1M and +0.2–0.9 pt on Landmark-Nomic-768 while staying at `M=1` on isotropic or high-`d`/low-`N` sets like GloVe and DBpedia). Optional ranking-trained projections can be installed via `set_query_decoder(...)` on `TieredQIndex` and `TieredQIVFIndex` (not persisted across `save()`/`load()`; rejects fine-tier prefix models and multi-manifold models).
+### Ids, updates, filters and saving
+
+All three indexes share these calls:
+
+```python
+index.add_with_ids(new_vectors, new_ids)   # uint64 ids; add(vectors) assigns the next free ones
+index.remove(new_ids[:10])                 # one id or an array
+index.contains(new_ids)                    # also: 42 in index
+
+allowed = index.prepare_filter(allowed_ids)      # reusable until the index changes
+scores, ids = index.search(queries, k=10, allowlist=allowed)   # or allowlist=allowed_ids; IVF also needs nprobe
+
+index.compact()                            # drop deleted rows, merge added ones
+index.drift()                              # when to compact or rebuild
+
+index.save("index.tq")
+index = type(index).load("index.tq")       # also: to_bytes(), from_bytes(), pickle
+```
+
+- **Results:** a query returns `min(k, len(index))` rows, or `min(k, allowed ids)` with a filter. An unknown id in a filter raises `KeyError`.
+- **`compact()`** needs no vectors and does not retrain, so scores stay the same.
+- **`drift()`:** `pending_share` and `deleted_share` go back to 0 with `compact()`. A `distance_ratio` well above 1 means that added rows no longer fit the trained model: rebuild from the vectors.
+- **`IVFGraphIndex`:** every search scores all rows added since the last `compact()`, so compact once they are more than a few percent. On 200k Landmark rows, 1% added cost 1.7x the latency and 10% about 20x. Rebuild when `clipped_rows` grows: those `sq8` rows lie outside the trained value range.
+- **`refine_path`:** `compact()` writes a new file next to the old one (`refine.1.rows`). The last saved index still needs the old file, so call `save()` before deleting it. A file of another index or build is rejected.
+- **Filters on `TieredQIVFIndex`:** allowed rows that are clustered far from the query need a higher `nprobe`.
+- **Old files:** those of the former `TieredQNestedIVFIndex` must be rebuilt.
 
 ## Rust
 
@@ -202,7 +192,7 @@ The repository includes [Rust codec bindings](bindings/rust/README.md) for train
 
 ## C++
 
-Requires CMake 3.18+ and a C++20 compiler (zero external BLAS, LAPACK, or OpenMP dependencies; compiles cleanly with GCC or Clang, and with `ftlc` on x86-64 Linux; on ARM, including Macs, use GCC or Clang, as `ftlc` 0.5.5 has no `arm_neon.h`). `liburing` is optional on Linux for concurrent SSD tier reads.
+Requires CMake 3.18+ and a C++20 compiler (GCC or Clang; `ftlc` works on x86-64 Linux). There are no BLAS, LAPACK or OpenMP dependencies. On Linux, `liburing` is optional and speeds up reads from SSD.
 
 ```sh
 cmake -S . -B build
@@ -229,7 +219,6 @@ cfg.final_metric = tq::TieredQMetric::cosine;
 auto index = tq::IVFGraphIndex::build(cfg, rows, count);
 index.search(queries, nq, /*k=*/10, /*effort=*/1.0, scores, ids);
 ```
-
 
 ## Benchmarks
 
