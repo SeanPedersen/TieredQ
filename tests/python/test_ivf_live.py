@@ -1,0 +1,66 @@
+"""TieredQIVFIndex as an application store: caller ids, deletion and allow lists, kept by save and load."""
+import numpy as np
+import pytest
+
+from tieredq import TieredQIVFIndex
+
+DIMENSIONS = 24
+ROWS = 800
+K = 5
+VECTORS = np.random.default_rng(1).standard_normal((ROWS, DIMENSIONS)).astype(np.float32)
+QUERIES = VECTORS[:20] + 0.01
+IDS = np.random.default_rng(2).permutation(ROWS).astype(np.uint64) + (1 << 40)
+
+
+@pytest.fixture
+def index():
+    index = TieredQIVFIndex(DIMENSIONS, 4 * DIMENSIONS, metric="l2", lists=16)
+    index.build(VECTORS, ids=IDS)
+    return index
+
+
+def test_ids_remove_and_reload(index, tmp_path):
+    scores, ids = index.search(QUERIES, k=K, nprobe=16)
+    assert ids.dtype == np.uint64
+    np.testing.assert_array_equal(ids[:, 0], IDS[:20])
+    assert int(IDS[0]) in index and 3 not in index
+    assert index.remove(int(IDS[0])) is True and index.remove(int(IDS[0])) is False
+    assert index.remove(np.append(IDS[:10], np.uint64(3))) == 9
+    assert len(index) == ROWS - 10
+    np.testing.assert_array_equal(index.contains(IDS[:12]), [False] * 10 + [True] * 2)
+    expected = index.search(QUERIES, k=K, nprobe=16)
+    assert not np.isin(expected[1], IDS[:10]).any()
+    index.save(tmp_path / "live.tq")
+    loaded = TieredQIVFIndex.load(tmp_path / "live.tq")
+    assert len(loaded) == ROWS - 10 and int(IDS[0]) not in loaded
+    for actual, wanted in zip(loaded.search(QUERIES, k=K, nprobe=16), expected):
+        np.testing.assert_array_equal(actual, wanted)
+
+
+def test_allowlist(index):
+    allowed = IDS[100:140]
+    scores, ids = index.search(QUERIES, k=K, nprobe=1, allowlist=allowed)
+    assert ids.shape == (20, K) and np.isin(ids, allowed).all() and np.isfinite(scores).all()
+    exact = np.argsort(((QUERIES[:, None] - VECTORS[None, 100:140]) ** 2).sum(-1), axis=1)[:, :K]
+    full = index.search(QUERIES, k=K, nprobe=16, allowlist=allowed)[1]
+    assert np.mean([len(set(a) & set(b)) / K for a, b in zip(full, allowed[exact])]) > 0.85
+    prepared = index.prepare_filter(allowed)
+    assert len(prepared) == 40
+    np.testing.assert_array_equal(index.search(QUERIES, k=K, nprobe=16, allowlist=prepared)[1], full)
+    assert index.search(QUERIES[0], k=K, nprobe=1, allowlist=IDS[:2])[1].shape == (2,)
+    with pytest.raises(KeyError):
+        index.search(QUERIES, k=K, nprobe=1, allowlist=np.array([7], np.uint64))
+    with pytest.raises(ValueError):
+        index.search(QUERIES, k=K, nprobe=1, allowlist=np.array([], np.uint64))
+    index.remove(int(IDS[100]))
+    with pytest.raises(ValueError, match="filter"):
+        index.search(QUERIES, k=K, nprobe=1, allowlist=prepared)
+
+
+def test_build_rejects_bad_ids(index):
+    before = index.serialize()
+    with pytest.raises(ValueError, match="repeated"):
+        index.build(VECTORS, ids=np.zeros(ROWS, np.uint64))
+    with pytest.raises(ValueError, match="one value per row"):
+        index.build(VECTORS, ids=IDS[:-1])
+    assert index.serialize() == before

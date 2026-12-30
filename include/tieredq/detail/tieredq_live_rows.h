@@ -1,0 +1,51 @@
+// Caller ids of an index's rows and which rows are deleted (#54). Ids equal row numbers until others are given, which
+// costs nothing; explicit ids take 8 bytes a row plus a hash table of row numbers.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+namespace tq::tieredq_detail {
+struct Writer;
+
+inline bool test_bit(const uint64_t* bits, size_t i) { return bits[i / 64] >> (i % 64) & 1; }
+// Ones among bits [first, first + count).
+size_t count_bits(const uint64_t* bits, size_t first, size_t count);
+
+class LiveRows {
+ public:
+  // Rows 0..rows, all live, with their row numbers as ids.
+  void reset(size_t rows);
+  size_t rows() const { return rows_; }
+  size_t live() const { return rows_ - dead_count_; }
+  bool any_dead() const { return dead_count_ != 0; }
+  // Whether ids are row numbers and nothing was deleted, so there is nothing to save.
+  bool plain() const { return !explicit_ && !dead_count_; }
+  bool alive(size_t row) const { return dead_.empty() || !test_bit(dead_.data(), row); }
+  uint64_t id(size_t row) const { return explicit_ ? ids_[row] : row; }
+  // The live row holding id.
+  std::optional<uint32_t> find(uint64_t id) const;
+  // The row that held id, now deleted.
+  std::optional<uint32_t> remove(uint64_t id);
+  // Throws std::invalid_argument for ids that are live or repeated.
+  void check_new(const uint64_t* ids, size_t count) const;
+  // Rows appended with ids checked by check_new(), or (null) with the ids after the largest one ever used.
+  void append(const uint64_t* ids, size_t count);
+  size_t allocated_bytes() const;
+  void write(Writer& writer) const;
+  template<class Reader> static LiveRows read(Reader& reader);
+
+ private:
+  size_t slot_of(uint64_t id) const;
+  void make_explicit();
+  void place(uint32_t row);
+  void rehash();
+  size_t rows_ = 0, dead_count_ = 0;
+  uint64_t next_id_ = 0;
+  bool explicit_ = false;
+  std::vector<uint64_t> ids_;    // of every row, when explicit
+  std::vector<uint32_t> table_;  // open addressing over ids_, at most half full; an id's latest row
+  std::vector<uint64_t> dead_;   // a bit per row; empty while none is deleted
+};
+}  // namespace tq::tieredq_detail

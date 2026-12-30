@@ -31,11 +31,14 @@ inline size_t array_elements(size_t rows, size_t columns) {
   return rows * columns;
 }
 // Search outputs, shaped rows x width, or width for a single 1-D query.
-struct SearchResult {
+template<class Id>
+struct Results {
   std::vector<float> scores;
-  std::vector<uint32_t> ids;
+  std::vector<Id> ids;
   std::vector<size_t> shape;
 };
+using SearchResult = Results<uint32_t>;  // row numbers
+using IdResult = Results<uint64_t>;      // caller ids
 struct QueryRows {
   size_t rows;
   bool single;  // a 1-D query, answered with 1-D outputs
@@ -71,13 +74,15 @@ inline constexpr char query_decoder_doc[] =
     "scale and offset length m). Stored codes, lists and tier rows stay unchanged; clear_query_decoder()\n"
     "restores the original projection. Not saved with the index. Helps at low bit budgets only.";
 
-inline SearchResult empty_result(QueryRows queries, size_t width) {
+template<class Id = uint32_t>
+Results<Id> empty_result(QueryRows queries, size_t width) {
   const size_t elements = array_elements(queries.rows, width);
-  return {std::vector<float>(elements, 0.0f), std::vector<uint32_t>(elements, 0),
+  return {std::vector<float>(elements, 0.0f), std::vector<Id>(elements, 0),
           queries.single ? std::vector<size_t>{width} : std::vector<size_t>{queries.rows, width}};
 }
 // Needs the GIL.
-inline nb::tuple result_tuple(SearchResult result) {
+template<class Id>
+nb::tuple result_tuple(Results<Id> result) {
   return nb::make_tuple(owned_array(std::move(result.scores), result.shape),
                         owned_array(std::move(result.ids), result.shape));
 }

@@ -1,0 +1,159 @@
+// Id table, deletions and their saved form (tieredq_live_rows.h).
+#include "tieredq/detail/tieredq_live_rows.h"
+#include "tieredq_io.h"
+#include <algorithm>
+#include <bit>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+namespace tq::tieredq_detail {
+namespace {
+constexpr uint32_t empty_slot = UINT32_MAX;
+constexpr size_t word_bits = 64, smallest_table = 16;
+
+size_t words_for(size_t rows) { return (rows + word_bits - 1) / word_bits; }
+// splitmix64's finalizer: sequential and structured ids spread over the table.
+uint64_t mix(uint64_t x) {
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+}  // namespace
+
+size_t count_bits(const uint64_t* bits, size_t first, size_t count) {
+  size_t ones = 0;
+  while (count) {
+    const size_t offset = first % word_bits, taken = std::min(count, word_bits - offset);
+    const uint64_t field = bits[first / word_bits] >> offset;
+    ones += size_t(std::popcount(taken == word_bits ? field : field & ((uint64_t(1) << taken) - 1)));
+    first += taken;
+    count -= taken;
+  }
+  return ones;
+}
+
+void LiveRows::reset(size_t rows) {
+  *this = {};
+  rows_ = rows;
+  next_id_ = rows;
+}
+
+// The slot holding id, or the empty one where it belongs.
+size_t LiveRows::slot_of(uint64_t id) const {
+  const size_t mask = table_.size() - 1;
+  size_t slot = mix(id) & mask;
+  while (table_[slot] != empty_slot && ids_[table_[slot]] != id) slot = (slot + 1) & mask;
+  return slot;
+}
+
+std::optional<uint32_t> LiveRows::find(uint64_t id) const {
+  uint32_t row = empty_slot;
+  if (!explicit_) {
+    if (id < rows_) row = uint32_t(id);
+  } else if (!table_.empty()) {
+    row = table_[slot_of(id)];
+  }
+  if (row == empty_slot || !alive(row)) return std::nullopt;
+  return row;
+}
+
+std::optional<uint32_t> LiveRows::remove(uint64_t id) {
+  const auto row = find(id);
+  if (!row) return row;
+  dead_.resize(words_for(rows_), 0);
+  dead_[*row / word_bits] |= uint64_t(1) << (*row % word_bits);
+  ++dead_count_;
+  return row;
+}
+
+void LiveRows::check_new(const uint64_t* ids, size_t count) const {
+  if (count && !ids) bad("null ids");
+  for (size_t i = 0; i < count; ++i)
+    if (find(ids[i])) throw std::invalid_argument("TieredQ: id " + std::to_string(ids[i]) + " is already in the index");
+  std::vector<uint64_t> sorted(ids, ids + count);
+  std::sort(sorted.begin(), sorted.end());
+  const auto repeated = std::adjacent_find(sorted.begin(), sorted.end());
+  if (repeated != sorted.end()) throw std::invalid_argument("TieredQ: id " + std::to_string(*repeated) + " is repeated");
+}
+
+void LiveRows::place(uint32_t row) { table_[slot_of(ids_[row])] = row; }
+
+void LiveRows::rehash() {
+  table_.assign(std::bit_ceil(std::max(smallest_table, 2 * ids_.size())), empty_slot);
+  for (size_t row = 0; row < ids_.size(); ++row) place(uint32_t(row));
+}
+
+void LiveRows::make_explicit() {
+  if (explicit_) return;
+  explicit_ = true;
+  ids_.resize(rows_);
+  for (size_t row = 0; row < rows_; ++row) ids_[row] = row;
+  rehash();
+}
+
+void LiveRows::append(const uint64_t* ids, size_t count) {
+  if (!count) return;
+  if (!ids && count > std::numeric_limits<uint64_t>::max() - next_id_) bad("no ids left to assign");
+  if (ids) make_explicit();
+  if (explicit_) {
+    ids_.reserve(rows_ + count);
+    for (size_t i = 0; i < count; ++i) ids_.push_back(ids ? ids[i] : next_id_ + i);
+    if (2 * ids_.size() > table_.size()) rehash();
+    else for (size_t row = rows_; row < ids_.size(); ++row) place(uint32_t(row));
+  }
+  for (size_t i = 0; ids && i < count; ++i)
+    next_id_ = std::max(next_id_, ids[i] == std::numeric_limits<uint64_t>::max() ? ids[i] : ids[i] + 1);
+  if (!ids) next_id_ += count;
+  rows_ += count;
+  if (!dead_.empty()) dead_.resize(words_for(rows_), 0);
+}
+
+size_t LiveRows::allocated_bytes() const {
+  return (ids_.capacity() + dead_.capacity()) * sizeof(uint64_t) + table_.capacity() * sizeof(uint32_t);
+}
+
+void LiveRows::write(Writer& writer) const {
+  writer.u64(rows_);
+  writer.u64(next_id_);
+  writer.u32(explicit_);
+  for (uint64_t id : ids_) writer.u64(id);
+  writer.u32(dead_count_ != 0);
+  if (dead_count_) for (uint64_t word : dead_) writer.u64(word);
+}
+
+template<class Reader> LiveRows LiveRows::read(Reader& reader) {
+  LiveRows out;
+  const auto words = [&](std::vector<uint64_t>& values, uint64_t count) {
+    if (count > reader.remaining() / sizeof(uint64_t)) bad("truncated row ids");
+    values.resize(count);
+    for (auto& value : values) value = reader.u64();
+  };
+  out.rows_ = reader.u64();
+  if (out.rows_ >= empty_slot) bad("invalid row count");
+  out.next_id_ = reader.u64();
+  const uint32_t given = reader.u32();
+  if (given > 1 || (!given && out.next_id_ != out.rows_)) bad("invalid row ids");
+  if (given) words(out.ids_, out.rows_);
+  const uint32_t deleted = reader.u32();
+  if (deleted > 1) bad("invalid deleted rows");
+  if (deleted) {
+    words(out.dead_, words_for(out.rows_));
+    out.dead_count_ = count_bits(out.dead_.data(), 0, out.dead_.size() * word_bits);
+    if (out.dead_count_ != count_bits(out.dead_.data(), 0, out.rows_)) bad("invalid deleted rows");
+  }
+  if (!given) return out;
+  out.explicit_ = true;
+  // A deleted row may share its id with the live row that replaced it, so live rows are placed last.
+  out.table_.assign(std::bit_ceil(std::max(smallest_table, 2 * out.ids_.size())), empty_slot);
+  for (const bool live : {false, true})
+    for (size_t row = 0; row < out.rows_; ++row) {
+      if (out.alive(row) != live) continue;
+      if (live && out.find(out.ids_[row])) bad("repeated row id");
+      out.place(uint32_t(row));
+    }
+  return out;
+}
+template LiveRows LiveRows::read(Reader&);
+template LiveRows LiveRows::read(StreamReader&);
+}  // namespace tq::tieredq_detail

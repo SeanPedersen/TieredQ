@@ -102,8 +102,8 @@ void bind_ivf_tier(nb::class_<PythonIVFIndex>& index) {
       .def("write_tier", [](const PythonIVFIndex& self, const std::filesystem::path& path, OptionalMatrix rows,
                             OptionalCodes codes, OptionalVector scales, OptionalVector offsets, OptionalLoader loader) {
         const auto input = row_input(rows, codes, scales, offsets, loader,
-                                     loader ? OptionalCount(self.size()) : std::nullopt, self.dimensions());
-        if (input.count != self.size()) throw std::invalid_argument("write_tier needs one row per indexed vector");
+                                     loader ? OptionalCount(self.stored()) : std::nullopt, self.dimensions());
+        if (input.count != self.stored()) throw std::invalid_argument("write_tier needs one row per indexed vector");
         nb::gil_scoped_release release;
         self.read([&](const Index& i) { i.write_tier(path.string(), input.loader); });
       }, "path"_a, "rows"_a.noconvert() = nb::none(), nb::kw_only(), "codes"_a.noconvert() = nb::none(),
@@ -171,7 +171,7 @@ void bind_ivf_tier(nb::class_<PythonIVFIndex>& index) {
       }, "path"_a, "codes"_a.noconvert(), "Writes int8 SQ8 codes (rows x dimensions, in id order) as a row file for attach_exact(path).")
       .def("candidates", [](const PythonIVFIndex& self, FloatArray queries, size_t k, size_t nprobe, Pruning pruning) {
         const auto shape = query_rows(queries, self.dimensions());
-        auto result = empty_result(shape, std::min(k, self.size()));
+        auto result = empty_result(shape, std::min(k, self.stored()));
         {
           nb::gil_scoped_release release;
           self.read([&](const Index& i) {
@@ -185,7 +185,7 @@ void bind_ivf_tier(nb::class_<PythonIVFIndex>& index) {
          "2**32 - 1), whose tier rows rescore() takes.")
       .def("rescore", [](const PythonIVFIndex& self, FloatArray queries, IdArray ids, ByteArray tier_rows, size_t k) {
         const auto shape = query_rows(queries, self.dimensions());
-        auto result = empty_result(shape, std::min(k, self.size()));
+        auto result = empty_result(shape, std::min(k, self.stored()));
         {
           nb::gil_scoped_release release;
           self.read([&](const Index& i) {

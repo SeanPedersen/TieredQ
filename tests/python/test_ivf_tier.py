@@ -117,14 +117,14 @@ def test_ivf_search_shapes_padding_pruning_and_persistence(data, tmp_path):
     assert assignment.dtype == np.uint32 and assignment.shape == (ROWS,) and assignment.max() < LISTS
 
     scores, ids = ivf.search(queries, k=K, nprobe=NPROBE)
-    assert scores.shape == ids.shape == (QUERIES, K) and ids.dtype == np.uint32
+    assert scores.shape == ids.shape == (QUERIES, K) and ids.dtype == np.uint64
     assert np.all(scores[:, :-1] >= scores[:, 1:])
     single = ivf.search(queries[0], k=K, nprobe=NPROBE)
     assert_same(single, (scores[0], ids[0]))
     assert_same(ivf.search(queries, k=K, nprobe=NPROBE, pruning=TieredQPruning()), (scores, ids))
 
-    _, sparse = ivf.search(queries, k=ROWS, nprobe=1)
-    assert np.any(sparse == PADDING_ID)
+    _, everything = ivf.search(queries, k=ROWS, nprobe=1)  # probes more lists until every slot is filled
+    np.testing.assert_array_equal(np.sort(everything, axis=1), np.tile(np.arange(ROWS), (QUERIES, 1)))
 
     path = tmp_path / "index.tqivf"
     ivf.save(path)

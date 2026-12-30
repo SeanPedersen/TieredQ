@@ -1,0 +1,53 @@
+// TieredQIVFIndex's caller ids, deletion and prepared allow lists in Python.
+#include "ivf_index.h"
+#include <memory>
+
+namespace tieredq_python {
+using namespace nb::literals;
+
+void bind_ivf_live(nb::module_& module, nb::class_<PythonIVFIndex>& index) {
+  using Index = tq::TieredQIVFIndex;
+  nb::class_<tq::TieredQFilter>(module, "TieredQFilter",
+      "An allow list prepared by prepare_filter(), reusable across searches until the index changes.")
+      .def("__len__", &tq::TieredQFilter::size);
+  const auto contains = [](const PythonIVFIndex& self, uint64_t id) {
+    nb::gil_scoped_release release;
+    return self.read([id](const Index& i) { return i.contains(id); });
+  };
+  index
+      .def("contains", contains, "id"_a)
+      .def("contains", [](const PythonIVFIndex& self, IdVector ids) {
+        std::vector<uint8_t> found(ids.shape(0));
+        {
+          nb::gil_scoped_release release;
+          self.read([&](const Index& i) {
+            for (size_t row = 0; row < found.size(); ++row) found[row] = i.contains(ids.data()[row]);
+          });
+        }
+        const std::vector<size_t> shape{found.size()};
+        auto* storage = new std::vector<uint8_t>(std::move(found));
+        nb::capsule owner(storage, [](void* pointer) noexcept { delete static_cast<std::vector<uint8_t>*>(pointer); });
+        return nb::ndarray<nb::numpy, bool>(storage->data(), 1, shape.data(), owner);
+      }, "ids"_a, "Whether each id is in the index (a bool, or a bool array for an id array).")
+      .def("__contains__", contains, "id"_a)
+      .def("remove", [](PythonIVFIndex& self, uint64_t id) {
+        nb::gil_scoped_release release;
+        bool removed = false;
+        self.change([&](Index& i) { removed = i.remove(id); });
+        return removed;
+      }, "id"_a)
+      .def("remove", [](PythonIVFIndex& self, IdVector ids) {
+        nb::gil_scoped_release release;
+        size_t removed = 0;
+        self.change([&](Index& i) { removed = i.remove(ids.data(), ids.shape(0)); });
+        return removed;
+      }, "ids"_a, "Deletes one id (returns whether it was there) or an id array (returns how many were). No search returns\n"
+         "deleted rows; their storage stays until the next build().")
+      .def("prepare_filter", [](const PythonIVFIndex& self, IdVector ids) {
+        return with_key_errors([&] {
+          nb::gil_scoped_release release;
+          return self.read([&](const Index& i) { return i.make_filter(ids.data(), ids.shape(0)); });
+        });
+      }, "ids"_a, "An allow list for search(allowlist=) that several searches can share.");
+}
+}  // namespace tieredq_python

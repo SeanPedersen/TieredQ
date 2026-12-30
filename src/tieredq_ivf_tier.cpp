@@ -211,7 +211,7 @@ void TieredQIVFIndex::attach_exact(std::shared_ptr<const TieredQExactRows> exact
 }
 
 void TieredQIVFIndex::search_tier(const float* queries,size_t rows,size_t k,size_t nprobe,float* scores,uint32_t* ids,
-    TieredQPruning pruning,TieredQRouting routing,size_t candidates) const {
+    TieredQPruning pruning,TieredQRouting routing,size_t candidates,const RowFilter* filter) const {
   if (!tier_) bad("no tier rows attached");
   if (!candidates) candidates=tier_candidates(k);
   if (candidates<k) bad("rescoring needs at least k candidates");
@@ -219,7 +219,7 @@ void TieredQIVFIndex::search_tier(const float* queries,size_t rows,size_t k,size
   if (!queries || !scores || !ids) bad("null search buffer");
   std::vector<std::vector<ExternalCandidate>> pools;
   std::vector<ExternalQueryWeights> weights;
-  scan_external_candidates(queries,rows,candidates,nprobe,pruning,routing,pools,&weights);
+  scan_external_candidates(queries,rows,candidates,nprobe,pruning,routing,pools,&weights,filter);
   const auto offsets=manifold_doc_offsets();
   const size_t width=std::min(k,size()),d=codec().config().dimensions;
   parallel_queries(rows,[&](size_t q) {

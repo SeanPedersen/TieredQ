@@ -1198,7 +1198,8 @@ void TieredQIVFIndex::build_multi_manifold(const RowLoader& rows, size_t count,
 }
 
 std::vector<uint32_t> TieredQIVFIndex::probe_lists_multi_manifold(const float* query, size_t nprobe,
-                                                                  TieredQRouting routing) const {
+                                                                  TieredQRouting routing,
+                                                                  const std::vector<uint32_t>& list_rows) const {
   if (!query) bad("null query");
   if (routing.mode == TieredQRouting::Mode::router && !router_) bad("router search needs build_router() on a built index");
   const size_t probes = std::clamp<size_t>(nprobe, 1, lists());
@@ -1217,12 +1218,12 @@ std::vector<uint32_t> TieredQIVFIndex::probe_lists_multi_manifold(const float* q
 
   if (coarse_) {
     const float* coarse_query = input_space_coarse_ ? query : q_metric;
-    if (router_ && routing.mode != TieredQRouting::Mode::exact)
+    if (router_ && routing.mode != TieredQRouting::Mode::exact && &list_rows == &list_rows_)
       return router_->probe_order(*coarse_, coarse_query, probes, routing.super_probes);
     std::vector<float> closeness(lists());
     coarse_->closeness(coarse_query, 1, closeness.data());
     std::vector<uint32_t> order;
-    for (uint32_t l = 0; l < lists(); ++l) if (list_rows_[l]) order.push_back(l);
+    for (uint32_t l = 0; l < lists(); ++l) if (list_rows[l]) order.push_back(l);
     const size_t take = std::min(probes, order.size());
     std::partial_sort(order.begin(), order.begin() + take, order.end(), [&](uint32_t a, uint32_t b) {
       return closeness[a] != closeness[b] ? closeness[a] > closeness[b] : a < b;
@@ -1249,7 +1250,7 @@ std::vector<uint32_t> TieredQIVFIndex::probe_lists_multi_manifold(const float* q
     const float* cents = sub.centroids_.data();
     const float* hnorms = sub.centroid_half_norms_.data();
     for (uint32_t l = 0; l < lists(); ++l) {
-      if (list_manifold_[l] != m || !list_rows_[l]) continue;
+      if (list_manifold_[l] != m || !list_rows[l]) continue;
       const uint32_t cid = list_local_cid_[l];
       const float dot = tieredq_detail::fast_query_dot(q_c, cents + size_t(cid) * md, md);
       const float gs = is_l2 ? float(scale * double(dot) + offset) : (dot - hnorms[cid]);
@@ -1269,7 +1270,8 @@ void TieredQIVFIndex::search_rows_multi_manifold(const float* queries, size_t ro
                                                  float* scores, uint32_t* ids, TieredQPruning pruning,
                                                  TieredQRouting routing, size_t shortlist,
                                                  std::vector<std::vector<ExternalCandidate>>* pass,
-                                                 std::vector<ExternalQueryWeights>* pass_weights) const {
+                                                 std::vector<ExternalQueryWeights>* pass_weights,
+                                                 const RowFilter* filter) const {
   if (!(pruning.confidence >= 0) || !std::isfinite(pruning.confidence)) bad("invalid pruning");
   if (routing.mode == TieredQRouting::Mode::router && !router_) bad("router search needs build_router() on a built index");
   if (!rows || !k || !size_) return;
@@ -1282,7 +1284,9 @@ void TieredQIVFIndex::search_rows_multi_manifold(const float* queries, size_t ro
   const size_t probes = std::clamp<size_t>(nprobe, 1, lists());
   const bool is_l2 = (model.config().metric == TieredQMetric::l2);
   const bool is_cos = (model.config().metric == TieredQMetric::cosine);
-  const bool routed = router_ && routing.mode != TieredQRouting::Mode::exact;
+  const auto& probed_rows = filter && filter->list_rows ? *filter->list_rows : list_rows_;
+  const bool routed = router_ && routing.mode != TieredQRouting::Mode::exact && &probed_rows == &list_rows_;
+  const auto doc_offsets = filter ? manifold_doc_offsets() : std::vector<uint32_t>();
 
   // Validate queries & precompute flat coarse closeness in one batch GEMM when applicable.
   const size_t total_query_values = product(rows, d);
@@ -1320,7 +1324,7 @@ void TieredQIVFIndex::search_rows_multi_manifold(const float* queries, size_t ro
         } else {
           const float* cl = coarse_closeness.data() + row * lists();
           selected.reserve(lists());
-          for (uint32_t l = 0; l < lists(); ++l) if (list_rows_[l]) selected.push_back(l);
+          for (uint32_t l = 0; l < lists(); ++l) if (probed_rows[l]) selected.push_back(l);
           const size_t take = std::min(probes, selected.size());
           if (take < selected.size()) {
             std::partial_sort(selected.begin(), selected.begin() + take, selected.end(), [&](uint32_t a, uint32_t b) {
@@ -1334,7 +1338,7 @@ void TieredQIVFIndex::search_rows_multi_manifold(const float* queries, size_t ro
           }
         }
       } else {
-        selected = probe_lists_multi_manifold(q_raw, probes, routing);
+        selected = probe_lists_multi_manifold(q_raw, probes, routing, probed_rows);
       }
 
       // Stage 2: Lazily prepare ONLY the manifolds owning >= 1 selected list!
@@ -1393,6 +1397,7 @@ void TieredQIVFIndex::search_rows_multi_manifold(const float* queries, size_t ro
             const size_t live_begin = first > doc ? first - doc : 0;
             for (size_t i = live_begin; i < documents; ++i) {
               const float gs = state.is_l2 ? float(state.scale * double(chunk[i]) + state.offset) : chunk[i];
+              if (filter && (gs <= top.threshold() || !tieredq_detail::test_bit(filter->documents, doc_offsets[m] + doc + i))) continue;
               top.push(gs, l, uint32_t(doc + i - first));
             }
             doc += documents;

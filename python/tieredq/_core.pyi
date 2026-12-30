@@ -291,20 +291,23 @@ class TieredQIVFIndex:
         e.g. a partition trained elsewhere; build() then only assigns rows.
         """
 
-    def build(self, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, *, codes: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, scales: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, offsets: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, loader: Callable | None = None, count: int | None = None, tier_path: str | os.PathLike | None = None) -> None:
+    def build(self, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, *, codes: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, scales: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, offsets: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None, loader: Callable | None = None, count: int | None = None, tier_path: str | os.PathLike | None = None, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None) -> None:
         """
         Replaces the content with rows (float32, rows x dimensions), an SQ8 store (codes= int8 rows x dimensions,
         e.g. a numpy memmap, with float32 scales= and offsets= per dimension: vector = codes * scales + offsets,
         decoded a chunk at a time) or loader=(ids -> float32 rows) with count=; all three build the same index.
         The first training (here or in train_lists) also trains the codec. tier_path writes an external tier for
-        attach_tier(path) in the same pass; building detaches the current tier and exact rows.
+        attach_tier(path) in the same pass; building detaches the current tier and exact rows. ids (uint64, one per
+        row) name the rows in search results; by default they are the row numbers.
         """
 
-    def search(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int = 10, *, nprobe: int, candidates: int | None = None, pruning: TieredQPruning | None = None, routing: str = 'auto', super_probes: int = 0) -> tuple:
+    def search(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int = 10, *, nprobe: int, candidates: int | None = None, pruning: TieredQPruning | None = None, routing: str = 'auto', super_probes: int = 0, allowlist: object | None = None) -> tuple:
         """
         candidates (>= k): rows a split code's prefix scan passes to rescoring; None is automatic, for an external
         tier 40 or 2k beyond k = 20.
-        Scans the nearest nprobe lists; slots past the probed rows hold id 2**32 - 1 and score -inf.
+        (scores, ids) of the best min(k, len(index)) rows, or min(k, allowed ids) with an allowlist: uint64 ids or a
+        prepare_filter() result. An unknown id raises KeyError, an empty list ValueError. Scans the nearest nprobe
+        lists, and more for queries whose lists hold too few rows, so every slot is filled.
         routing 'auto' ranks lists through the router when one is built and exactly otherwise; 'router' and
         'exact' force either; super_probes > 0 overrides the router's probed supers.
         """
@@ -458,6 +461,37 @@ class TieredQIVFIndex:
 
     @staticmethod
     def deserialize(data: bytes) -> TieredQIVFIndex: ...
+
+    @overload
+    def contains(self, id: int) -> bool: ...
+
+    @overload
+    def contains(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> NDArray[numpy.bool_]:
+        """
+        Whether each id is in the index (a bool, or a bool array for an id array).
+        """
+
+    def __contains__(self, id: int) -> bool: ...
+
+    @overload
+    def remove(self, id: int) -> bool: ...
+
+    @overload
+    def remove(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> int:
+        """
+        Deletes one id (returns whether it was there) or an id array (returns how many were). No search returns
+        deleted rows; their storage stays until the next build().
+        """
+
+    def prepare_filter(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> TieredQFilter:
+        """An allow list for search(allowlist=) that several searches can share."""
+
+class TieredQFilter:
+    """
+    An allow list prepared by prepare_filter(), reusable across searches until the index changes.
+    """
+
+    def __len__(self) -> int: ...
 
 class IVFGraphIndex:
     """

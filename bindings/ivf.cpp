@@ -84,31 +84,43 @@ void bind_ivf(nb::module_& module) {
            nb::call_guard<nb::gil_scoped_release>())
       .def("build", [](PythonIVFIndex& self, OptionalMatrix rows, OptionalCodes codes, OptionalVector scales,
                        OptionalVector offsets, OptionalLoader loader, OptionalCount count,
-                       std::optional<std::filesystem::path> tier_path) {
+                       std::optional<std::filesystem::path> tier_path, std::optional<IdVector> ids) {
         const auto input = row_input(rows, codes, scales, offsets, loader, count, self.dimensions());
         nb::gil_scoped_release release;
-        self.build(input, tier_path ? tier_path->string() : std::string());
+        self.build(input, tier_path ? tier_path->string() : std::string(), ids);
       }, "rows"_a.noconvert() = nb::none(), nb::kw_only(), "codes"_a.noconvert() = nb::none(),
          "scales"_a.noconvert() = nb::none(), "offsets"_a.noconvert() = nb::none(), "loader"_a = nb::none(),
-         "count"_a = nb::none(), "tier_path"_a = nb::none(),
+         "count"_a = nb::none(), "tier_path"_a = nb::none(), "ids"_a = nb::none(),
          "Replaces the content with rows (float32, rows x dimensions), an SQ8 store (codes= int8 rows x dimensions,\n"
          "e.g. a numpy memmap, with float32 scales= and offsets= per dimension: vector = codes * scales + offsets,\n"
          "decoded a chunk at a time) or loader=(ids -> float32 rows) with count=; all three build the same index.\n"
          "The first training (here or in train_lists) also trains the codec. tier_path writes an external tier for\n"
-         "attach_tier(path) in the same pass; building detaches the current tier and exact rows.")
+         "attach_tier(path) in the same pass; building detaches the current tier and exact rows. ids (uint64, one per\n"
+         "row) name the rows in search results; by default they are the row numbers.")
       .def("search", [](const PythonIVFIndex& self, FloatArray queries, size_t k, size_t nprobe,
                         std::optional<size_t> candidates, Pruning pruning, const std::string& routing,
-                        uint32_t super_probes) {
+                        uint32_t super_probes, nb::object allowlist) {
         if (candidates && *candidates < k) throw std::invalid_argument("candidates must be at least k");
-        const tq::TieredQRouting route{parse_routing(routing), super_probes};
-        SearchResult result;
-        { nb::gil_scoped_release release; result = self.search(queries, k, nprobe, candidates.value_or(0), pruning, route); }
-        return result_tuple(std::move(result));
+        tq::TieredQIVFSearch options;
+        options.candidates = candidates.value_or(0);
+        options.pruning = pruning.value_or(tq::TieredQPruning{});
+        options.routing = {parse_routing(routing), super_probes};
+        std::optional<IdVector> allowed;
+        if (nb::isinstance<tq::TieredQFilter>(allowlist)) options.filter = nb::cast<const tq::TieredQFilter*>(allowlist);
+        else if (!allowlist.is_none()) allowed = nb::cast<IdVector>(allowlist);
+        return with_key_errors([&] {
+          IdResult result;
+          { nb::gil_scoped_release release; result = self.search(queries, k, nprobe, options, allowed); }
+          return result_tuple(std::move(result));
+        });
       }, "queries"_a.noconvert(), "k"_a = 10, nb::kw_only(), "nprobe"_a, "candidates"_a = nb::none(),
          "pruning"_a = nb::none(), "routing"_a = "auto", "super_probes"_a = 0,
+         "allowlist"_a = nb::none(),
          "candidates (>= k): rows a split code's prefix scan passes to rescoring; None is automatic, for an external\n"
          "tier 40 or 2k beyond k = 20.\n"
-         "Scans the nearest nprobe lists; slots past the probed rows hold id 2**32 - 1 and score -inf.\n"
+         "(scores, ids) of the best min(k, len(index)) rows, or min(k, allowed ids) with an allowlist: uint64 ids or a\n"
+         "prepare_filter() result. An unknown id raises KeyError, an empty list ValueError. Scans the nearest nprobe\n"
+         "lists, and more for queries whose lists hold too few rows, so every slot is filled.\n"
          "routing 'auto' ranks lists through the router when one is built and exactly otherwise; 'router' and\n"
          "'exact' force either; super_probes > 0 overrides the router's probed supers.")
       .def("set_coarse_training", [](PythonIVFIndex& self, uint32_t iterations, uint32_t assignment_supers,
@@ -175,5 +187,6 @@ void bind_ivf(nb::module_& module) {
       .def("save", &PythonIVFIndex::save, "path"_a, nb::call_guard<nb::gil_scoped_release>())
       .def_static("load", &PythonIVFIndex::load, "path"_a, nb::call_guard<nb::gil_scoped_release>());
   bind_ivf_tier(index);
+  bind_ivf_live(module, index);
 }
 }  // namespace tieredq_python
