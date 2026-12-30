@@ -634,6 +634,8 @@ void tieredq_rejects_non_finite_queries() {
 }
 }  // namespace
 
+void ivf_graph_live_tests();
+
 int main(int argc, char** argv) {
   try {
     kernel_primitives_agree();
@@ -654,6 +656,7 @@ int main(int argc, char** argv) {
     tieredq_low_dim();
     tieredq_high_dim_and_serialization();
     tieredq_kernels_parity_and_validation();
+    ivf_graph_live_tests();
   } catch (const std::exception& error) {
     std::cerr << "ivf_graph: " << error.what() << "\n";
     return 1;

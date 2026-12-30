@@ -10,6 +10,7 @@
 // A code is 4 * msb + lsb.
 #pragma once
 #include "tieredq/ivf_graph.h"
+#include "tieredq/detail/tieredq_live_rows.h"
 #include "tieredq_centroid_dots.h"
 #include <array>
 #include <cstddef>
@@ -141,8 +142,16 @@ struct IVFGraphIndex::State {
   std::vector<uint32_t> graph_offsets, graph;
   uint32_t graph_k = 0;
   IVFGraphBuildStats stats;
+  // Changes since the build (ivf_graph_live.cpp). Added rows are records rows .. total() of ids and the final store.
+  size_t added = 0, clipped = 0;
+  tieredq_detail::LiveRows live;
+  std::vector<uint64_t> live_records;  // a bit per record; empty while no row is deleted
+  size_t deleted_built = 0;            // deleted rows among the built ones
+  uint64_t revision = 0;
+  mutable tieredq_detail::AtomicSharedPtr<std::vector<uint32_t>> records;  // of the built rows, made on first use
   std::shared_ptr<ivf_graph::EnginePool> engines;  // reusable query scratch, set once the index is complete
 
+  size_t total() const { return rows + added; }
   size_t fines() const { return lists * fine_per_coarse; }
   size_t dimensions() const { return config.dimensions; }
   bool has_nav() const { return !nav_q4.empty(); }
@@ -155,6 +164,17 @@ namespace ivf_graph {
 void pack_affine_u16_terms(const std::vector<float>& src, std::vector<uint16_t>& dst, TermAffine& affine);
 // Builds derived TieredQ serving state (releases encoder cache, warms GEMM basis, flattens L1 codebooks).
 void prepare_tq_serving(IVFGraphIndex::State& s);
+// Fills live_records and deleted_built from live (ivf_graph_live.cpp).
+void mark_deleted_records(IVFGraphIndex::State& s);
+// Rows encoded for the final store.
+struct FinalRows {
+  std::vector<uint8_t> sq8, tq_codes;
+  std::vector<float> sq8_norm2;
+  std::vector<uint16_t> fp16;
+  size_t clipped = 0;
+};
+// Encodes rows with the trained final store (ivf_graph_encode.cpp).
+FinalRows encode_added(const IVFGraphIndex::State& s, const float* rows, size_t count);
 // Trains and encodes an index over rows (ivf_graph_build.cpp).
 std::unique_ptr<IVFGraphIndex::State> build_state(const IVFGraphConfig& config, const float* rows, size_t count);
 }  // namespace ivf_graph

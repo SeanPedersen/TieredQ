@@ -119,6 +119,13 @@ blob = index_tq.serialize()
 loaded = IVFGraphIndex.deserialize(blob)
 ```
 
+`IVFGraphIndex` has the same `add`, `add_with_ids`, `remove`, `contains`, `allowlist=`, `prepare_filter`, `compact`, `save` and `load` as the other indexes, with these differences:
+
+- Every search scores all rows added since the build, so call `compact()` once `index.added_rows` is more than a few percent: on Landmark-768 (200k rows), 1% added rows cost about 1.7x the latency and 10% about 20x. `compact()` rebuilds the graph (about 6 s there).
+- `compact(vectors, ids)` rebuilds from your vectors. Without them, `sq8` and `fp16` rebuild from their stored rows; `tieredq` needs them.
+- `index.clipped_rows` counts added `sq8` rows far outside the trained value range; rebuild from vectors when it grows.
+- Small allow lists are scored exactly. The slowest filters allow around 5% of the rows (6-11x the unfiltered latency).
+
 Key `IVFGraphIndex.build` options (keyword-only after `rows`):
 
 | Parameter | Default | Meaning |

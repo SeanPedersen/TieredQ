@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <functional>
 #include <numeric>
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
@@ -439,7 +440,7 @@ float QueryEngine::cell_score(uint32_t pos) {
   return pos_score_[pos];
 }
 
-void QueryEngine::scan_sketches(const float* z, float resid) {
+void QueryEngine::scan_sketches(const float* z, float resid, const uint64_t* allowed) {
   const auto& s = state_;
   sketch_q_ = quantize(z, s.sketch_lo.data(), s.sketch_step.data());
   quantized_weights(z, s.sketch_step.data(), s.pca_dims, sketch_q_.scale, sketch_w_);
@@ -470,6 +471,18 @@ void QueryEngine::scan_sketches(const float* z, float resid) {
                               s.sketch_hi_terms.data() + 2 * size_t(first), p1_t0_step, pos_score_[pos] + p1_eff_offset,
                               p1_scale, p1_resid_step, hi_dots_.data() + at, scores_.data() + at);
     at += count;
+  }
+  if (allowed) {
+    size_t kept = 0;
+    for (size_t i = 0; i < total; ++i) {
+      if (!tieredq_detail::test_bit(allowed, records_[i])) continue;
+      records_[kept] = records_[i];
+      hi_dots_[kept] = hi_dots_[i];
+      scores_[kept++] = scores_[i];
+    }
+    records_.resize(kept);
+    hi_dots_.resize(kept);
+    scores_.resize(kept);
   }
   const size_t rerank = params_.rerank;
   const size_t target = (params_.refine > 0 && !s.sketch_suffix.empty()) ? std::max<size_t>(params_.refine, rerank) : rerank;
@@ -864,6 +877,139 @@ void QueryEngine::walk_graph(const float* query, uint32_t ef, bool use_nav) {
   for (const uint32_t w : touched_words_) seen_ptr[w] = 0;
 }
 
+bool QueryEngine::first_visit(uint32_t record) {
+  const uint32_t word = record >> 6;
+  const uint64_t bit = uint64_t{1} << (record & 63);
+  if (seen_[word] & bit) return false;
+  if (!seen_[word]) touched_words_.push_back(word);
+  seen_[word] |= bit;
+  return true;
+}
+void QueryEngine::forget_visits() {
+  for (const uint32_t word : touched_words_) seen_[word] = 0;
+}
+
+void QueryEngine::walk_allowed(const float* query, uint32_t ef, bool use_nav) {
+  const auto& s = state_;
+  const size_t beam = std::max<size_t>(ef, 1);
+  touched_words_.clear();
+  frontier_.clear();  // min-heap of nodes to expand
+  kept_.clear();      // max-heap of the best allowed nodes
+  const auto full_and_worse = [&](float score) { return kept_.size() == beam && score >= kept_.front().first; };
+  const auto take_scored = [&] {
+    for (const Scored& hit : best_) {
+      if (full_and_worse(hit.first)) continue;
+      frontier_.push_back(hit);
+      std::push_heap(frontier_.begin(), frontier_.end(), std::greater<>());
+      if (!tieredq_detail::test_bit(allowed_, hit.second)) continue;
+      if (kept_.size() == beam) {
+        std::pop_heap(kept_.begin(), kept_.end());
+        kept_.pop_back();
+      }
+      kept_.push_back(hit);
+      std::push_heap(kept_.begin(), kept_.end());
+    }
+    best_.clear();
+  };
+  std::erase_if(best_, [&](const Scored& seed) { return !first_visit(seed.second); });
+  take_scored();
+  while (!frontier_.empty() && !full_and_worse(frontier_.front().first)) {
+    const uint32_t node = frontier_.front().second;
+    std::pop_heap(frontier_.begin(), frontier_.end(), std::greater<>());
+    frontier_.pop_back();
+    positions_.clear();
+    for (uint32_t e = s.graph_offsets[node]; e < s.graph_offsets[node + 1]; ++e)
+      if (first_visit(s.graph[e])) positions_.push_back(s.graph[e]);
+    append_final(query, positions_.data(), positions_.size(), use_nav);
+    take_scored();
+  }
+  forget_visits();
+  std::sort_heap(kept_.begin(), kept_.end());
+  best_.swap(kept_);
+}
+
+size_t QueryEngine::rows_in_cells() const {
+  size_t rows = 0;
+  for (const uint32_t pos : fine_sel_) {
+    const uint32_t first = state_.record_offsets[pos], count = state_.record_offsets[pos + 1] - first;
+    rows += allowed_ ? tieredq_detail::count_bits(allowed_, first, count) : count;
+  }
+  return rows;
+}
+
+void QueryEngine::widen_cells(size_t slot, const float* z) {
+  const auto& s = state_;
+  const IVFGraphSearch given = params_;
+  while (rows_in_cells() < needed_ && (params_.shortlist < s.lists || params_.fine_cells < s.fines())) {
+    params_.shortlist = uint32_t(std::min<size_t>(s.lists, 2 * size_t(params_.shortlist)));
+    params_.fine_cells = uint32_t(std::min<size_t>(s.fines(), 2 * size_t(params_.fine_cells)));
+    select_smallest(coarse_.data() + slot * s.lists, s.lists, params_.shortlist, coarse_sel_, select_);
+    std::sort(coarse_sel_.begin(), coarse_sel_.end());
+    rank_fine_cells(z);
+  }
+  params_ = given;
+}
+
+bool QueryEngine::scores_directly(const RowScope& scope) const {
+  if (!scope.allowed) return false;
+  const auto& s = state_;
+  const size_t row_bytes = s.config.final_stage == IVFGraphFinal::tieredq ? tq_stride_
+                         : s.config.final_stage == IVFGraphFinal::fp16    ? 2 * s.dimensions()
+                                                                          : s.dimensions();
+  // What the search would score, in final-store rows. A walk needs 1 / selectivity times its unfiltered nodes; cells
+  // were widened for that already.
+  constexpr double unseen_neighbours = 0.5, random_access = 3.0;
+  const bool walks = params_.ef > 0 && s.graph_k > 0;
+  const double walked = random_access * unseen_neighbours * params_.ef * s.graph_k * (s.has_nav() ? double(nav_bytes_) / row_bytes : 1.0);
+  const double scanned = double(s.rows) * params_.fine_cells / double(s.fines()) * plane_bytes / double(row_bytes);
+  const double selectivity = double(scope.built) / double(s.rows);
+  return double(scope.built) <= (walks ? walked / selectivity : scanned) + params_.rerank;
+}
+
+void QueryEngine::merge_records(const float* query, uint32_t first, uint32_t last, const uint64_t* allowed, size_t k,
+                                std::vector<Scored>& out) {
+  best_.clear();
+  records_.clear();
+  if (allowed) {
+    tieredq_detail::for_each_bit(allowed, first, last, [&](size_t rec) { records_.push_back(uint32_t(rec)); });
+  } else {
+    records_.resize(last - first);
+    std::iota(records_.begin(), records_.end(), first);
+  }
+  append_final(query, records_.data(), records_.size(), false);
+  const auto end = best_.begin() + std::ptrdiff_t(std::min(k, best_.size()));
+  std::partial_sort(best_.begin(), end, best_.end());
+  if (state_.config.final_stage == IVFGraphFinal::sq8) {
+    for (auto hit = best_.begin(); hit != end; ++hit) hit->first = score_final_exact(query, hit->second);
+    std::sort(best_.begin(), end);
+  }
+  const auto middle = std::ptrdiff_t(out.size());
+  out.insert(out.end(), best_.begin(), end);
+  std::inplace_merge(out.begin(), out.begin() + middle, out.end());
+  out.resize(std::min(k, out.size()));
+}
+
+void QueryEngine::search_rows(size_t slot, const float* query, size_t k, const RowScope& scope,
+                              std::vector<Scored>& out) {
+  const auto& s = state_;
+  const size_t wanted = std::min(k, scope.built);
+  out.clear();
+  if (wanted && !scores_directly(scope)) {
+    allowed_ = scope.allowed;
+    needed_ = allowed_ ? std::min(scope.built, std::max<size_t>(wanted, params_.rerank)) : wanted;
+    finish(slot, query, wanted, out);
+    allowed_ = nullptr;
+    needed_ = 0;
+  } else {
+    prepare_final(slot, query);
+  }
+  if (out.size() < wanted) {
+    out.clear();
+    merge_records(query, 0, uint32_t(s.rows), scope.allowed, k, out);
+  }
+  if (scope.rows > scope.built) merge_records(query, uint32_t(s.rows), uint32_t(s.total()), scope.allowed, k, out);
+}
+
 void QueryEngine::finish(size_t slot, const float* query, size_t k, std::vector<Scored>& out) {
   const auto& s = state_;
   if (++epoch_ == 0) {
@@ -877,6 +1023,7 @@ void QueryEngine::finish(size_t slot, const float* query, size_t k, std::vector<
 
   best_.clear();
   const bool use_walk = params_.ef > 0 && s.graph_k > 0;
+  if (needed_ && !use_walk) widen_cells(slot, z);
   const bool use_nav = (use_walk || nav_only_) && s.has_nav();
   if (use_nav) prepare_nav(z, resid_[slot]);
   if (!nav_only_) prepare_final(slot, query);
@@ -885,14 +1032,15 @@ void QueryEngine::finish(size_t slot, const float* query, size_t k, std::vector<
   if (direct_seed) {
     seed_fine_cells(query, use_nav);
   } else {
-    scan_sketches(z, resid_[slot]);
+    scan_sketches(z, resid_[slot], use_walk ? nullptr : allowed_);
     append_final(query, selection_.data(), selection_.size(), use_nav);
   }
 
   if (use_walk && !best_.empty()) {
     const uint32_t beam = use_nav ? std::max({params_.ef, params_.rerank, uint32_t(k)})
                                   : std::max<uint32_t>(params_.ef, uint32_t(k));
-    walk_graph(query, beam, use_nav);
+    if (allowed_) walk_allowed(query, beam, use_nav);
+    else walk_graph(query, beam, use_nav);
   }
 
   if (nav_only_) {

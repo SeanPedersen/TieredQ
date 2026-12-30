@@ -7,6 +7,8 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <functional>
 #include <limits>
 #include "tieredq_parallel.h"
 #include <stdexcept>
@@ -17,23 +19,42 @@ namespace tqd = tieredq_detail;
 using State = IVFGraphIndex::State;
 constexpr char magic[8] = {'T', 'Q', 'I', 'V', 'F', 'G', 'R', '1'};
 constexpr uint32_t format_version = 5;
+constexpr uint32_t changed_version = 6;  // with added rows, caller ids or deleted rows
 
 template <class V> size_t bytes_of(const V& values) { return values.size() * sizeof(typename V::value_type); }
 
-template <class V> void write_array(tqd::Writer& out, const V& values) {
+// Little-endian fields passed on in pieces, checksummed on the way.
+class Sink {
+ public:
+  using Write = std::function<void(const void*, size_t)>;
+  explicit Sink(Write write) : write_(std::move(write)) {}
+  void bytes(const void* data, size_t count) {
+    hash_ = tqd::checksum_update(hash_, static_cast<const uint8_t*>(data), count);
+    write_(data, count);
+  }
+  void u32(uint32_t value) { bytes(&value, sizeof(value)); }
+  void u64(uint64_t value) { bytes(&value, sizeof(value)); }
+  void f32(float value) { bytes(&value, sizeof(value)); }
+  uint64_t hash() const { return hash_; }
+
+ private:
+  Write write_;
+  uint64_t hash_ = tqd::checksum_seed;
+};
+
+template <class V> void write_array(Sink& out, const V& values) {
   static_assert(std::endian::native == std::endian::little, "IVFGraphIndex serializes little-endian hosts only");
   out.u64(values.size());
-  const auto* p = reinterpret_cast<const uint8_t*>(values.data());
-  out.data.insert(out.data.end(), p, p + bytes_of(values));
+  out.bytes(values.data(), bytes_of(values));
 }
-template <class V = std::vector<uint32_t>> V read_array(tqd::Reader& in, size_t expected) {
+template <class V = std::vector<uint32_t>, class R> V read_array(R& in, size_t expected) {
   const uint64_t count = in.u64();
-  if (count != expected) tqd::bad("IVFGraphIndex: array length mismatch");
+  if (count != expected || tqd::product(expected, sizeof(typename V::value_type)) > in.remaining()) tqd::bad("IVFGraphIndex: array length mismatch");
   V values(expected);
   in.bytes(values.data(), tqd::product(expected, sizeof(typename V::value_type)));
   return values;
 }
-std::vector<float> read_floats(tqd::Reader& in, size_t expected) {
+template <class R> std::vector<float> read_floats(R& in, size_t expected) {
   auto values = read_array<std::vector<float>>(in, expected);
   for (const float v : values)
     if (std::isnan(v)) tqd::bad("IVFGraphIndex: NaN in index");
@@ -41,12 +62,12 @@ std::vector<float> read_floats(tqd::Reader& in, size_t expected) {
 }
 
 void check_index(const State& s) {
-  const size_t n = s.rows, fines = s.fines();
+  const size_t n = s.rows, total = s.total(), fines = s.fines();
   if (s.record_offsets.front() != 0 || s.record_offsets.back() != n ||
       !std::is_sorted(s.record_offsets.begin(), s.record_offsets.end()))
     tqd::bad("IVFGraphIndex: invalid cell offsets");
-  for (size_t rec = 0; rec < n; ++rec)
-    if (s.ids[rec] >= n) tqd::bad("IVFGraphIndex: invalid record");
+  for (size_t rec = 0; rec < total; ++rec)
+    if (rec < n ? s.ids[rec] >= n : s.ids[rec] != rec) tqd::bad("IVFGraphIndex: invalid record");
   for (const uint32_t cell : s.record_cell)
     if (cell >= fines) tqd::bad("IVFGraphIndex: invalid record cell");
   if (s.graph_k > 0) {
@@ -61,17 +82,17 @@ void check_index(const State& s) {
     const size_t cb = s.tq_codec->code_bytes();
     const size_t stride = s.tq_plan.compact_meta ? (cb + 3) : s.tq_codec->bytes_per_vector();
     const uint32_t centroids = s.tq_codec->config().num_centroids;
-    if (s.tq_codes.size() != tqd::product(n, stride)) tqd::bad("IVFGraphIndex: TieredQ codes size mismatch");
+    if (s.tq_codes.size() != tqd::product(total, stride)) tqd::bad("IVFGraphIndex: TieredQ codes size mismatch");
     if (s.tq_plan.compact_meta) {
       if (s.tq_plan.f_lo.size() != centroids || s.tq_plan.f_step.size() != centroids ||
           s.tq_plan.c_lo.size() != centroids || s.tq_plan.c_step.size() != centroids)
         tqd::bad("IVFGraphIndex: invalid TieredQ compact calibration");
-      for (size_t rec = 0; rec < n; ++rec) {
+      for (size_t rec = 0; rec < total; ++rec) {
         if (s.tq_codes[rec * stride + cb] >= centroids) tqd::bad("IVFGraphIndex: invalid TieredQ centroid id");
       }
     } else {
       const tqd::Layout layout{cb};
-      for (size_t rec = 0; rec < n; ++rec) {
+      for (size_t rec = 0; rec < total; ++rec) {
         const uint8_t* doc = s.tq_codes.data() + rec * stride;
         if (doc[cb] >= centroids) tqd::bad("IVFGraphIndex: invalid TieredQ centroid id");
         layout.validate_payload(doc);
@@ -138,13 +159,22 @@ IVFGraphSearch IVFGraphIndex::search_params(double effort) const {
   return p;
 }
 
-void IVFGraphIndex::search(const float* queries, size_t rows, size_t k, const IVFGraphSearch& params,
-                               float* scores, uint32_t* ids) const {
-  if (rows == 0 || k == 0) return;
-  if (!queries || !scores || !ids) throw std::invalid_argument("IVFGraphIndex: null search buffer");
+namespace {
+// Calls deliver(query, hits) for every query with its best k rows in scope.
+template <class Deliver>
+void search_queries(const State& s, const float* queries, size_t rows, size_t k, IVFGraphSearch params,
+                    const ivf_graph::RowScope& scope, const Deliver& deliver) {
   check_search(params);
   ivf_graph::kernels(params.kernel);  // rejects an unsupported kernel before the parallel region
-  const State& s = *state_;
+  params.rerank = uint32_t(std::max<size_t>(params.rerank, std::min(k, scope.built)));
+  if (params.refine) params.refine = std::max(params.refine, params.rerank);
+  const bool walks = params.ef > 0 && s.graph_k > 0;
+  if (scope.allowed && scope.built && !walks) {
+    // As many allowed rows as an unfiltered search scans rows.
+    const double widening = double(s.rows) / double(scope.built);
+    params.shortlist = uint32_t(std::min(double(s.lists), std::ceil(params.shortlist * widening)));
+    params.fine_cells = uint32_t(std::min(double(s.fines()), std::ceil(params.fine_cells * widening)));
+  }
   const size_t dims = s.dimensions(), block = ivf_graph::QueryEngine::block_queries;
   const size_t blocks = (rows + block - 1) / block;
   std::atomic<size_t> next{0};
@@ -157,20 +187,52 @@ void IVFGraphIndex::search(const float* queries, size_t rows, size_t k, const IV
       const size_t first = b * block, count = std::min(block, rows - first);
       engine.route(queries + first * dims, count);
       for (size_t j = 0; j < count; ++j) {
-        const size_t i = first + j;
-        engine.finish(j, queries + i * dims, k, best);
-        for (size_t t = 0; t < k; ++t) {
-          const bool found = t < best.size();
-          scores[i * k + t] = found ? -best[t].first : -std::numeric_limits<float>::infinity();
-          ids[i * k + t] = found ? s.ids[best[t].second] : ivf_graph::no_row;
-        }
+        engine.search_rows(j, queries + (first + j) * dims, k, scope, best);
+        deliver(first + j, best);
       }
     }
     s.engines->release(std::move(lease));
   });
 }
+ivf_graph::RowScope live_scope(const State& s) {
+  return {s.live_records.empty() ? nullptr : s.live_records.data(), s.live.live(), s.rows - s.deleted_built};
+}
+}  // namespace
 
-size_t IVFGraphIndex::size() const { return state_->rows; }
+void IVFGraphIndex::search(const float* queries, size_t rows, size_t k, const IVFGraphSearch& params,
+                               float* scores, uint32_t* ids) const {
+  if (rows == 0 || k == 0) return;
+  if (!queries || !scores || !ids) throw std::invalid_argument("IVFGraphIndex: null search buffer");
+  const State& s = *state_;
+  search_queries(s, queries, rows, k, params, live_scope(s), [&](size_t query, const auto& best) {
+    for (size_t t = 0; t < k; ++t) {
+      const bool found = t < best.size();
+      scores[query * k + t] = found ? -best[t].first : -std::numeric_limits<float>::infinity();
+      ids[query * k + t] = found ? s.ids[best[t].second] : ivf_graph::no_row;
+    }
+  });
+}
+
+void IVFGraphIndex::search(const float* queries, size_t rows, size_t k, const IVFGraphSearch& params, float* scores,
+                           uint64_t* ids, const TieredQFilter* filter) const {
+  const State& s = *state_;
+  if (filter && filter->revision_ != s.revision)
+    throw std::invalid_argument("IVFGraphIndex: the filter was prepared for other index content");
+  const size_t width = result_width(k, filter);
+  if (rows == 0 || width == 0) return;
+  if (!queries || !scores || !ids) throw std::invalid_argument("IVFGraphIndex: null search buffer");
+  const auto scope = filter ? ivf_graph::RowScope{filter->documents_.front().data(), filter->rows_, filter->list_rows_.front()}
+                            : live_scope(s);
+  search_queries(s, queries, rows, width, params, scope, [&](size_t query, const auto& best) {
+    if (best.size() != width) throw std::runtime_error("IVFGraphIndex: a search came back short");
+    for (size_t t = 0; t < width; ++t) {
+      scores[query * width + t] = -best[t].first;
+      ids[query * width + t] = s.live.id(s.ids[best[t].second]);
+    }
+  });
+}
+
+size_t IVFGraphIndex::size() const { return state_->total(); }
 uint32_t IVFGraphIndex::dimensions() const { return state_->config.dimensions; }
 uint32_t IVFGraphIndex::lists() const { return uint32_t(state_->lists); }
 uint32_t IVFGraphIndex::graph_k() const { return state_->graph_k; }
@@ -192,15 +254,17 @@ size_t IVFGraphIndex::storage_bytes() const {
     total += s.tq_codec->memory_bytes() + bytes_of(s.tq_codes) + bytes_of(s.tq_plan.f_lo) +
              bytes_of(s.tq_plan.f_step) + bytes_of(s.tq_plan.c_lo) + bytes_of(s.tq_plan.c_step);
   }
+  total += s.live.allocated_bytes() + s.live_records.capacity() * sizeof(uint64_t);
+  if (const auto records = s.records.load()) total += bytes_of(*records);
   return total;
 }
 
-std::vector<uint8_t> IVFGraphIndex::serialize() const {
-  const State& s = *state_;
+namespace {
+void write_state(Sink& out, const State& s) {
   const IVFGraphConfig& c = s.config;
-  tqd::Writer out;
-  out.data.assign(magic, magic + sizeof(magic));
-  out.u32(format_version);
+  const bool changed = s.added || s.rows == 0 || !s.live.plain();
+  out.bytes(magic, sizeof(magic));
+  out.u32(changed ? changed_version : format_version);
   for (const uint32_t v : {c.dimensions, c.coarse_lists, c.fine_per_coarse, c.pca_dims, c.coarse_dims,
                            uint32_t(c.final_stage), c.graph_k, c.pca_sample, c.sample_rows_per_list})
     out.u32(v);
@@ -212,6 +276,13 @@ std::vector<uint8_t> IVFGraphIndex::serialize() const {
   out.u32(uint32_t(c.final_metric));
   out.u64(s.rows);
   out.u32(s.graph_k);
+  if (changed) {
+    out.u64(s.added);
+    out.u64(s.clipped);
+    tqd::Writer live;
+    s.live.write(live);
+    write_array(out, live.data);
+  }
   for (const auto* v : {&s.mean, &s.basis, &s.basis_offset, &s.coarse, &s.coarse_norm, &s.fine_lo, &s.fine_step,
                         &s.sketch_lo, &s.sketch_step, &s.fine_bias, &s.fine_hi_bias, &s.sq8_lo, &s.sq8_step,
                         &s.sq8_norm2, &s.nav_lo, &s.nav_step})
@@ -239,21 +310,18 @@ std::vector<uint8_t> IVFGraphIndex::serialize() const {
     out.u64(0);
     out.u64(0);
   }
-  out.u64(tqd::checksum(out.data.data(), out.data.size()));
-  return std::move(out.data);
+  out.u64(out.hash());
 }
 
-IVFGraphIndex IVFGraphIndex::deserialize(const std::vector<uint8_t>& bytes) {
-  constexpr size_t checksum_bytes = 8;
-  if (bytes.size() < sizeof(magic) + checksum_bytes || std::memcmp(bytes.data(), magic, sizeof(magic)) != 0)
-    tqd::bad("IVFGraphIndex: not an IVFGraph index");
-  const size_t body = bytes.size() - checksum_bytes;
-  uint64_t stored = 0;
-  for (size_t i = 0; i < checksum_bytes; ++i) stored |= uint64_t(bytes[body + i]) << (8 * i);
-  if (stored != tqd::checksum(bytes.data(), body)) tqd::bad("IVFGraphIndex: checksum mismatch");
-  tqd::Reader in{bytes, sizeof(magic)};
+constexpr size_t checksum_bytes = 8;
+
+// Reads what write_state() wrote, up to its checksum.
+template <class R> std::unique_ptr<State> read_state(R& in) {
+  char found[sizeof(magic)];
+  in.bytes(found, sizeof(found));
+  if (std::memcmp(found, magic, sizeof(magic)) != 0) tqd::bad("IVFGraphIndex: not an IVFGraph index");
   const uint32_t version = in.u32();
-  if (version != format_version) tqd::bad("IVFGraphIndex: unsupported format version");
+  if (version != format_version && version != changed_version) tqd::bad("IVFGraphIndex: unsupported format version");
   auto s = std::make_unique<State>();
   IVFGraphConfig& c = s->config;
   c.dimensions = in.u32();
@@ -274,14 +342,29 @@ IVFGraphIndex IVFGraphIndex::deserialize(const std::vector<uint8_t>& bytes) {
   c.validate();
   s->rows = in.u64();
   s->graph_k = in.u32();
+  const bool changed = version == changed_version;
+  if (changed) {
+    s->added = in.u64();
+    s->clipped = in.u64();
+    const uint64_t live_bytes = in.u64();
+    if (live_bytes > in.remaining()) tqd::bad("IVFGraphIndex: invalid row ids");
+    std::vector<uint8_t> live(static_cast<size_t>(live_bytes));
+    in.bytes(live.data(), live.size());
+    tqd::Reader reader{live};
+    s->live = tqd::LiveRows::read(reader);
+  } else {
+    s->live.reset(s->rows);
+  }
   s->lists = c.coarse_lists;
   s->fine_per_coarse = c.fine_per_coarse;
   s->pca_dims = c.pca_dims;
   s->coarse_dims = c.coarse_dims;
-  if (s->rows == 0 || s->rows >= (size_t{1} << 31) || s->lists == 0 || s->lists > s->rows ||
+  constexpr size_t row_limit = size_t{1} << 31;
+  if (s->rows >= row_limit || s->added >= row_limit - s->rows || s->live.rows() != s->total() ||
+      (s->rows == 0 && !changed) || s->lists == 0 || (s->rows && s->lists > s->rows) ||
       (s->graph_k != 0 && s->graph_k != c.graph_k))
     tqd::bad("IVFGraphIndex: invalid header");
-  const size_t n = s->rows, dims = c.dimensions, pca = s->pca_dims, fines = s->fines();
+  const size_t n = s->rows, total = s->total(), dims = c.dimensions, pca = s->pca_dims, fines = s->fines();
   const bool sq8 = c.final_stage == IVFGraphFinal::sq8;
   const bool fp16 = c.final_stage == IVFGraphFinal::fp16;
   const bool is_tq = c.final_stage == IVFGraphFinal::tieredq;
@@ -301,7 +384,7 @@ IVFGraphIndex IVFGraphIndex::deserialize(const std::vector<uint8_t>& bytes) {
   const bool has_nav = s->graph_k > 0 && dims > pca;
   s->sq8_lo = read_floats(in, sq8_dims);
   s->sq8_step = read_floats(in, sq8_dims);
-  s->sq8_norm2 = read_floats(in, sq8 ? n : 0);
+  s->sq8_norm2 = read_floats(in, sq8 ? total : 0);
   s->nav_lo = read_floats(in, has_nav ? pca : 0);
   s->nav_step = read_floats(in, has_nav ? pca : 0);
   auto read_affine = [&]() {
@@ -325,15 +408,15 @@ IVFGraphIndex IVFGraphIndex::deserialize(const std::vector<uint8_t>& bytes) {
   s->fine_suffix = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(fines, suffix));
   s->sketch_hi = read_array<ivf_graph::LineVector<uint8_t>>(in, n * ivf_graph::plane_bytes);
   s->sketch_suffix = read_array<ivf_graph::LineVector<uint8_t>>(in, has_full_sketch ? tqd::product(n, suffix) : 0);
-  s->sq8 = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(n, sq8_dims));
+  s->sq8 = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(total, sq8_dims));
   s->nav_q4 = read_array<ivf_graph::LineVector<uint8_t>>(in, has_nav ? tqd::product(n, s->nav_bytes()) : 0);
   s->record_offsets = read_array<std::vector<uint32_t>>(in, fines + 1);
   s->record_cell = read_array<std::vector<uint32_t>>(in, has_full_sketch ? n : 0);
-  s->ids = read_array<std::vector<uint32_t>>(in, n);
+  s->ids = read_array<std::vector<uint32_t>>(in, total);
   s->graph_offsets = read_array<std::vector<uint32_t>>(in, s->graph_k > 0 ? n + 1 : 0);
   const size_t total_edges = s->graph_k > 0 ? s->graph_offsets.back() : 0;
   s->graph = read_array<std::vector<uint32_t>>(in, total_edges);
-  s->fp16 = read_array<ivf_graph::LineVector<uint16_t>>(in, fp16 ? tqd::product(n, dims) : 0);
+  s->fp16 = read_array<ivf_graph::LineVector<uint16_t>>(in, fp16 ? tqd::product(total, dims) : 0);
   if (is_tq) {
     const uint64_t codec_len = in.u64();
     if (codec_len == 0 || codec_len > in.remaining()) tqd::bad("IVFGraphIndex: invalid TieredQ codec length");
@@ -360,12 +443,70 @@ IVFGraphIndex IVFGraphIndex::deserialize(const std::vector<uint8_t>& bytes) {
       }
     }
     ivf_graph::prepare_tq_serving(*s);
-    s->tq_codes = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(n, s->tq_plan.row_bytes));
+    s->tq_codes = read_array<ivf_graph::LineVector<uint8_t>>(in, tqd::product(total, s->tq_plan.row_bytes));
   } else {
     if (in.u64() != 0 || in.u64() != 0) tqd::bad("IVFGraphIndex: unexpected TieredQ payload");
   }
-  if (in.remaining() != checksum_bytes) tqd::bad("IVFGraphIndex: trailing bytes");
+  if (in.remaining() != 0) tqd::bad("IVFGraphIndex: trailing bytes");
   check_index(*s);
-  return IVFGraphIndex(std::move(s));
+  ivf_graph::mark_deleted_records(*s);
+  s->revision = tqd::next_revision();
+  return s;
+}
+}  // namespace
+
+std::vector<uint8_t> IVFGraphIndex::serialize() const {
+  std::vector<uint8_t> bytes;
+  Sink sink([&](const void* data, size_t count) {
+    const auto* first = static_cast<const uint8_t*>(data);
+    bytes.insert(bytes.end(), first, first + count);
+  });
+  write_state(sink, *state_);
+  return bytes;
+}
+
+IVFGraphIndex IVFGraphIndex::deserialize(const std::vector<uint8_t>& bytes) {
+  if (bytes.size() < sizeof(magic) + checksum_bytes || std::memcmp(bytes.data(), magic, sizeof(magic)) != 0)
+    tqd::bad("IVFGraphIndex: not an IVFGraph index");
+  const size_t body = bytes.size() - checksum_bytes;
+  tqd::Reader trailer{bytes, body};
+  if (trailer.u64() != tqd::checksum(bytes.data(), body)) tqd::bad("IVFGraphIndex: checksum mismatch");
+  tqd::Reader whole{bytes};
+  tqd::BoundedReader<tqd::Reader> in(whole, body);
+  return IVFGraphIndex(read_state(in));
+}
+
+void IVFGraphIndex::save(const std::string& path) const {
+  tqd::install_file(path, [&](std::ostream& file) {
+    Sink sink([&](const void* data, size_t count) {
+      file.write(static_cast<const char*>(data), std::streamsize(count));
+    });
+    write_state(sink, *state_);
+  });
+}
+
+IVFGraphIndex IVFGraphIndex::load(const std::string& path) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  if (!file) tqd::bad("cannot open " + path);
+  const auto length = size_t(file.tellg());
+  if (length < sizeof(magic) + checksum_bytes) tqd::bad("IVFGraphIndex: not an IVFGraph index");
+  const auto body = std::streamoff(length - checksum_bytes);
+  std::vector<uint8_t> trailer(checksum_bytes);
+  file.seekg(body);
+  file.read(reinterpret_cast<char*>(trailer.data()), std::streamsize(trailer.size()));
+  file.seekg(0);
+  if (!file) tqd::bad("read failed");
+  const uint64_t expected = tqd::Reader{trailer}.u64();
+  tqd::StreamReader in(file, size_t(body));
+  std::unique_ptr<State> state;
+  try {
+    state = read_state(in);
+  } catch (...) {
+    // Corruption is the likelier cause of a failed parse.
+    if (!in.verify(expected)) tqd::bad("IVFGraphIndex: checksum mismatch");
+    throw;
+  }
+  if (!in.verify(expected)) tqd::bad("IVFGraphIndex: checksum mismatch");
+  return IVFGraphIndex(std::move(state));
 }
 }  // namespace tq

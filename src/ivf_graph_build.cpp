@@ -291,6 +291,8 @@ std::unique_ptr<State> build_state(const IVFGraphConfig& config, const float* ro
   s->config = config;
   if (config.final_stage == IVFGraphFinal::tieredq) s->config.final_code_bits = config.resolved_final_code_bits();
   s->rows = count;
+  s->live.reset(count);
+  s->revision = tieredq_detail::next_revision();
   s->lists = config.coarse_lists ? config.coarse_lists : IVFGraphConfig::automatic_lists(count);
   if (s->lists > count) throw std::invalid_argument("IVFGraphIndex: coarse_lists exceeds the row count");
   s->config.coarse_lists = uint32_t(s->lists);

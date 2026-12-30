@@ -1,12 +1,16 @@
 // IVFGraphIndex: PCA-space two-level IVF searched through quantized cell and member sketches with an SQ8, FP16,
-// or TieredQ final rerank and an optional k-NN graph. Immutable once built, so concurrent searches need no lock;
-// native calls release the GIL.
+// or TieredQ final rerank and an optional k-NN graph. Searches share a lock that changes take exclusively; native
+// calls release the GIL.
 #include "arrays.h"
+#include "live_rows.h"
 #include "training.h"
 #include <tieredq/ivf_graph.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 
@@ -73,6 +77,26 @@ class PythonIVFGraphIndex {
     nb::gil_scoped_release release;
     return PythonIVFGraphIndex(tq::IVFGraphIndex::build(config, rows.data(), rows.shape(0)));
   }
+  void add(const Matrix& rows, const std::optional<IdVector>& ids) {
+    require_width(rows.shape(1), index_.dimensions());
+    if (ids && ids->shape(0) != rows.shape(0)) throw std::invalid_argument("ids need one value per row");
+    std::unique_lock lock(*mutex_);
+    index_.add(rows.data(), rows.shape(0), ids ? ids->data() : nullptr);
+  }
+  void compact(const std::optional<Matrix>& rows, const std::optional<IdVector>& ids) {
+    if (ids && (!rows || ids->shape(0) != rows->shape(0))) throw std::invalid_argument("ids need one value per row");
+    if (rows) require_width(rows->shape(1), index_.dimensions());
+    std::unique_lock lock(*mutex_);
+    index_.compact(rows ? rows->data() : nullptr, ids ? ids->data() : nullptr, rows ? rows->shape(0) : 0);
+  }
+  template<class Read> auto read(Read action) const {
+    std::shared_lock lock(*mutex_);
+    return action(index_);
+  }
+  template<class Change> void change(Change action) {
+    std::unique_lock lock(*mutex_);
+    action(index_);
+  }
   static PythonIVFGraphIndex deserialize(nb::bytes data) {
     const auto* begin = static_cast<const uint8_t*>(data.data());
     std::vector<uint8_t> bytes(begin, begin + data.size());
@@ -92,51 +116,62 @@ class PythonIVFGraphIndex {
     p.kernel = parse_kernel(kernel);
     return p;
   }
-  nb::tuple search(const FloatArray& queries, size_t k, const tq::IVFGraphSearch& params) const {
-    const auto shape = query_rows(queries, index_.dimensions());
-    auto result = empty_result(shape, k);
-    {
-      nb::gil_scoped_release release;
-      index_.search(queries.data(), shape.rows, k, params, result.scores.data(), result.ids.data());
-    }
-    return result_tuple(std::move(result));
+  // params: the search widths, given the locked index.
+  template<class Params> nb::tuple search(const FloatArray& queries, size_t k, const nb::object& allowlist,
+                                          Params params) const {
+    const AllowList allowed(allowlist);
+    return with_key_errors([&] {
+      const auto shape = query_rows(queries, index_.dimensions());
+      IdResult result;
+      {
+        nb::gil_scoped_release release;
+        std::shared_lock lock(*mutex_);
+        std::optional<tq::TieredQFilter> own;
+        const auto* filter = allowed.filter(index_, own);
+        result = empty_result<uint64_t>(shape, index_.result_width(k, filter));
+        index_.search(queries.data(), shape.rows, k, params(), result.scores.data(), result.ids.data(), filter);
+      }
+      return result_tuple(std::move(result));
+    });
   }
   nb::bytes serialize() const {
     std::vector<uint8_t> bytes;
     {
       nb::gil_scoped_release release;
+      std::shared_lock lock(*mutex_);
       bytes = index_.serialize();
     }
     return nb::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size());
   }
   nb::dict build_stats() const {
-    const auto s = index_.build_stats();
+    const auto s = read([](const auto& i) { return i.build_stats(); });
     nb::dict out;
     out["pca_s"] = s.pca_s; out["project_s"] = s.project_s; out["coarse_s"] = s.coarse_s;
     out["fine_s"] = s.fine_s; out["encode_s"] = s.encode_s; out["graph_s"] = s.graph_s;
     return out;
   }
-  const tq::IVFGraphIndex& index() const { return index_; }
 
  private:
   tq::IVFGraphIndex index_;
+  std::unique_ptr<std::shared_mutex> mutex_ = std::make_unique<std::shared_mutex>();
 };
 
 void bind_ivf_graph(nb::module_& module) {
   const tq::IVFGraphConfig defaults;
-  nb::class_<PythonIVFGraphIndex>(module, "IVFGraphIndex",
+  nb::class_<PythonIVFGraphIndex> index(module, "IVFGraphIndex",
       "Two-level IVF in PCA space (L2): coarse lists ranked on the leading PCA dims, fine cells and member\n"
       "residual sketches scored from 4-bit bit-plane codes (2-bit MSB pass, exact 4-bit for survivors), the best\n"
       "candidates reranked from SQ8 (default), FP16, or TieredQ rows, plus an optional k-NN graph expansion.\n"
       "Normalize rows and queries for cosine. Scores are -squared distances from the final store (with\n"
-      "final='tieredq' and final_metric='cosine'|'ip', scores are 2*sim - 2, equal to -|q - x|^2 on unit vectors).")
+      "final='tieredq' and final_metric='cosine'|'ip', scores are 2*sim - 2, equal to -|q - x|^2 on unit vectors).");
+  index
       .def_static("build", &PythonIVFGraphIndex::build, "rows"_a.noconvert(), nb::kw_only(),
                   "coarse_lists"_a = nb::none(), "fine_per_coarse"_a = defaults.fine_per_coarse,
                   "pca_dims"_a = nb::none(), "coarse_dims"_a = defaults.coarse_dims, "final"_a = "sq8",
                   "final_code_bits"_a = nb::none(), "final_metric"_a = "l2",
                   "graph_k"_a = defaults.graph_k, "gamma"_a = defaults.gamma, "seed"_a = defaults.seed,
                   "projections"_a = nb::none(),
-                  "Builds over float32 rows (rows x dimensions); row i is answered as id i. coarse_lists None: the\n"
+                  "Builds over float32 rows (rows x dimensions); row i gets id i. coarse_lists None: the\n"
                   "power of two nearest sqrt(rows). pca_dims None: min(256, dimensions rounded up to 64), at least\n"
                   "128. final 'sq8' (dimensions bytes per row), 'fp16', or 'tieredq' (final_code_bits / 8 + 5 bytes\n"
                   "per row; final_code_bits None defaults to 2 * dimensions; final_metric 'l2' | 'cosine' | 'ip').\n"
@@ -147,29 +182,54 @@ void bind_ivf_graph(nb::module_& module) {
       .def_static("deserialize", &PythonIVFGraphIndex::deserialize, "data"_a,
                   "Index from serialize() bytes (checksummed).")
       .def("serialize", &PythonIVFGraphIndex::serialize)
+      .def("save", [](const PythonIVFGraphIndex& self, const std::string& path) {
+        self.read([&](const auto& i) { i.save(path); });
+      }, "path"_a, "Writes the index in pieces and replaces path once it is complete and on disk.",
+         nb::call_guard<nb::gil_scoped_release>())
+      .def_static("load", [](const std::string& path) { return PythonIVFGraphIndex(tq::IVFGraphIndex::load(path)); },
+                  "path"_a, nb::call_guard<nb::gil_scoped_release>())
+      .def("add", [](PythonIVFGraphIndex& self, const Matrix& rows) { self.add(rows, std::nullopt); },
+           "rows"_a.noconvert(),
+           "Adds float32 rows under the ids after the largest one ever used. Every search scores all rows added since\n"
+           "the build or the last compact(), so compact once they are more than a few percent.",
+           nb::call_guard<nb::gil_scoped_release>())
+      .def("compact", &PythonIVFGraphIndex::compact, "vectors"_a.noconvert() = nb::none(), "ids"_a = nb::none(),
+           "Rebuilds the index over its live rows, which keep their ids. vectors: float32 rows with their ids (None: row i\n"
+           "has id i) covering every live id; others are ignored. Without vectors, 'sq8' and 'fp16' finals rebuild from\n"
+           "their stored rows and 'tieredq' raises ValueError. Below 256 live rows the trained model is kept.",
+           nb::call_guard<nb::gil_scoped_release>())
       .def("search_params", [](const PythonIVFGraphIndex& self, double effort) {
-        return params_dict(self.index().search_params(effort));
+        return params_dict(self.read([&](const auto& i) { return i.search_params(effort); }));
       }, "effort"_a = 1.0, "Search widths search() uses at this effort.")
-      .def("search", [](const PythonIVFGraphIndex& self, const FloatArray& queries, size_t k, double effort,
+      .def("search", [](const PythonIVFGraphIndex& self, const FloatArray& queries, size_t k,
+                        const nb::object& allowlist, double effort,
                         OptionalWidth shortlist, OptionalWidth fine_cells, OptionalWidth rerank, OptionalWidth refine,
                         OptionalWidth ef, const std::string& kernel) {
-        return self.search(queries, k, self.params(effort, shortlist, fine_cells, rerank, refine, ef, kernel));
-      }, "queries"_a.noconvert(), "k"_a = 10, nb::kw_only(), "effort"_a = 1.0, "shortlist"_a = nb::none(),
+        return self.search(queries, k, allowlist, [&] {
+          return self.params(effort, shortlist, fine_cells, rerank, refine, ef, kernel);
+        });
+      }, "queries"_a.noconvert(), "k"_a = 10, nb::kw_only(), "allowlist"_a = nb::none(), "effort"_a = 1.0, "shortlist"_a = nb::none(),
          "fine_cells"_a = nb::none(), "rerank"_a = nb::none(), "refine"_a = nb::none(), "ef"_a = nb::none(),
          "kernel"_a = "automatic",
-         "(scores, ids) of the k nearest rows per query (float32, 1-D or rows x dimensions), best first; missing\n"
-         "slots hold id 2**32-1 and score -inf. effort scales the default widths (1: about the prototype's\n"
+         "(scores, uint64 ids) of the min(k, len(index)) nearest rows per query (float32, 1-D or rows x dimensions),\n"
+         "best first, or of the min(k, allowed ids) nearest with an allowlist: uint64 ids or a prepare_filter()\n"
+         "result. An unknown id raises KeyError, an empty list ValueError. effort scales the default widths (1: about the prototype's\n"
          "balanced point); any width given explicitly overrides its effort value.")
-      .def("__len__", [](const PythonIVFGraphIndex& self) { return self.index().size(); })
-      .def_prop_ro("dimensions", [](const PythonIVFGraphIndex& self) { return self.index().dimensions(); })
-      .def_prop_ro("lists", [](const PythonIVFGraphIndex& self) { return self.index().lists(); })
-      .def_prop_ro("graph_k", [](const PythonIVFGraphIndex& self) { return self.index().graph_k(); })
-      .def_prop_ro("pca_dims", [](const PythonIVFGraphIndex& self) { return self.index().config().pca_dims; })
-      .def_prop_ro("final", [](const PythonIVFGraphIndex& self) { return final_name(self.index().config().final_stage); })
-      .def_prop_ro("final_code_bits", [](const PythonIVFGraphIndex& self) { return self.index().config().final_code_bits; })
-      .def_prop_ro("final_metric", [](const PythonIVFGraphIndex& self) { return metric_name(self.index().config().final_metric); })
-      .def_prop_ro("storage_bytes", [](const PythonIVFGraphIndex& self) { return self.index().storage_bytes(); })
+      .def("__len__", [](const PythonIVFGraphIndex& self) { return self.read([](const auto& i) { return i.live_size(); }); })
+      .def_prop_ro("dimensions", [](const PythonIVFGraphIndex& self) { return self.read([](const auto& i) { return i.dimensions(); }); })
+      .def_prop_ro("lists", [](const PythonIVFGraphIndex& self) { return self.read([](const auto& i) { return i.lists(); }); })
+      .def_prop_ro("graph_k", [](const PythonIVFGraphIndex& self) { return self.read([](const auto& i) { return i.graph_k(); }); })
+      .def_prop_ro("pca_dims", [](const PythonIVFGraphIndex& self) { return self.read([](const auto& i) { return i.config().pca_dims; }); })
+      .def_prop_ro("final", [](const PythonIVFGraphIndex& self) { return final_name(self.read([](const auto& i) { return i.config().final_stage; })); })
+      .def_prop_ro("final_code_bits", [](const PythonIVFGraphIndex& self) { return self.read([](const auto& i) { return i.config().final_code_bits; }); })
+      .def_prop_ro("final_metric", [](const PythonIVFGraphIndex& self) { return metric_name(self.read([](const auto& i) { return i.config().final_metric; })); })
+      .def_prop_ro("added_rows", [](const PythonIVFGraphIndex& self) { return self.read([](const auto& i) { return i.added_rows(); }); },
+                   "Rows added since the build or the last compact(), deleted ones included.")
+      .def_prop_ro("clipped_rows", [](const PythonIVFGraphIndex& self) { return self.read([](const auto& i) { return i.clipped_rows(); }); },
+                   "Added 'sq8' rows with values so far outside the trained range that their scores suffer.")
+      .def_prop_ro("storage_bytes", [](const PythonIVFGraphIndex& self) { return self.read([](const auto& i) { return i.storage_bytes(); }); })
       .def_prop_ro("build_stats", &PythonIVFGraphIndex::build_stats,
                    "Wall seconds per build stage (zeros once deserialized).");
+  bind_live_rows(index);
 }
 }  // namespace tieredq_python

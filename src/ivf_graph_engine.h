@@ -14,6 +14,12 @@
 namespace tq::ivf_graph {
 using Scored = std::pair<float, uint32_t>;  // squared distance, record
 
+// The rows a search may return.
+struct RowScope {
+  const uint64_t* allowed = nullptr;  // a bit per record; null: every row
+  size_t rows = 0, built = 0;         // allowed rows, and those among the built ones
+};
+
 class QueryEngine {
  public:
   static constexpr size_t block_queries = 64;
@@ -30,6 +36,10 @@ class QueryEngine {
   // Best k of routed query `slot` (query: its float row, may be null when nav_only), ascending squared distance.
   void finish(size_t slot, const float* query, size_t k, std::vector<Scored>& out);
 
+  // The best min(k, scope.rows) allowed rows, built and added ones, always found: a search that comes back short is
+  // completed by scoring every allowed row.
+  void search_rows(size_t slot, const float* query, size_t k, const RowScope& scope, std::vector<Scored>& out);
+
  private:
   struct Weights {
     float scale = 1, offset = 0;  // <z, decoded> ~ offset + scale * sum_d w_d code_d
@@ -37,7 +47,15 @@ class QueryEngine {
   Weights quantize(const float* z, const float* lo, const float* step);
   void coarse_scores(size_t count);
   void rank_fine_cells(const float* z);
-  void scan_sketches(const float* z, float resid);
+  // allowed: skips other records (null: none).
+  void scan_sketches(const float* z, float resid, const uint64_t* allowed);
+  // Selects more cells until they hold needed_ allowed rows.
+  void widen_cells(size_t slot, const float* z);
+  size_t rows_in_cells() const;
+  bool scores_directly(const RowScope& scope) const;
+  // Scores the allowed records of [first, last) and merges them into the best k of out.
+  void merge_records(const float* query, uint32_t first, uint32_t last, const uint64_t* allowed, size_t k,
+                     std::vector<Scored>& out);
   void seed_fine_cells(const float* query, bool use_nav);
   float cell_score(uint32_t pos);  // full fine score of a cell, computed once per query
   void prepare_nav(const float* z, float resid);
@@ -51,6 +69,10 @@ class QueryEngine {
   void fill_centroid_tile(uint8_t cid) const;
   void append_final(const float* query, const uint32_t* records, size_t count, bool use_nav);
   void walk_graph(const float* query, uint32_t ef, bool use_nav);
+  // walk_graph() through every node, keeping allowed ones only.
+  void walk_allowed(const float* query, uint32_t ef, bool use_nav);
+  bool first_visit(uint32_t record);
+  void forget_visits();
 
   const IVFGraphIndex::State& state_;
   IVFGraphSearch params_;
@@ -85,7 +107,9 @@ class QueryEngine {
   std::vector<uint32_t> coarse_sel_, fine_sel_, selection_, positions_, records_;
   std::vector<int32_t> hi_dots_, suffix_dots_;
   std::vector<float> scores_, exact_, centered_;
-  std::vector<Scored> best_;
+  std::vector<Scored> best_, frontier_, kept_;
+  const uint64_t* allowed_ = nullptr;  // of the current search_rows()
+  size_t needed_ = 0;
   std::vector<uint64_t> seen_;
   std::vector<uint32_t> touched_words_;
   SelectScratch select_;

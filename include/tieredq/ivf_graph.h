@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace tq {
@@ -88,15 +89,40 @@ class IVFGraphIndex {
   // the final store. Without a graph (graph_k == 0), uses pure two-level IVF. Derived from
   // landmark-nomic-768 / DBpedia-1536 / SIFT-1M / GloVe-1.18M frontiers; recall is data dependent.
   IVFGraphSearch search_params(double effort = 1.0) const;
-  // Results are rows x k, row-major: scores -|q - x|^2 from the final store, best first; slots past the found rows hold
-  // id UINT32_MAX and score -inf. Queries are split across TieredQ's native thread pool.
+  // Results are rows x k, row-major: scores -|q - x|^2 from the final store, best first; slots past the live rows hold
+  // id UINT32_MAX and score -inf. Queries are split across TieredQ's native thread pool. ids are row numbers, which
+  // compact() changes; the uint64 overload below returns caller ids.
   void search(const float* queries, size_t rows, size_t k, const IVFGraphSearch& params, float* scores,
               uint32_t* ids) const;
   void search(const float* queries, size_t rows, size_t k, double effort, float* scores, uint32_t* ids) const {
     search(queries, rows, k, search_params(effort), scores, ids);
   }
 
-  size_t size() const;
+  // Caller ids: row numbers unless given. Added rows are encoded for the final store with the trained model and every
+  // search scores all of them, so compact() once they are more than a few percent. Ids that are live or repeated
+  // throw std::invalid_argument; null ids continue after the largest one ever used.
+  void add(const float* rows, size_t count, const uint64_t* ids = nullptr);
+  bool contains(uint64_t id) const;
+  // Deleted rows leave every result at once and their storage at compact(). Returns how many ids were live.
+  size_t remove(const uint64_t* ids, size_t count);
+  bool remove(uint64_t id) { return remove(&id, 1) == 1; }
+  // Rebuilds the index over its live rows, which keep their ids. vectors (count x dimensions, row i belonging to ids[i]
+  // or, without ids, to id i) must cover every live id; others are ignored. Null: sq8 and fp16 finals are decoded, and
+  // tieredq finals throw std::invalid_argument, as their codes lose too much to rebuild from. Below 256 live rows the
+  // trained model stays and the rows' codes are kept as added rows, whatever the final.
+  void compact(const float* vectors = nullptr, const uint64_t* ids = nullptr, size_t count = 0);
+  // An allow list for searches until the index changes; an unknown id throws std::out_of_range.
+  TieredQFilter make_filter(const uint64_t* ids, size_t count) const;
+  // min(k, live rows or allowed rows): the results per query of the search below, which never pads.
+  size_t result_width(size_t k, const TieredQFilter* filter = nullptr) const;
+  // Results are rows x result_width(k, filter) with caller ids.
+  void search(const float* queries, size_t rows, size_t k, const IVFGraphSearch& params, float* scores, uint64_t* ids,
+              const TieredQFilter* filter = nullptr) const;
+
+  size_t size() const;       // stored rows, deleted ones included
+  size_t live_size() const;
+  size_t added_rows() const;    // stored rows behind the built ones
+  size_t clipped_rows() const;  // added sq8 rows whose values outside the trained range cost more than rounding does
   uint32_t dimensions() const;
   uint32_t lists() const;
   uint32_t graph_k() const;
@@ -106,6 +132,9 @@ class IVFGraphIndex {
   size_t storage_bytes() const;
   std::vector<uint8_t> serialize() const;
   static IVFGraphIndex deserialize(const std::vector<uint8_t>& bytes);
+  // The same bytes as a file, written and read in pieces; an existing file is replaced only by a complete one.
+  void save(const std::string& path) const;
+  static IVFGraphIndex load(const std::string& path);
 
   struct State;
 

@@ -385,8 +385,9 @@ class TieredQFilter {
  private:
   friend class TieredQIndex;
   friend class TieredQIVFIndex;
+  friend class IVFGraphIndex;
   tieredq_detail::DocumentBits documents_;
-  std::vector<uint32_t> list_rows_;  // allowed rows per list (IVF)
+  std::vector<uint32_t> list_rows_;  // allowed rows per list (IVF), or among the built rows (IVFGraph)
   size_t rows_ = 0;
   uint64_t revision_ = 0;
 };

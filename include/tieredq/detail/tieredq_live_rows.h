@@ -1,6 +1,7 @@
 // Caller ids of an index's rows and which rows are deleted (#54). Ids equal row numbers until others are given, which
 // costs nothing; explicit ids take 8 bytes a row plus a hash table of row numbers.
 #pragma once
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -16,6 +17,20 @@ inline void clear_bit(std::vector<uint64_t>& bits, size_t i) { bits[i / 64] &= ~
 inline bool test_bit(const uint64_t* bits, size_t i) { return bits[i / 64] >> (i % 64) & 1; }
 // Ones among bits [first, first + count).
 size_t count_bits(const uint64_t* bits, size_t first, size_t count);
+
+// Calls visit(i) for every one among bits [first, last), ascending.
+template<class Visit> void for_each_bit(const uint64_t* bits, size_t first, size_t last, const Visit& visit) {
+  constexpr size_t word_bits = 64;
+  for (size_t word = first / word_bits; word * word_bits < last; ++word) {
+    uint64_t left = bits[word];
+    if (word == first / word_bits) left &= ~uint64_t(0) << (first % word_bits);
+    for (; left; left &= left - 1) {
+      const size_t i = word * word_bits + size_t(std::countr_zero(left));
+      if (i >= last) return;
+      visit(i);
+    }
+  }
+}
 
 // A bit per stored document, by manifold.
 using DocumentBits = std::vector<std::vector<uint64_t>>;

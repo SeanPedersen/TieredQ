@@ -1,5 +1,11 @@
 // Checked little-endian model/index containers with checksums and atomic installation.
 #pragma once
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+#include <cerrno>
+#include <utility>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -74,6 +80,37 @@ template<class R> void read_f32_array(R& reader,float* values,size_t count) {
     }
   for (size_t i=0;i<count;++i) if (!std::isfinite(values[i])) bad("nonfinite model");
 }
+// Waits until a file's (or directory's) content is on the device, so that a crash cannot leave a renamed empty file.
+inline void sync_path(const std::string& path) {
+#if defined(__unix__) || defined(__APPLE__)
+  const int descriptor=::open(path.c_str(),O_RDONLY);
+  if (descriptor<0) bad("cannot open "+path);
+  const bool failed=::fsync(descriptor)!=0 && errno!=EINVAL;  // EINVAL: the filesystem cannot sync this
+  ::close(descriptor);
+  if (failed) bad("cannot sync "+path);
+#endif
+}
+// Moves a complete file into place durably.
+inline void replace_file(const std::string& temporary,const std::string& path) {
+  sync_path(temporary);
+  std::error_code error; std::filesystem::rename(temporary,path,error);
+  if (error) bad("cannot install "+path+": "+error.message());
+  const auto directory=std::filesystem::path(path).parent_path();
+  sync_path(directory.empty() ? "." : directory.string());
+}
+// Replaces path with what write(stream) wrote, or leaves it as it was.
+template<class Write> void install_file(const std::string& path,const Write& write) {
+  static std::atomic<uint64_t> sequence{0};
+  const std::string temporary=path+".tmp."+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+"."+std::to_string(sequence++);
+  struct Cleanup {
+    std::string path;
+    ~Cleanup() { std::error_code ec; std::filesystem::remove(path,ec); }
+  } cleanup{temporary};
+  std::ofstream out(temporary,std::ios::binary|std::ios::trunc); if (!out) bad("cannot create "+temporary);
+  write(out); out.close();
+  if (!out) bad("write failed: "+path);
+  replace_file(temporary,path);
+}
 // Header: magic[8], version, kind, model offset/length, payload offset/length,
 // row count, model checksum, payload checksum (80 bytes).
 inline void save_file(const std::string& path, const std::vector<uint8_t>& model,
@@ -82,19 +119,9 @@ inline void save_file(const std::string& path, const std::vector<uint8_t>& model
   // The container version and codec recipe have independent version numbers.
   w.u32(1); w.u32(kind); w.u64(80); w.u64(model.size()); w.u64(80+model.size()); w.u64(payload.size());
   w.u64(rows); w.u64(checksum(model.data(),model.size())); w.u64(checksum(payload.data(),payload.size())); w.u64(0);
-  static std::atomic<uint64_t> sequence{0};
-  const std::string temporary=path+".tmp."+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+"."+std::to_string(sequence++);
-  struct Cleanup {
-    std::string path;
-    ~Cleanup() { std::error_code ec; std::filesystem::remove(path,ec); }
-  } cleanup{temporary};
-  std::ofstream out(temporary,std::ios::binary|std::ios::trunc); if (!out) bad("cannot create "+temporary);
-  out.write(reinterpret_cast<const char*>(w.data.data()),w.data.size());
-  out.write(reinterpret_cast<const char*>(model.data()),model.size());
-  out.write(reinterpret_cast<const char*>(payload.data()),payload.size()); out.close();
-  if (!out) bad("write failed: "+path);
-  std::error_code error; std::filesystem::rename(temporary,path,error);
-  if (error) bad("cannot install "+path+": "+error.message());
+  install_file(path,[&](std::ostream& out) {
+    for (const std::vector<uint8_t>* part:{&std::as_const(w.data),&model,&payload}) out.write(reinterpret_cast<const char*>(part->data()),std::streamsize(part->size()));
+  });
 }
 constexpr size_t header_bytes=80;
 struct Header { uint64_t model_length,payload_length,rows,model_hash,payload_hash; uint32_t kind; };

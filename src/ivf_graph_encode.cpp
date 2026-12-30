@@ -2,6 +2,7 @@
 // layout, bit-plane residual sketches of the rows with their score terms, and the SQ8 / FP16 / TieredQ final store.
 #include "ivf_graph_build.h"
 #include "tieredq_encode.h"
+#include "tieredq_io.h"
 #include "tieredq_layout.h"
 #include "training_rng.h"
 #include <algorithm>
@@ -410,6 +411,83 @@ void prepare_tq_serving(State& s) {
     s.tq_plans.push_back(build_sub_plan(s.tq_codec->manifold(m), uint8_t(m * stride_c)));
 }
 
+namespace {
+// Codes of row x on the trained grid; returns the squared norm of the decoded row around code 128.
+float encode_sq8(const State& s, const float* x, uint8_t* codes) {
+  float norm2 = 0;
+  for (size_t d = 0; d < s.dimensions(); ++d) {
+    const float step = s.sq8_step[d];
+    codes[d] = step > 0 ? uint8_t(std::clamp(std::rint((x[d] - s.sq8_lo[d]) / step), 0.0f, sq8_levels)) : 0;
+    const float v = step * (float(codes[d]) - 128.0f);
+    norm2 += v * v;
+  }
+  return norm2;
+}
+// Whether values outside the trained range add more squared error to x than rounding does on average.
+bool clips(const State& s, const float* x) {
+  constexpr float rounding_variance = 1.0f / 12.0f;  // of a uniform error, in squared steps
+  float outside = 0, rounding = 0;
+  for (size_t d = 0; d < s.dimensions(); ++d) {
+    const float step = s.sq8_step[d], lo = s.sq8_lo[d];
+    const float excess = x[d] - std::clamp(x[d], lo, lo + step * sq8_levels);
+    outside += excess * excess;
+    rounding += step * step * rounding_variance;
+  }
+  return outside > rounding;
+}
+uint8_t compact_code(float value, float lo, float step) {
+  return step > 0.0f ? uint8_t(std::clamp<long>(std::lround((value - lo) * (1.0f / step)), 0, 255)) : 0;
+}
+}  // namespace
+
+FinalRows encode_added(const State& s, const float* rows, size_t count) {
+  const size_t dims = s.dimensions();
+  FinalRows out;
+  if (s.config.final_stage == IVFGraphFinal::fp16) {
+    out.fp16.resize(tqd::product(count, dims));
+    tqd::parallel_for(count, [&](size_t i) {
+      for (size_t d = 0; d < dims; ++d) out.fp16[i * dims + d] = tqd::half_encode(rows[i * dims + d]);
+    });
+    return out;
+  }
+  if (s.config.final_stage == IVFGraphFinal::sq8) {
+    out.sq8.resize(tqd::product(count, dims));
+    out.sq8_norm2.resize(count);
+    std::vector<uint8_t> clipped(count);
+    tqd::parallel_for(count, [&](size_t i) {
+      out.sq8_norm2[i] = encode_sq8(s, rows + i * dims, out.sq8.data() + i * dims);
+      clipped[i] = clips(s, rows + i * dims);
+    });
+    out.clipped = size_t(std::count(clipped.begin(), clipped.end(), 1));
+    return out;
+  }
+  const size_t raw_stride = s.tq_codec->bytes_per_vector(), code_bytes = s.tq_codec->code_bytes();
+  std::vector<uint8_t> raw(tqd::product(count, raw_stride));
+  s.tq_codec->encode(rows, count, raw.data());
+  if (!s.tq_plan.compact_meta) {
+    out.tq_codes = std::move(raw);
+    return out;
+  }
+  const tqd::Layout layout{code_bytes};
+  const size_t stride = s.tq_plan.row_bytes;
+  out.tq_codes.resize(tqd::product(count, stride));
+  // Serving plans hold the calibration by manifold.
+  const auto plan_of = [&](uint8_t centroid) -> const TqPlan& {
+    return s.tq_plans.empty() ? s.tq_plan : s.tq_plans[s.tq_codec->manifold_of_centroid(centroid)];
+  };
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t* source = raw.data() + i * raw_stride;
+    uint8_t* target = out.tq_codes.data() + i * stride;
+    std::memcpy(target, source, code_bytes + 1);
+    const TqPlan& plan = plan_of(source[code_bytes]);
+    const size_t c = source[code_bytes] - plan.cid_offset;
+    target[code_bytes + 1] =
+        compact_code(std::sqrt(std::max(0.0f, layout.factor(source))), plan.f_lo[c], plan.f_step[c]);
+    target[code_bytes + 2] = compact_code(layout.correction(source), plan.c_lo[c], plan.c_step[c]);
+  }
+  return out;
+}
+
 void encode_final(State& s, const float* rows) {
   const size_t dims = s.dimensions(), n = s.rows;
   if (s.config.final_stage == IVFGraphFinal::tieredq) {
@@ -493,21 +571,21 @@ void encode_final(State& s, const float* rows) {
     s.tq_plan.f_step.assign(K, 0.0f);
     s.tq_plan.c_lo.assign(K, 0.0f);
     s.tq_plan.c_step.assign(K, 0.0f);
-    std::vector<float> f_inv(K, 0.0f), c_inv(K, 0.0f);
+    // Centroids no row chose take the range of all rows, for rows added later.
+    const float all_fmin = *std::min_element(fmin.begin(), fmin.end()), all_fmax = *std::max_element(fmax.begin(), fmax.end());
+    const float all_cmin = *std::min_element(cmin.begin(), cmin.end()), all_cmax = *std::max_element(cmax.begin(), cmax.end());
     for (size_t c = 0; c < K; ++c) {
-      if (!seen[c]) continue;
+      if (!seen[c]) fmin[c] = all_fmin, fmax[c] = all_fmax, cmin[c] = all_cmin, cmax[c] = all_cmax;
       s.tq_plan.f_lo[c] = fmin[c];
       s.tq_plan.f_step[c] = fmax[c] > fmin[c] ? (fmax[c] - fmin[c]) / 255.0f : 0.0f;
       s.tq_plan.c_lo[c] = cmin[c];
       s.tq_plan.c_step[c] = cmax[c] > cmin[c] ? (cmax[c] - cmin[c]) / 255.0f : 0.0f;
-      f_inv[c] = s.tq_plan.f_step[c] > 0.0f ? 1.0f / s.tq_plan.f_step[c] : 0.0f;
-      c_inv[c] = s.tq_plan.c_step[c] > 0.0f ? 1.0f / s.tq_plan.c_step[c] : 0.0f;
     }
     tieredq_detail::parallel_for(n, [&](size_t i) {
       uint8_t* dst = s.tq_codes.data() + i * compact_stride;
       const uint8_t c = dst[cb];
-      dst[cb + 1] = f_inv[c] > 0.0f ? uint8_t(std::clamp<long>(std::lround((raw_yf[i] - s.tq_plan.f_lo[c]) * f_inv[c]), 0, 255)) : 0;
-      dst[cb + 2] = c_inv[c] > 0.0f ? uint8_t(std::clamp<long>(std::lround((raw_corr[i] - s.tq_plan.c_lo[c]) * c_inv[c]), 0, 255)) : 0;
+      dst[cb + 1] = compact_code(raw_yf[i], s.tq_plan.f_lo[c], s.tq_plan.f_step[c]);
+      dst[cb + 2] = compact_code(raw_corr[i], s.tq_plan.c_lo[c], s.tq_plan.c_step[c]);
     });
     prepare_tq_serving(s);
     return;
@@ -528,15 +606,7 @@ void encode_final(State& s, const float* rows) {
   s.sq8.resize(n * dims);
   s.sq8_norm2.resize(n);
   tieredq_detail::parallel_for(n, [&](size_t rec) {
-    float norm2 = 0;
-    for (size_t d = 0; d < dims; ++d) {
-      const float step = s.sq8_step[d], x = rows[size_t(s.ids[rec]) * dims + d];
-      const uint8_t code = step > 0 ? uint8_t(std::clamp(std::rint((x - lo[d]) / step), 0.0f, sq8_levels)) : 0;
-      s.sq8[rec * dims + d] = code;
-      const float v = step * (float(code) - 128.0f);
-      norm2 += v * v;
-    }
-    s.sq8_norm2[rec] = norm2;
+    s.sq8_norm2[rec] = encode_sq8(s, rows + size_t(s.ids[rec]) * dims, s.sq8.data() + rec * dims);
   });
 }
 }  // namespace tq::ivf_graph

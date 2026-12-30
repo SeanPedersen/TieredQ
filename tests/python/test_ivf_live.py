@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from tieredq import TieredQIndex, TieredQIVFIndex
+from tieredq import IVFGraphIndex, TieredQIndex, TieredQIVFIndex
 
 DIMENSIONS = 24
 ROWS = 800
@@ -131,3 +131,41 @@ def test_flat_index(options, tmp_path):
         for actual, wanted in zip(loaded.search(QUERIES, k=K), results):
             np.testing.assert_array_equal(actual, wanted)
         loaded.compact()
+
+
+@pytest.mark.parametrize("options", [{}, {"graph_k": 0}, {"final": "fp16"}, {"final": "tieredq", "final_code_bits": 4 * DIMENSIONS}])
+def test_graph_index(options, tmp_path):
+    index = IVFGraphIndex.build(VECTORS[:600], **options)
+    index.add_with_ids(VECTORS[600:700], IDS[600:700] + (1 << 40))
+    index.add(VECTORS[700:])
+    named = IDS[600:700] + (1 << 40)
+    expected = np.concatenate([np.arange(600, dtype=np.uint64), named, named.max() + 1 + np.arange(100, dtype=np.uint64)])
+    assert index.added_rows == 200
+    assert np.mean(index.search(VECTORS, k=1, effort=4.0)[1][:, 0] == expected) > 0.95
+    with pytest.raises(ValueError):
+        index.add_with_ids(VECTORS[:1], expected[:1])
+    dropped = expected[[0, 1, 2, 650, 750]]
+    assert index.remove(dropped) == 5 and int(dropped[3]) not in index and len(index) == ROWS - 5
+    results = index.search(QUERIES, k=K)
+    assert results[1].dtype == np.uint64 and not np.isin(results[1], dropped).any()
+    allowed = expected[[100, 640, 790]]
+    _, ids = index.search(QUERIES, k=K, allowlist=allowed)
+    np.testing.assert_array_equal(np.sort(ids, axis=1), np.tile(np.sort(allowed), (20, 1)))
+    np.testing.assert_array_equal(index.search(QUERIES, k=K, allowlist=index.prepare_filter(allowed))[1], ids)
+    with pytest.raises(KeyError):
+        index.search(QUERIES, k=K, allowlist=dropped)
+    with pytest.raises(ValueError):
+        index.search(QUERIES, k=K, allowlist=np.array([], np.uint64))
+    index.save(str(tmp_path / "graph.tq"))
+    loaded = IVFGraphIndex.load(str(tmp_path / "graph.tq"))
+    for actual, wanted in zip(loaded.search(QUERIES, k=K), results):
+        np.testing.assert_array_equal(actual, wanted)
+    if options.get("final") == "tieredq":
+        with pytest.raises(ValueError):
+            loaded.compact()
+        with pytest.raises(ValueError):
+            loaded.compact(VECTORS[:100], expected[:100])
+    loaded.compact(VECTORS, expected)
+    assert loaded.added_rows == 0 and len(loaded) == ROWS - 5
+    kept = ~np.isin(expected, dropped)
+    assert np.mean(loaded.search(VECTORS[kept], k=1, effort=4.0)[1][:, 0] == expected[kept]) > 0.95

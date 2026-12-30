@@ -567,7 +567,7 @@ class IVFGraphIndex:
     @staticmethod
     def build(rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], *, coarse_lists: int | None = None, fine_per_coarse: int = 32, pca_dims: int | None = None, coarse_dims: int = 64, final: str = 'sq8', final_code_bits: int | None = None, final_metric: str = 'l2', graph_k: int = 24, gamma: float = 0.5, seed: int = 42, projections: str | None = None) -> IVFGraphIndex:
         """
-        Builds over float32 rows (rows x dimensions); row i is answered as id i. coarse_lists None: the
+        Builds over float32 rows (rows x dimensions); row i gets id i. coarse_lists None: the
         power of two nearest sqrt(rows). pca_dims None: min(256, dimensions rounded up to 64), at least
         128. final 'sq8' (dimensions bytes per row), 'fp16', or 'tieredq' (final_code_bits / 8 + 5 bytes
         per row; final_code_bits None defaults to 2 * dimensions; final_metric 'l2' | 'cosine' | 'ip').
@@ -583,13 +583,35 @@ class IVFGraphIndex:
 
     def serialize(self) -> bytes: ...
 
+    def save(self, path: str) -> None:
+        """
+        Writes the index in pieces and replaces path once it is complete and on disk.
+        """
+
+    @staticmethod
+    def load(path: str) -> IVFGraphIndex: ...
+
+    def add(self, rows: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)]) -> None:
+        """
+        Adds float32 rows under the ids after the largest one ever used. Every search scores all rows added since
+        the build or the last compact(), so compact once they are more than a few percent.
+        """
+
+    def compact(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)] | None = None, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)] | None = None) -> None:
+        """
+        Rebuilds the index over its live rows, which keep their ids. vectors: float32 rows with their ids (None: row i
+        has id i) covering every live id; others are ignored. Without vectors, 'sq8' and 'fp16' finals rebuild from
+        their stored rows and 'tieredq' raises ValueError. Below 256 live rows the trained model is kept.
+        """
+
     def search_params(self, effort: float = 1.0) -> dict:
         """Search widths search() uses at this effort."""
 
-    def search(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int = 10, *, effort: float = 1.0, shortlist: int | None = None, fine_cells: int | None = None, rerank: int | None = None, refine: int | None = None, ef: int | None = None, kernel: str = 'automatic') -> tuple:
+    def search(self, queries: Annotated[NDArray[numpy.float32], dict(order='C', device='cpu', writable=False)], k: int = 10, *, allowlist: object | None = None, effort: float = 1.0, shortlist: int | None = None, fine_cells: int | None = None, rerank: int | None = None, refine: int | None = None, ef: int | None = None, kernel: str = 'automatic') -> tuple:
         """
-        (scores, ids) of the k nearest rows per query (float32, 1-D or rows x dimensions), best first; missing
-        slots hold id 2**32-1 and score -inf. effort scales the default widths (1: about the prototype's
+        (scores, uint64 ids) of the min(k, len(index)) nearest rows per query (float32, 1-D or rows x dimensions),
+        best first, or of the min(k, allowed ids) nearest with an allowlist: uint64 ids or a prepare_filter()
+        result. An unknown id raises KeyError, an empty list ValueError. effort scales the default widths (1: about the prototype's
         balanced point); any width given explicitly overrides its effort value.
         """
 
@@ -617,8 +639,51 @@ class IVFGraphIndex:
     def final_metric(self) -> str: ...
 
     @property
+    def added_rows(self) -> int:
+        """
+        Rows added since the build or the last compact(), deleted ones included.
+        """
+
+    @property
+    def clipped_rows(self) -> int:
+        """
+        Added 'sq8' rows with values so far outside the trained range that their scores suffer.
+        """
+
+    @property
     def storage_bytes(self) -> int: ...
 
     @property
     def build_stats(self) -> dict:
         """Wall seconds per build stage (zeros once deserialized)."""
+
+    def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> None:
+        """
+        Adds rows under uint64 ids. An id that is in the index or repeated raises ValueError and nothing is added.
+        """
+
+    @overload
+    def contains(self, id: int) -> bool: ...
+
+    @overload
+    def contains(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> NDArray[numpy.bool_]:
+        """
+        Whether each id is in the index (a bool, or a bool array for an id array).
+        """
+
+    def __contains__(self, id: int) -> bool: ...
+
+    @overload
+    def remove(self, id: int) -> bool: ...
+
+    @overload
+    def remove(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> int:
+        """
+        Deletes one id (returns whether it was there) or an id array (returns how many were). No search returns
+        deleted rows; their storage stays until compact().
+        """
+
+    def prepare_filter(self, ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> TieredQFilter:
+        """
+        An allow list for search(allowlist=) that several searches can share until the index changes.
+        """
