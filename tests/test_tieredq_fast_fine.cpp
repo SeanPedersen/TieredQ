@@ -487,6 +487,23 @@ void flat_three_bit_split_regression_test() {
     require(check_residual(tiers,widths,flat100)<=tq::tieredq_detail::split_max_acceptable_residual,
             "wide flat 6-bit split residual exceeded bound");
   }
+  // Refitted factors count more of the energy outside the prefix the more ranks it leaves out; L2 counts all of it.
+  {
+    const auto share=[&](uint32_t uncovered,tq::TieredQMetric metric) {
+      auto config=tq::TieredQConfig::target_code_bits(16,64);
+      config.metric=metric; config.manifolds=1;
+      std::vector<float> rows(size_t(1024)*config.dimensions);
+      std::mt19937 random(3);
+      for (auto& value:rows) value=float(random()%1024)/512.0f-1.0f;
+      return FastFine{tq::TieredQ::train(config,rows.data(),1024),{{0,16,4,1,0,3,0},{16,uncovered,4,0,16,4,48}}}
+          .uncovered_energy_share();
+    };
+    using Metric=tq::TieredQMetric;
+    require(share(64,Metric::cosine)<0.1,"few uncovered ranks inflated the factor");
+    require(share(64,Metric::cosine)<share(256,Metric::cosine),"uncovered share ignored the number of ranks");
+    require(share(1024,Metric::inner_product)==tq::tieredq_detail::uncovered_share_max,"uncovered share exceeded its cap");
+    require(share(64,Metric::l2)==1.0,"L2 factors dropped the energy outside the prefix");
+  }
   // Adaptive candidate_depth: flat at 192 for low-residual steep models, scales smoothly at high residual + large N.
   {
     require(FastFine::candidate_depth_for(10,1'000'000,0.02)==192,"low-residual steep split inflated candidate depth");

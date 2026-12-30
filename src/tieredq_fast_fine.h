@@ -26,6 +26,8 @@ namespace tq::tieredq_detail {
 // Narrow per-tier split prefixes (1-2 bits/dim) rescore a deeper shortlist so Pass 2 recovers full-code recall (#86).
 constexpr size_t split_min_candidates=192;
 constexpr size_t split_candidates_per_k_multiplier=4;
+// See FastFine::uncovered_energy_share().
+constexpr double uncovered_share_max=0.375,uncovered_share_ranks=1024;
 // High-residual prefixes (> 5% relative variance) need deeper Pass-1 shortlists at large N (#89).
 constexpr double split_depth_residual_floor=0.05;
 constexpr double split_depth_residual_scale=8.0;
@@ -415,14 +417,23 @@ struct FastFine {
     }
   }
 
+  // Share of the energy of the ranks outside the prefix that refitted factors count. For the rows nearest to a query it
+  // predicts what those ranks add to the score, but reliably so only over many ranks: 100K-row scans of Landmark-768 and
+  // DBpedia-1536 find most of the true top 10 near 3/8, those of SIFT-128 and GloVe-100 near 0. L2 counts all of it: its
+  // lifted queries weigh every rank alike.
+  double uncovered_energy_share() const {
+    if (prefix.config().metric==TieredQMetric::l2) return 1.0;
+    uint32_t uncovered=0;
+    for (const auto& t:tiers) if (!t.prefix_bits) uncovered+=t.dimensions;
+    return std::min(uncovered_share_max,double(uncovered)/uncovered_share_ranks);
+  }
   // Replaces a prefix row's copied metadata by the pair that fits its own reconstruction. The full code stands in for
-  // the row: factor' = |v|^2 / <v, v'>, and correction' keeps the score error along the centroid zero.
+  // the row: factor' = |v|^2 / <v, v'>, where |v|^2 counts a share of the energy outside the prefix, and correction'
+  // keeps the score error along the centroid zero.
   void refit_metadata(const PrefixRefit& refit,const Layout& full,const uint8_t* row,const Layout& narrow,
                       uint8_t* prefix_row) const {
     const double* centroid=refit.centroid_projections.data()+size_t(row[full.centroid_offset()])*refit.stride;
-    // The factor scales the ranks the prefix covers, as a codec of those ranks alone would. L2 keeps the energy of all
-    // ranks: its lifted queries weigh every rank alike, and covering only the prefix lost up to 0.3 pt recall@10 on SIFT.
-    const bool all_ranks=prefix.config().metric==TieredQMetric::l2;
+    const double uncovered_share=uncovered_energy_share();
     double energy=0,overlap=0,full_along=0,prefix_along=0;
     size_t book_index=0;
     for (const auto& t:tiers) {
@@ -432,7 +443,7 @@ struct FastFine {
         const uint32_t code=read_wide_code(row,t.source_offset+j*t.bits,t.bits);
         const double sigma=refit.sigma[t.start+j],shift=centroid[t.start+j];
         const double value=sigma*book[code],coarse=prefix_book ? sigma*prefix_book[code>>t.fine_bits] : 0.0;
-        if (prefix_book || all_ranks) energy+=value*value;
+        energy+=value*value*(prefix_book ? 1.0 : uncovered_share);
         overlap+=value*coarse;
         full_along+=shift*value; prefix_along+=shift*coarse;
       }

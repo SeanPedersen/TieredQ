@@ -141,7 +141,8 @@ inline ListPrefix plan_list_prefix(const std::vector<TieredQTier>& tiers,const s
 
 // Prepares freshly allocated tiers (one entry per rank) for a scanned prefix of target_bits: tiers end where the
 // prefix changes width, so the rotation within a tier never mixes ranks it codes differently, and codebooks refine the
-// best codebook of their prefix width. Tiers and codebooks stay as they are when the pieces exceed the tier limit.
+// best codebook of their prefix width. Tiers and codebooks stay as they are when the pieces exceed the tier limit, as for
+// steep spectra: joining pieces to meet it cost up to 4 pt of the true top 10 among 20 candidates on DBpedia-1536.
 inline void fit_tiers_to_prefix(const std::vector<TieredQTier>& ranks,const std::vector<double>& variance,
                                 const TieredQConfig& config,std::vector<TieredQTier>& tiers,
                                 std::vector<std::vector<float>>& levels) {
