@@ -1,4 +1,4 @@
-// TieredQIVFIndex's caller ids, deletion and prepared allow lists in Python.
+// TieredQIVFIndex's added rows, caller ids, deletion and prepared allow lists in Python.
 #include "ivf_index.h"
 #include <memory>
 
@@ -15,6 +15,16 @@ void bind_ivf_live(nb::module_& module, nb::class_<PythonIVFIndex>& index) {
     return self.read([id](const Index& i) { return i.contains(id); });
   };
   index
+      .def("add", [](PythonIVFIndex& self, Matrix rows) {
+        nb::gil_scoped_release release;
+        self.add(rows, std::nullopt);
+      }, "vectors"_a.noconvert(), "Adds float32 rows under the ids after the largest one ever used. The first rows train and build the index.\n"
+         "Rows added later are encoded with that codec and those lists; an external tier keeps their bytes in RAM.")
+      .def("add_with_ids", [](PythonIVFIndex& self, Matrix rows, IdVector ids) {
+        nb::gil_scoped_release release;
+        self.add(rows, ids);
+      }, "vectors"_a.noconvert(), "ids"_a,
+         "Adds rows under uint64 ids. An id that is in the index or repeated raises ValueError and nothing is added.")
       .def("contains", contains, "id"_a)
       .def("contains", [](const PythonIVFIndex& self, IdVector ids) {
         std::vector<uint8_t> found(ids.shape(0));

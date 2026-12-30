@@ -102,8 +102,8 @@ void bind_ivf_tier(nb::class_<PythonIVFIndex>& index) {
       .def("write_tier", [](const PythonIVFIndex& self, const std::filesystem::path& path, OptionalMatrix rows,
                             OptionalCodes codes, OptionalVector scales, OptionalVector offsets, OptionalLoader loader) {
         const auto input = row_input(rows, codes, scales, offsets, loader,
-                                     loader ? OptionalCount(self.stored()) : std::nullopt, self.dimensions());
-        if (input.count != self.stored()) throw std::invalid_argument("write_tier needs one row per indexed vector");
+                                     loader ? OptionalCount(self.built()) : std::nullopt, self.dimensions());
+        if (input.count != self.built()) throw std::invalid_argument("write_tier needs one row per indexed vector");
         nb::gil_scoped_release release;
         self.read([&](const Index& i) { i.write_tier(path.string(), input.loader); });
       }, "path"_a, "rows"_a.noconvert() = nb::none(), nb::kw_only(), "codes"_a.noconvert() = nb::none(),
@@ -114,7 +114,7 @@ void bind_ivf_tier(nb::class_<PythonIVFIndex>& index) {
         const auto input = parse_order(order);
         nb::gil_scoped_release release;
         self.change([&](Index& i) {
-          if (rows.shape(1) != i.tier_bytes_per_vector() || rows.shape(0) != i.size())
+          if (rows.shape(1) != i.tier_bytes_per_vector() || rows.shape(0) != i.built_rows())
             throw std::runtime_error("expected (size, tier_bytes_per_vector) tier rows");
           auto data = input == tq::TieredQTierOrder::input
               ? i.reorder_tier_to_stored(rows.data(), rows.shape(0))

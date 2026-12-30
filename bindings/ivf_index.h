@@ -52,6 +52,11 @@ class PythonIVFIndex {
     std::shared_lock lock(mutex_);
     return index_ ? index_->live_size() : 0;
   }
+  // Rows of the last build, deleted ones included, which an external tier holds.
+  size_t built() const {
+    std::shared_lock lock(mutex_);
+    return index_ ? index_->built_rows() : 0;
+  }
   // Rows including deleted ones, which tier rows and row numbers cover.
   size_t stored() const {
     std::shared_lock lock(mutex_);
@@ -103,6 +108,16 @@ class PythonIVFIndex {
     ensure_codec(rows);
     index_->build(rows.loader, rows.count, tier_path);
     if (ids) index_->set_ids(ids->data(), rows.count);
+  }
+  // The first rows train and build the index, as build() does. ids are checked before anything changes.
+  void add(const Matrix& rows, const std::optional<IdVector>& ids) {
+    require_width(rows.shape(1), config_.dimensions);
+    if (ids && ids->shape(0) != rows.shape(0)) throw std::invalid_argument("ids need one value per row");
+    if (!rows.shape(0)) return;
+    std::unique_lock lock(mutex_);
+    if (ids && !index_) tq::tieredq_detail::LiveRows{}.check_new(ids->data(), rows.shape(0));
+    ensure_codec(float_rows(rows, config_.dimensions));
+    index_->add(rows.data(), rows.shape(0), ids ? ids->data() : nullptr);
   }
   // allowed: ids to restrict the search to, unless options holds a prepared filter.
   IdResult search(FloatArray queries, size_t k, size_t nprobe, tq::TieredQIVFSearch options,

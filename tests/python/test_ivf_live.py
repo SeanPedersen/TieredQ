@@ -64,3 +64,29 @@ def test_build_rejects_bad_ids(index):
     with pytest.raises(ValueError, match="one value per row"):
         index.build(VECTORS, ids=IDS[:-1])
     assert index.serialize() == before
+
+
+@pytest.mark.parametrize("options", [{}, {"tier": "external"}, {"manifolds": 2}])
+def test_add(options, tmp_path):
+    index = TieredQIVFIndex(DIMENSIONS, 4 * DIMENSIONS, metric="l2", lists=16, **options)
+    index.add(VECTORS[:600])
+    index.add_with_ids(VECTORS[600:700], IDS[600:700])
+    index.add(VECTORS[700:])
+    assert len(index) == ROWS
+    first_automatic = int(IDS[600:700].max()) + 1
+    expected = np.concatenate([np.arange(600), IDS[600:700], first_automatic + np.arange(100)]).astype(np.uint64)
+    _, ids = index.search(VECTORS, k=1, nprobe=16)
+    assert np.mean(ids[:, 0] == expected) > 0.98
+    index.remove(expected[650:750])
+    index.save(tmp_path / "grown.tq")
+    loaded = TieredQIVFIndex.load(tmp_path / "grown.tq")
+    if options.get("tier"):
+        loaded.write_tier(tmp_path / "tier.rows", VECTORS[:600])
+        loaded.attach_tier(tmp_path / "tier.rows")
+    for actual, wanted in zip(loaded.search(QUERIES, k=K, nprobe=4), index.search(QUERIES, k=K, nprobe=4)):
+        np.testing.assert_array_equal(actual, wanted)
+    before = index.serialize()
+    for ids in (expected[:2], np.array([5000, 5000], np.uint64), np.array([5000], np.uint64)):
+        with pytest.raises(ValueError):
+            index.add_with_ids(VECTORS[:2], ids)
+    assert index.serialize() == before

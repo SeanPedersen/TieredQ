@@ -462,6 +462,17 @@ class TieredQIVFIndex:
     @staticmethod
     def deserialize(data: bytes) -> TieredQIVFIndex: ...
 
+    def add(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)]) -> None:
+        """
+        Adds float32 rows under the ids after the largest one ever used. The first rows train and build the index.
+        Rows added later are encoded with that codec and those lists; an external tier keeps their bytes in RAM.
+        """
+
+    def add_with_ids(self, vectors: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ids: Annotated[NDArray[numpy.uint64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> None:
+        """
+        Adds rows under uint64 ids. An id that is in the index or repeated raises ValueError and nothing is added.
+        """
+
     @overload
     def contains(self, id: int) -> bool: ...
 

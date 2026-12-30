@@ -84,7 +84,7 @@ void TieredQIVFIndex::encode_tier(const float* rows,size_t first,size_t count,ui
 }
 
 std::vector<uint8_t> TieredQIVFIndex::reorder_tier_to_stored(const uint8_t* input,size_t count) const {
-  if (count!=size() || (count && !input)) bad("expected one tier row per input vector");
+  if (count!=built_rows() || (count && !input)) bad("expected one tier row per input vector");
   const auto cached=lazy_locations_.load();
   const auto local=cached ? Locations{} : id_locations();
   const auto& map=cached ? *cached : local;
@@ -99,15 +99,32 @@ void TieredQIVFIndex::attach_tier(std::shared_ptr<const TieredQRowSource> tier,T
   if (order!=TieredQTierOrder::stored && order!=TieredQTierOrder::input) bad("invalid tier order");
   if (!tier) bad("null tier source");
   if (tier->row_bytes()!=tier_bytes_per_vector()) bad("tier row size does not match the index");
-  if (tier->rows()!=size()) bad("tier row count does not match the index");
+  if (tier->rows()!=built_rows()) bad("tier row count does not match the index");
   tier_order_=order;
   tier_=std::move(tier);
 }
 
 
-const uint8_t* TieredQIVFIndex::read_tier(const uint32_t* ids,size_t found) const {
+const uint8_t* TieredQIVFIndex::read_tier(const ExternalCandidate* pool,const uint32_t* ids,size_t found) const {
   auto* data=tier_buffer(product(found,tier_bytes_per_vector()));
-  if (found) tier_->read(ids,found,data);
+  if (added_.empty()) {
+    if (found) tier_->read(ids,found,data);
+    return data;
+  }
+  // Built rows are read together, then moved to their slots from the last one on, so none overwrites an unmoved one.
+  const size_t stride=tier_bytes_per_vector();
+  thread_local std::vector<uint32_t> built,slots;
+  built.clear(); slots.clear();
+  for (size_t i=0;i<found;++i) if (!added_.holds(pool[i].manifold,pool[i].local_doc)) {
+    built.push_back(ids[i]);
+    slots.push_back(uint32_t(i));
+  }
+  if (!built.empty()) tier_->read(built.data(),built.size(),data);
+  for (size_t i=slots.size();i--;) std::memmove(data+slots[i]*stride,data+i*stride,stride);
+  for (size_t i=0;i<found;++i) if (added_.holds(pool[i].manifold,pool[i].local_doc)) {
+    const size_t row=added_.row_at(pool[i].manifold,pool[i].local_doc)-built_rows();
+    std::memcpy(data+i*stride,added_tier_.data()+row*stride,stride);
+  }
   return data;
 }
 
@@ -205,6 +222,7 @@ void TieredQIVFIndex::attach_exact(std::shared_ptr<const TieredQExactRows> exact
   require_external();
   if (!exact) { exact_.reset(); finals_=0; return; }
   if (exact->dimensions()!=codec().config().dimensions) bad("exact row width does not match the index");
+  if (!added_.empty()) bad("exact rows cannot be attached after add()");
   if (exact->rows()!=size()) bad("exact row count does not match the index");
   if (!finals) bad("the exact stage needs at least one final candidate");
   exact_=std::move(exact); finals_=finals;
@@ -230,7 +248,7 @@ void TieredQIVFIndex::search_tier(const float* queries,size_t rows,size_t k,size
     if (input && !pool.empty()) candidate_input_ids(pool.data(),pool.size(),read_ids.data());
     else for (size_t i=0;i<pool.size();++i)
       read_ids[i]=offsets[pool[i].manifold]+pool[i].local_doc;
-    const auto* data=read_tier(read_ids.data(),pool.size());
+    const auto* data=read_tier(pool.data(),read_ids.data(),pool.size());
     rank(queries+q*d,&weights[q],pool.data(),pool.size(),input ? read_ids.data() : nullptr,
          data,width,scores+q*width,ids+q*width);
   });
@@ -296,16 +314,16 @@ void TieredQIVFIndex::write_tier(const std::string& path,const RowLoader& rows) 
 std::shared_ptr<const TieredQMemoryRows> TieredQIVFIndex::build_tier(const RowLoader& rows) const {
   if (!rows) bad("null row loader");
   const size_t stride=tier_bytes_per_vector(),d=codec().config().dimensions;
-  std::vector<uint8_t> data(product(size(),stride));
-  const size_t chunk=std::min(size(),tier_encode_chunk);
+  std::vector<uint8_t> data(product(built_rows(),stride));
+  const size_t chunk=std::min(built_rows(),tier_encode_chunk);
   std::vector<uint32_t> ids(chunk);
   std::vector<float> batch(product(chunk,d));
-  for (size_t first=0;first<size();first+=chunk) {
-    const size_t n=std::min(chunk,size()-first);
+  for (size_t first=0;first<built_rows();first+=chunk) {
+    const size_t n=std::min(chunk,built_rows()-first);
     std::iota(ids.begin(),ids.begin()+n,uint32_t(first));
     rows(ids.data(),n,batch.data());
     encode_tier(batch.data(),first,n,data.data()+first*stride);
   }
-  return std::make_shared<TieredQMemoryRows>(reorder_tier_to_stored(data.data(),size()),stride);
+  return std::make_shared<TieredQMemoryRows>(reorder_tier_to_stored(data.data(),built_rows()),stride);
 }
 } // namespace tq

@@ -138,22 +138,21 @@ struct FastGroupPacker {
 };
 // Packs rows[0..count) into lookup.codes starting at first_doc, parallelized across disjoint lookup_block_docs blocks
 // with sequential pair-major writes inside each block.
+inline void pack_lookup_row(FastScanLookupCache& lookup, const uint8_t* row, size_t doc) {
+  for (size_t g = 0; g < lookup.groups.size(); ++g) {
+    const uint8_t code = uint8_t(lookup_group_code(lookup, lookup.groups[g], row));
+    const size_t pos = fast_lookup_position(lookup, doc, g);
+    const size_t shift = (g % lookup_pair_groups) * lookup_code_bits;
+    lookup.codes[pos] = uint8_t((lookup.codes[pos] & ~((lookup_table_entries - 1) << shift)) | (code << shift));
+  }
+}
 inline void pack_lookup_rows(FastScanLookupCache& lookup, const uint8_t* rows, size_t stride,
                              size_t first_doc, size_t count) {
   if (!count) return;
   const size_t ngroups = lookup.groups.size(), pairs = lookup.pairs();
   const size_t rem_in_block = first_doc % lookup_block_docs;
   const size_t lead = rem_in_block ? std::min(count, lookup_block_docs - rem_in_block) : 0;
-  for (size_t i = 0; i < lead; ++i) {
-    const uint8_t* row = rows + i * stride;
-    const size_t doc = first_doc + i;
-    for (size_t g = 0; g < ngroups; ++g) {
-      const uint8_t code = uint8_t(lookup_group_code(lookup, lookup.groups[g], row));
-      const size_t pos = fast_lookup_position(lookup, doc, g);
-      const size_t shift = (g % lookup_pair_groups) * lookup_code_bits;
-      lookup.codes[pos] = uint8_t((lookup.codes[pos] & ~((lookup_table_entries - 1) << shift)) | (code << shift));
-    }
-  }
+  for (size_t i = 0; i < lead; ++i) pack_lookup_row(lookup, rows + i * stride, first_doc + i);
   const size_t rest = count - lead;
   if (!rest) return;
   std::vector<FastGroupPacker> packers(ngroups);

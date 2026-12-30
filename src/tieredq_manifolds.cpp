@@ -972,6 +972,7 @@ void TieredQIVFIndex::build_multi_manifold(const RowLoader& rows, size_t count,
   const size_t active = model.manifolds();
   build_stats_ = {};
 
+  added_ = {};
   if (!count) {
     list_begin_.assign(lists(), 0);
     list_rows_.assign(lists(), 0);
@@ -1218,7 +1219,7 @@ std::vector<uint32_t> TieredQIVFIndex::probe_lists_multi_manifold(const float* q
 
   if (coarse_) {
     const float* coarse_query = input_space_coarse_ ? query : q_metric;
-    if (router_ && routing.mode != TieredQRouting::Mode::exact && &list_rows == &list_rows_)
+    if (router_ && routing.mode != TieredQRouting::Mode::exact && &list_rows == &searchable_rows())
       return router_->probe_order(*coarse_, coarse_query, probes, routing.super_probes);
     std::vector<float> closeness(lists());
     coarse_->closeness(coarse_query, 1, closeness.data());
@@ -1284,9 +1285,8 @@ void TieredQIVFIndex::search_rows_multi_manifold(const float* queries, size_t ro
   const size_t probes = std::clamp<size_t>(nprobe, 1, lists());
   const bool is_l2 = (model.config().metric == TieredQMetric::l2);
   const bool is_cos = (model.config().metric == TieredQMetric::cosine);
-  const auto& probed_rows = filter && filter->list_rows ? *filter->list_rows : list_rows_;
-  const bool routed = router_ && routing.mode != TieredQRouting::Mode::exact && &probed_rows == &list_rows_;
-  const auto doc_offsets = filter ? manifold_doc_offsets() : std::vector<uint32_t>();
+  const auto& probed_rows = filter && filter->list_rows ? *filter->list_rows : searchable_rows();
+  const bool routed = router_ && routing.mode != TieredQRouting::Mode::exact && !(filter && filter->list_rows);
 
   // Validate queries & precompute flat coarse closeness in one batch GEMM when applicable.
   const size_t total_query_values = product(rows, d);
@@ -1386,22 +1386,27 @@ void TieredQIVFIndex::search_rows_multi_manifold(const float* queries, size_t ro
           const auto& state = prepared[size_t(slot)];
           const auto& cache = *manifold_docs_[m].fast_;
           const int fixed_cid = coarse_lists_ == 0 ? int(list_local_cid_[l]) : -1;
-          const size_t first = list_begin_[l], end = first + list_rows_[l];
-          for (size_t doc = aligned_down(first); doc < end;) {
-            const size_t documents = std::min(end, (doc / scan_chunk_docs + 1) * scan_chunk_docs) - doc;
-            float local_thresh = -std::numeric_limits<float>::infinity();
-            if (top.full()) {
-              local_thresh = state.is_l2 ? float((double(top.threshold()) - state.offset) / state.scale) : top.threshold();
+          const uint64_t* allowed = filter ? (*filter->documents)[m].data() : nullptr;
+          const auto scan_documents = [&](size_t first, size_t count) {
+            const size_t end = first + count;
+            for (size_t doc = aligned_down(first); doc < end;) {
+              const size_t documents = std::min(end, (doc / scan_chunk_docs + 1) * scan_chunk_docs) - doc;
+              float local_thresh = -std::numeric_limits<float>::infinity();
+              if (top.full()) {
+                local_thresh = state.is_l2 ? float((double(top.threshold()) - state.offset) / state.scale) : top.threshold();
+              }
+              scan_manifold_chunk(cache, state, doc, documents, chunk.data(), local_thresh, fixed_cid);
+              const size_t live_begin = first > doc ? first - doc : 0;
+              for (size_t i = live_begin; i < documents; ++i) {
+                const float gs = state.is_l2 ? float(state.scale * double(chunk[i]) + state.offset) : chunk[i];
+                if (allowed && (gs <= top.threshold() || !tieredq_detail::test_bit(allowed, doc + i))) continue;
+                top.push(gs, l, uint32_t(doc + i - list_begin_[l]));
+              }
+              doc += documents;
             }
-            scan_manifold_chunk(cache, state, doc, documents, chunk.data(), local_thresh, fixed_cid);
-            const size_t live_begin = first > doc ? first - doc : 0;
-            for (size_t i = live_begin; i < documents; ++i) {
-              const float gs = state.is_l2 ? float(state.scale * double(chunk[i]) + state.offset) : chunk[i];
-              if (filter && (gs <= top.threshold() || !tieredq_detail::test_bit(filter->documents, doc_offsets[m] + doc + i))) continue;
-              top.push(gs, l, uint32_t(doc + i - first));
-            }
-            doc += documents;
-          }
+          };
+          if (list_rows_[l]) scan_documents(list_begin_[l], list_rows_[l]);
+          added_.visit(l, scan_documents);
         }
         const auto& entries = top.entries();
         std::vector<ExternalCandidate> pool;
@@ -1461,7 +1466,7 @@ void TieredQIVFIndex::write_multi_manifold(tieredq_detail::Writer& writer) const
   writer.u32(coarse_lists_);
   writer.u32(uint32_t(input_space_coarse_));
   writer.u32(uint32_t(lists()));
-  writer.u64(size_);
+  writer.u64(built_rows());
   writer.u32(uint32_t(manifold_docs_.size()));
   writer.data.insert(writer.data.end(), list_manifold_.begin(), list_manifold_.end());
   writer.u32(uint32_t(list_local_cid_.size()));
@@ -1497,7 +1502,8 @@ void TieredQIVFIndex::write_multi_manifold(tieredq_detail::Writer& writer) const
 }
 
 template<class Reader>
-TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ model, Reader& reader) {
+TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ model, Reader& reader,
+                                                     tieredq_detail::AddedRows added) {
   const uint32_t coarse_lists = reader.u32();
   const uint32_t input_space = reader.u32();
   if (input_space > 1) bad("invalid multi-manifold coarse space flag");
@@ -1529,6 +1535,7 @@ TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ model, Reader& read
   for (size_t i = 0; i < words.size(); ++i) words[i] = reader.u64();
   index.ids_ = tieredq_detail::EliasFanoLists::decode(index.list_rows_, std::move(words));
 
+  if (!added.empty()) index.adopt_added_rows(std::move(added));
   const uint32_t has_coarse = reader.u32();
   if (has_coarse > 1) bad("invalid coarse flag");
   if (has_coarse) {
@@ -1550,7 +1557,7 @@ TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ model, Reader& read
       std::vector<uint8_t> rbytes(static_cast<size_t>(rlen));
       reader.bytes(rbytes.data(), rbytes.size());
       index.router_ = std::make_shared<const CoarseRouter>(
-          CoarseRouter::deserialize(*index.coarse_, index.list_rows_, *index.router_config_, rbytes));
+          CoarseRouter::deserialize(*index.coarse_, index.searchable_rows(), *index.router_config_, rbytes));
     }
   }
 
@@ -1558,6 +1565,7 @@ TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ model, Reader& read
   index.manifold_docs_.reserve(m_count);
   for (uint32_t m = 0; m < m_count; ++m) {
     const uint64_t m_rows = reader.u64();
+    if (!index.added_.empty() && m_rows != index.added_.documents(m)) bad("added rows do not match their manifold");
     TieredQIndex docs(index.codec().manifold(m), TieredQIndexMode::fast);
     if (m_rows) {
       const uint64_t plen = reader.u64();
@@ -1581,7 +1589,7 @@ TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ model, Reader& read
   return index;
 }
 
-template TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ, tieredq_detail::Reader&);
-template TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ, tieredq_detail::StreamReader&);
+template TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ, tieredq_detail::Reader&, tieredq_detail::AddedRows);
+template TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ, tieredq_detail::StreamReader&, tieredq_detail::AddedRows);
 
 }  // namespace tq

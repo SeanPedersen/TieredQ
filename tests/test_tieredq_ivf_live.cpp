@@ -1,5 +1,5 @@
-// Caller ids, deletion and allow lists of TieredQIVFIndex (#54): seeded random operations against a plain id -> row
-// model, whose expected hits come from the untouched index's complete ranking, so filtered results must match exactly.
+// Added rows, caller ids, deletion and allow lists of TieredQIVFIndex (#54): seeded random operations against a plain
+// id -> row model, whose expected hits come from the complete ranking of an index built from all rows at once.
 #include "portable_normal.h"
 #include "tieredq/tieredq.h"
 #include "tieredq/tieredq_rows.h"
@@ -31,66 +31,124 @@ std::vector<float> clustered(size_t count,uint32_t seed) {
   return data;
 }
 struct Results { size_t width; std::vector<float> scores; std::vector<uint64_t> ids; };
-struct Layout { uint32_t bits,lists,manifolds; bool external; TieredQMetric metric; };
+// tolerance: relative score error against the reference. Codes without a split keep 8-bit metadata, whose steps follow
+// the rows stored when they were written.
+struct Layout { uint32_t bits,lists,manifolds; bool external; TieredQMetric metric; float tolerance=1e-5f; };
+constexpr size_t built_rows=900;
 
 class Lifecycle {
  public:
   explicit Lifecycle(const Layout& layout)
-      : data_(clustered(rows,1)),probes_(clustered(queries,2)),index_(built(layout)),random_(layout.bits+layout.manifolds) {
-    // Every row's score, best first per query: the oracle for any subset of the rows.
-    ranking_=search(rows,index_.lists(),nullptr);
+      : data_(clustered(rows,1)),probes_(clustered(queries,2)),tolerance_(layout.tolerance),index_(created(layout)),
+        random_(layout.bits+layout.manifolds) {
+    auto reference=index_;
+    reference.build(data_.data(),rows);
+    attach(reference,rows);
+    ranking_=search(reference,rows,reference.lists(),nullptr);
     require(ranking_.width==rows,"a full search misses rows");
-    std::vector<uint64_t> ids(rows);
-    for (size_t row=0;row<rows;++row) ids[row]=(uint64_t(row*7919%rows)<<33)+5;
-    index_.set_ids(ids.data(),rows);
-    for (size_t row=0;row<rows;++row) alive_[ids[row]]=uint32_t(row);
-    all_=ids;
+    index_.build(data_.data(),built_rows);
+    attach(index_,built_rows);
+    std::vector<uint64_t> ids(built_rows);
+    for (size_t row=0;row<built_rows;++row) ids[row]=given_id(row);
+    index_.set_ids(ids.data(),built_rows);
+    for (size_t row=0;row<built_rows;++row) alive_[ids[row]]=uint32_t(row);
+    known_=ids;
   }
   void run() {
     check();
-    for (const size_t removals:{1,40,700}) {
-      std::vector<uint64_t> ids;
-      for (size_t i=0;i<removals;++i) ids.push_back(all_[random_()%rows]);
-      const std::set<uint64_t> distinct(ids.begin(),ids.end());
-      size_t expected=0;
-      for (uint64_t id:distinct) expected+=alive_.erase(id);
-      ids.push_back(12345);  // never an id
-      require(index_.remove(ids.data(),ids.size())==expected,"remove() counted wrongly");
+    size_t next=built_rows;
+    for (const size_t batch:{1,1,7,120,1,300,170}) {
+      const auto shared=index_;  // a copy keeps its own content
+      const size_t before=alive_.size();
+      add(next,batch);
+      next+=batch;
+      require(shared.live_size()==before && shared.size()==next-batch,"adding changed a copy of the index");
       check();
+      remove(batch);
       reload();
       check();
     }
+    require(next==rows,"not every row was added");
+    // Without ids, rows get the ones after the largest ever used, even when its row is gone.
+    const uint64_t last=*std::max_element(known_.begin(),known_.end());
+    index_.remove(last); alive_.erase(last);
+    index_.add(data_.data(),2);
+    alive_[last+1]=0; alive_[last+2]=1;
+    require(index_.contains(last+1) && index_.contains(last+2) && !index_.contains(last),"wrong automatic ids");
+    index_.remove(last+1); index_.remove(last+2); alive_.erase(last+1); alive_.erase(last+2);
+    remove(700);
+    check();
     while (alive_.size()>3) { require(index_.remove(alive_.begin()->first),"a live id was not removed"); alive_.erase(alive_.begin()); }
     check();
-    for (const auto& [id,row]:std::map<uint64_t,uint32_t>(alive_)) index_.remove(id);
+    for (const auto& entry:std::map<uint64_t,uint32_t>(alive_)) index_.remove(entry.first);
     alive_.clear();
     require(index_.live_size()==0 && index_.result_width(k)==0,"an emptied index has rows");
-    require(search(k,4,nullptr).ids.empty(),"an emptied index has results");
+    require(search(index_,k,4,nullptr).ids.empty(),"an emptied index has results");
+    // A row added to an index whose rows are all deleted is found again.
+    const uint64_t id=known_.front();
+    index_.add(data_.data(),1,&id);
+    alive_[id]=0;
+    check();
   }
 
  private:
-  TieredQIVFIndex built(const Layout& layout) {
+  static uint64_t given_id(size_t row) { return (uint64_t(row*7919%rows)<<33)+5; }
+  // Every other added row takes over the id of a deleted one, if any is left.
+  void add(size_t first,size_t count) {
+    std::vector<uint64_t> ids;
+    for (size_t row=first;row<first+count;++row) {
+      uint64_t id=given_id(row);
+      if (row%2) for (uint64_t old:known_)
+        if (!alive_.count(old) && std::find(ids.begin(),ids.end(),old)==ids.end()) { id=old; break; }
+      ids.push_back(id);
+    }
+    const auto before=index_.serialize();
+    auto taken=ids;
+    taken.back()=alive_.begin()->first;
+    rejects<std::invalid_argument>([&] { index_.add(data_.data()+first*dimensions,count,taken.data()); },"a live id was added again");
+    require(index_.serialize()==before,"a rejected add() changed the index");
+    index_.add(data_.data()+first*dimensions,count,ids.data());
+    for (size_t i=0;i<count;++i) { alive_[ids[i]]=uint32_t(first+i); known_.push_back(ids[i]); }
+  }
+  void remove(size_t count) {
+    std::vector<uint64_t> ids;
+    for (size_t i=0;i<count;++i) ids.push_back(known_[random_()%known_.size()]);
+    size_t expected=0;
+    for (uint64_t id:std::set<uint64_t>(ids.begin(),ids.end())) expected+=alive_.erase(id);
+    ids.push_back(12345);  // never an id
+    require(index_.remove(ids.data(),ids.size())==expected,"remove() counted wrongly");
+  }
+  // Unbuilt, with fixed coarse lists, so that every build of it assigns rows (and manifolds) alike.
+  TieredQIVFIndex created(const Layout& layout) {
     auto config=TieredQConfig::target_code_bits(dimensions,layout.bits);
     config.metric=layout.metric; config.manifolds=layout.manifolds; config.num_centroids=16; config.fine_tiers=false;
     const auto codec=TieredQ::train(config,data_.data(),rows,0);
     auto index=layout.external ? TieredQIVFIndex::with_external_tier(codec,layout.lists) : TieredQIVFIndex(codec,layout.lists);
-    index.build(data_.data(),rows);
-    attach(index);
+    if (layout.lists) {
+      index.train_lists(data_.data(),rows);
+      index.build_router();
+    }
     return index;
   }
-  void attach(TieredQIVFIndex& index) {
+  void attach(TieredQIVFIndex& index,size_t count) {
     if (!index.has_external_tier()) return;
+    require(index.built_rows()==count,"wrong built row count");
     index.attach_tier(index.build_tier([this](const uint32_t* ids,size_t count,float* out) {
       for (size_t i=0;i<count;++i) std::copy_n(data_.data()+size_t(ids[i])*dimensions,dimensions,out+i*dimensions);
     }));
   }
-  void reload() { index_=TieredQIVFIndex::deserialize(index_.serialize()); attach(index_); }
-  Results search(size_t wanted,size_t nprobe,const TieredQFilter* filter) const {
-    Results out{index_.result_width(wanted,filter),{},{}};
+  void reload() { index_=TieredQIVFIndex::deserialize(index_.serialize()); attach(index_,built_rows); }
+  Results search(const TieredQIVFIndex& index,size_t wanted,size_t nprobe,const TieredQFilter* filter) const {
+    Results out{index.result_width(wanted,filter),{},{}};
     out.scores.resize(queries*out.width); out.ids.resize(queries*out.width);
-    TieredQIVFSearch options; options.filter=filter; options.candidates=rows;  // rescoring every row makes ranks exact
-    index_.search_batch(probes_.data(),queries,wanted,nprobe,out.scores.data(),out.ids.data(),options);
+    TieredQIVFSearch options; options.filter=filter; options.candidates=2*rows;  // rescoring every row makes ranks exact
+    index.search_batch(probes_.data(),queries,wanted,nprobe,out.scores.data(),out.ids.data(),options);
     return out;
+  }
+  bool close(float expected,float score) const { return std::fabs(expected-score)<=tolerance_*(1+std::fabs(expected)); }
+  float score_of(size_t q,uint32_t row) const {
+    const auto begin=ranking_.ids.begin()+q*rows;
+    return ranking_.scores[size_t(std::find(begin,begin+rows,row)-ranking_.ids.begin())];
   }
   // The best allowed rows of the oracle, for a search that reads every list.
   void compare(const Results& found,const std::map<uint64_t,uint32_t>& allowed) const {
@@ -103,20 +161,22 @@ class Lifecycle {
         const auto id=id_of.find(uint32_t(ranking_.ids[q*rows+i]));
         if (id==id_of.end()) continue;
         const float score=ranking_.scores[q*rows+i],got=found.scores[q*found.width+next];
-        require(std::fabs(score-got)<=1e-5f*(1+std::fabs(score)),"wrong score");
-        require(allowed.count(found.ids[q*found.width+next]),"a deleted or disallowed id was returned");
+        require(close(score,got),"wrong score");
+        const auto hit=allowed.find(found.ids[q*found.width+next]);
+        require(hit!=allowed.end(),"a deleted or disallowed id was returned");
+        require(close(score_of(q,hit->second),got),"an id has another row's score");
         ++next;
       }
       require(next==found.width,"the oracle lacks rows");
     }
   }
   void check() const {
-    require(index_.live_size()==alive_.size() && index_.size()==rows,"wrong live size");
+    require(index_.live_size()==alive_.size(),"wrong live size");
     for (size_t i=0;i<100;++i) {
-      const uint64_t id=all_[(i*37)%rows];
+      const uint64_t id=known_[(i*37)%known_.size()];
       require(index_.contains(id)==(alive_.count(id)!=0),"contains() disagrees with the model");
     }
-    compare(search(k,index_.lists(),nullptr),alive_);
+    compare(search(index_,k,index_.lists(),nullptr),alive_);
     for (const size_t stride:{2,50,400}) {
       std::map<uint64_t,uint32_t> allowed;
       std::vector<uint64_t> ids;
@@ -125,9 +185,9 @@ class Lifecycle {
       ids.push_back(ids.front());  // duplicates count once
       const auto filter=index_.make_filter(ids.data(),ids.size());
       require(filter.size()==allowed.size(),"wrong filter size");
-      compare(search(k,index_.lists(),&filter),allowed);
+      compare(search(index_,k,index_.lists(),&filter),allowed);
       // One probed list rarely holds k allowed rows; the search still fills every slot with unique allowed ids.
-      const auto narrow=search(k,1,&filter);
+      const auto narrow=search(index_,k,1,&filter);
       for (size_t q=0;q<queries;++q) {
         const std::set<uint64_t> unique(narrow.ids.begin()+q*narrow.width,narrow.ids.begin()+(q+1)*narrow.width);
         require(unique.size()==narrow.width,"a narrow search left slots empty or repeated ids");
@@ -136,11 +196,12 @@ class Lifecycle {
     }
   }
   std::vector<float> data_,probes_;
+  float tolerance_;
   TieredQIVFIndex index_;
   std::mt19937 random_;
   Results ranking_;
   std::map<uint64_t,uint32_t> alive_;
-  std::vector<uint64_t> all_;
+  std::vector<uint64_t> known_;  // every id ever used, some repeatedly
 };
 
 void errors_test() {
@@ -167,20 +228,30 @@ void errors_test() {
   require(index.remove(known) && !index.remove(known) && !index.contains(known),"remove() is not final");
   rejects<std::invalid_argument>([&] { index.search_batch(data.data(),1,k,1,&score,&id,options); },"a stale filter was accepted");
   rejects<std::out_of_range>([&] { index.make_filter(&known,1); },"a deleted id was allowed");
+  index.add(data.data(),3);
+  std::vector<float> broken(2*dimensions,1); broken.back()=NAN;
+  const auto before=index.serialize();
+  rejects<std::runtime_error>([&] { index.add(broken.data(),2); },"a NaN row was added");
+  require(index.serialize()==before && index.contains(rows+2),"a rejected row changed the index");
+  require(TieredQIVFIndex::deserialize(before).serialize()==before,"saving a loaded index changes it");
   auto damaged=index.serialize();
   damaged.resize(damaged.size()/2);
   rejects<std::runtime_error>([&] { TieredQIVFIndex::deserialize(damaged); },"a truncated index was loaded");
   index.build(data.data(),rows);
-  require(index.contains(known) && index.live_size()==rows,"a rebuild keeps deletions");
+  require(index.contains(known) && index.live_size()==rows && index.size()==rows,"a rebuild keeps deletions or added rows");
+  TieredQIVFIndex fresh(index.codec());
+  fresh.add(data.data(),rows);
+  require(fresh.serialize()==plain,"adding to an empty index differs from building it");
 }
 } // namespace
 
 void tieredq_ivf_live_tests() {
   using enum TieredQMetric;
-  for (const Layout& layout:{Layout{2*dimensions,0,1,false,inner_product},Layout{8*dimensions,32,1,false,l2},
+  for (const Layout& layout:{Layout{2*dimensions,0,1,false,inner_product,5e-2f},Layout{3*dimensions,0,1,false,inner_product},
+                             Layout{3*dimensions,32,1,false,l2},Layout{8*dimensions,32,1,false,l2},
                              Layout{4*dimensions,32,2,false,cosine},Layout{8*dimensions,0,2,false,l2},
                              Layout{4*dimensions,32,1,true,cosine},Layout{4*dimensions,32,2,true,inner_product}})
     Lifecycle(layout).run();
   errors_test();
-  std::cout<<"PASS IVF ids, deletion and allow lists\n";
+  std::cout<<"PASS IVF adding, ids, deletion and allow lists\n";
 }

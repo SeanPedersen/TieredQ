@@ -139,6 +139,41 @@ void TieredQIndex::reserve_rows(size_t count) {
   tieredq_detail::reserve_fast_rows(*fast_,count);
   if (fine_tiers_ && !external_fine_) fine_.reserve(product(count,fine_bytes())+tieredq_detail::fine_read_slack);
 }
+void TieredQIndex::split_encoded(const uint8_t* rows,size_t count,uint8_t* prefix_rows,uint8_t* fine_rows) const {
+  if (!fine_tiers_->refitted) { fine_tiers_->split(codec_,rows,count,prefix_rows,fine_rows); return; }
+  const auto& encoder=codec_.encoder_->get([&] { return codec_.build_encoder(); });
+  const tieredq_detail::FastFine::PrefixRefit refit{codec_.levels_,codec_.sigma_,encoder.centroid_projections,
+                                                    encoder.projection_stride()};
+  fine_tiers_->split(codec_,rows,count,prefix_rows,fine_rows,0,&refit);
+}
+void TieredQIndex::own_fast_storage() {
+  if (fast_ && fast_.use_count()>1) fast_=tieredq_detail::copy_fast_storage(*fast_);
+}
+std::vector<uint8_t> TieredQIndex::store_encoded(const uint8_t* rows,size_t count,const uint32_t* places,size_t documents) {
+  if (!count) return {};
+  std::vector<uint8_t> prefix_rows,fine_rows;
+  if (fine_tiers_) {
+    prefix_rows.resize(product(count,fine_tiers_->prefix.bytes_per_vector()));
+    fine_rows.resize(product(count,fine_bytes()));
+    split_encoded(rows,count,prefix_rows.data(),fine_rows.data());
+    rows=prefix_rows.data();
+  }
+  const TieredQ& codec=scan_codec();
+  own_fast_storage();
+  if (!fast_) fast_=make_fast_storage(rows,1);  // its document is unused or overwritten below
+  if (fine_tiers_ && !external_fine_) {
+    const size_t bytes=product(documents,fine_bytes())+tieredq_detail::fine_read_slack;
+    tieredq_detail::reserve_growing(fine_,bytes,tieredq_detail::list_growth_divisor);
+    fine_.resize(std::max(fine_.size(),bytes));
+  }
+  tieredq_detail::write_fast_rows(*fast_,codec.bytes_per_vector(),codec.code_bytes(),codec.config().num_centroids,
+                                  rows,count,places,documents);
+  count_=std::max(count_,documents);
+  if (external_fine_) return fine_rows;
+  for (size_t i=0;fine_tiers_ && i<count;++i)
+    std::copy_n(fine_rows.data()+i*fine_bytes(),fine_bytes(),fine_.data()+size_t(places[i])*fine_bytes());
+  return {};
+}
 void TieredQIndex::add_encoded(const uint8_t* encoded,size_t count,const FineSink& sink) {
   if (count>UINT32_MAX-size()) bad("index exceeds uint32 document ids");
   if (fast_mode_) {
@@ -156,12 +191,7 @@ void TieredQIndex::add_encoded(const uint8_t* encoded,size_t count,const FineSin
         chunk.resize(product(count,fine_bytes()));
         dst=chunk.data();
       }
-      if (fine_tiers_->refitted) {
-        const auto& encoder=codec_.encoder_->get([&] { return codec_.build_encoder(); });
-        const tieredq_detail::FastFine::PrefixRefit refit{codec_.levels_,codec_.sigma_,encoder.centroid_projections,
-                                                          encoder.projection_stride()};
-        fine_tiers_->split(codec_,encoded,count,prefix_rows.data(),dst,0,&refit);
-      } else fine_tiers_->split(codec_,encoded,count,prefix_rows.data(),dst);
+      split_encoded(encoded,count,prefix_rows.data(),dst);
       if (sink) sink(dst,count);
       encoded=prefix_rows.data();
     }
