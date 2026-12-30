@@ -446,7 +446,9 @@ class TieredQIndex {
   static TieredQIndex make_external_fine(TieredQ, uint32_t, uint32_t = 0);
   // Fast storage of IVF lists: a split code's prefix rows get metadata fitted to the prefix (#54, +4 B/row), so
   // the scan ranks its candidates better than with the full code's pair.
-  static TieredQIndex make_list_storage(TieredQ codec);
+  // target_prefix_bits 0: the automatic split.
+  static TieredQIndex make_list_storage(TieredQ codec, uint32_t target_prefix_bits = 0, uint32_t max_prefix_width = 0);
+  void split_at(uint32_t target_prefix_bits, uint32_t max_prefix_width);
   // Moves a split index to such metadata, recomputed from the stored codes; briefly holds both storages.
   void refit_prefix();
   void configure_split_pieces(const std::vector<std::pair<uint32_t,uint8_t>>& pieces);
@@ -609,7 +611,9 @@ class TieredQIVFIndex {
   // lists 0: one list per codec centroid. Coarse indexes train their lists as TieredQCoarseTraining::automatic(lists)
   // says, and from TieredQRouterConfig::automatic_lists lists on build the router at its defaults; explicit
   // set_coarse_training(), build_router() and remove_router() override either.
-  explicit TieredQIVFIndex(TieredQ codec, uint32_t lists = 0, uint64_t seed = 0);
+  // prefix_bits > 0 scans about that many leading bits of each code and rescores candidates with the whole code, where
+  // the default splits only codes wider than the scan kernels, at an automatic width.
+  explicit TieredQIVFIndex(TieredQ codec, uint32_t lists = 0, uint64_t seed = 0, uint32_t prefix_bits = 0);
   // List count for rows vectors: the power of two nearest rows / r, or 0 (codec lists) where that is at most the
   // codec's 256 centroids. r falls log-linearly from 560 rows per list at 1M rows to 135 at 8.84M (held outside),
   // which gives the best measured counts: 2K lists on Qwen 1M x 1024 (10-15% lower p50 than 4K from recall@10 0.95 to
@@ -658,18 +662,21 @@ class TieredQIVFIndex {
   std::vector<uint32_t> list_assignment() const;
   // Fast representation (including list padding), list offsets and the Elias-Fano id lists.
   size_t storage_bytes() const;
+  // candidates: rows a split code's prefix scan passes to rescoring, at least k (0: automatic, from k, the rows and
+  // the prefix's residual). Unsplit codes score once and ignore it.
   std::vector<TieredQHit> search(const float* query, size_t k, size_t nprobe, TieredQPruning pruning = {},
-                                 TieredQRouting routing = {}) const;
+                                 TieredQRouting routing = {}, size_t candidates = 0) const;
   // Results are rows x min(k, size()) in row-major order; slots past the probed rows hold id UINT32_MAX and
   // score -inf. Queries are split across TieredQ's native thread pool; a single query scans on the calling thread.
   void search_batch(const float* queries, size_t rows, size_t k, size_t nprobe, float* scores, uint32_t* ids,
-                    TieredQPruning pruning = {}, TieredQRouting routing = {}) const;
+                    TieredQPruning pruning = {}, TieredQRouting routing = {}, size_t candidates = 0) const;
   // The same searches with the queries' codec().query_weights() prepared by the caller, which can reuse
   // them for rescoring without projecting each query again.
   std::vector<TieredQHit> search(const float* query, const TieredQQuery& weights, size_t k, size_t nprobe,
-                                 TieredQPruning pruning = {}, TieredQRouting routing = {}) const;
+                                 TieredQPruning pruning = {}, TieredQRouting routing = {}, size_t candidates = 0) const;
   void search_batch(const float* queries, const TieredQQuery* weights, size_t rows, size_t k, size_t nprobe,
-                    float* scores, uint32_t* ids, TieredQPruning pruning = {}, TieredQRouting routing = {}) const;
+                    float* scores, uint32_t* ids, TieredQPruning pruning = {}, TieredQRouting routing = {},
+                    size_t candidates = 0) const;
   // The nprobe lists a search of query would scan, nearest first (empty lists skipped), ranked as routing says.
   std::vector<uint32_t> probe_lists(const float* query, size_t nprobe, TieredQRouting routing = {}) const;
   // Stored document of every input row id (id order), to address document_rows().
@@ -719,16 +726,16 @@ class TieredQIVFIndex {
   void build_multi_manifold(const RowLoader& rows, size_t count, TieredQRowFileWriter* writer = nullptr,
                     bool full_rows = false, size_t tier_stride = 0);
   void search_rows_multi_manifold(const float* queries, size_t rows, size_t k, size_t nprobe,
-                                  float* scores, uint32_t* ids, TieredQPruning pruning, TieredQRouting routing,
+                                  float* scores, uint32_t* ids, TieredQPruning pruning, TieredQRouting routing, size_t shortlist,
                    std::vector<std::vector<ExternalCandidate>>* pass = nullptr,
                    std::vector<ExternalQueryWeights>* pass_weights = nullptr) const;
   std::vector<uint32_t> probe_lists_multi_manifold(const float* query, size_t nprobe, TieredQRouting routing) const;
   void write_multi_manifold(tieredq_detail::Writer& writer) const;
   template<class Reader> static TieredQIVFIndex read_multi_manifold(TieredQ model, Reader& reader);
   std::vector<TieredQHit> search_hits(const float* query, const TieredQQuery* weights, size_t k, size_t nprobe,
-                                      TieredQPruning pruning, TieredQRouting routing) const;
+                                      TieredQPruning pruning, TieredQRouting routing, size_t candidates) const;
   void search_rows(const float* queries, const TieredQQuery* weights, size_t rows, size_t k, size_t nprobe,
-                   float* scores, uint32_t* ids, TieredQPruning pruning, TieredQRouting routing,
+                   float* scores, uint32_t* ids, TieredQPruning pruning, TieredQRouting routing, size_t shortlist,
                    std::vector<std::vector<ExternalCandidate>>* pass = nullptr,
                    std::vector<ExternalQueryWeights>* pass_weights = nullptr) const;
   void refresh_router();

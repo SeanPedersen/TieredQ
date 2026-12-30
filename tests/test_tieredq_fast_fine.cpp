@@ -186,6 +186,52 @@ void ivf_test(const tq::TieredQ& codec,const std::vector<float>& data,const std:
   }
 }
 
+// prefix_bits sets an inline split, candidates its shortlist: a full shortlist returns the full code's top k at any
+// prefix, longer shortlists never lose agreement with it, and the split and its hits survive a reload.
+void inline_split_test(uint32_t manifolds) {
+  constexpr uint32_t bits_per_dim=8,lists=8;
+  std::mt19937 random(54);
+  const auto data=decaying_rows(rows,random,0.95),probe=decaying_rows(queries,random,0.95);
+  tq::TieredQConfig config{dimensions,bits_per_dim*dimensions,centroids};
+  config.manifolds=manifolds; config.allocation_power=1.5;
+  const auto codec=tq::TieredQ::train(config,data.data(),rows,0);
+  const auto run=[&](const tq::TieredQIVFIndex& index,size_t candidates) {
+    std::vector<float> scores(queries*k); std::vector<uint32_t> ids(queries*k);
+    index.search_batch(probe.data(),queries,k,index.lists(),scores.data(),ids.data(),{},{},candidates);
+    const auto single=index.search(probe.data(),k,index.lists(),{},{},candidates);
+    for (size_t i=0;i<k;++i)
+      require(single[i].id==ids[i] && std::fabs(single[i].score-scores[i])<=score_tolerance*(1+std::fabs(scores[i])),
+              "split IVF single and batch differ");
+    return ids;
+  };
+  std::vector<uint32_t> exact;
+  for (const uint32_t prefix_bits:{dimensions,2*dimensions}) {
+    tq::TieredQIVFIndex index(codec,lists,0,prefix_bits); index.build(data.data(),rows);
+    const auto full=run(index,rows);
+    if (exact.empty()) exact=full;
+    require(full==exact,"a full shortlist depends on the prefix");
+    size_t previous=0;
+    for (const size_t candidates:{k,4*k,16*k}) {
+      const auto ids=run(index,candidates);
+      size_t agree=0;
+      for (size_t q=0;q<queries;++q) for (size_t i=q*k;i<(q+1)*k;++i)
+        agree+=size_t(std::count(exact.begin()+q*k,exact.begin()+(q+1)*k,ids[i]));
+      require(agree>=previous,"a longer shortlist lost neighbours");
+      previous=agree;
+    }
+    require(previous>=queries*k*95/100,"split IVF shortlists miss the full code's neighbours");
+    const auto loaded=tq::TieredQIVFIndex::deserialize(index.serialize());
+    require(run(loaded,4*k)==run(index,4*k),"custom inline split changed hits on reload");
+    bool rejected=false;
+    try { (void)run(index,k-1); } catch (const std::exception&) { rejected=true; }
+    require(rejected,"fewer candidates than k accepted");
+  }
+  bool rejected=false;
+  try { tq::TieredQIVFIndex index(codec,lists,0,2*bits_per_dim*dimensions); index.build(data.data(),rows); }
+  catch (const std::exception&) { rejected=true; }
+  require(rejected,"a prefix as wide as the code was accepted");
+}
+
 // Split IVF files written before #54 shared the full code's metadata with the prefix scan. Loading refits the prefix
 // rows from the stored codes: hits whose candidates cover every row keep their scores, and the upgraded index persists.
 // tests/data files hold u64 index bytes, the index, then the old build's ids and scores for these queries.
@@ -641,6 +687,7 @@ void tieredq_fast_fine_tests() {
   explicit_prefix_test();
   refined_book_test();
   for (const char* file:{"ivf-v6-split.bin","ivf-v7-split.bin"}) legacy_split_test(file);
+  for (uint32_t manifolds:{1u,2u}) inline_split_test(manifolds);
   policy_test();
   tiny_wide_test();
   for (uint32_t bits_per_dim=tq::tieredq_detail::min_fine_prefix_bits;bits_per_dim<=tq::tieredq_detail::widest_code_bits;++bits_per_dim)

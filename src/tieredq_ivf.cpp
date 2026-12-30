@@ -73,8 +73,8 @@ std::vector<uint32_t> probe_order(const float* closeness,const std::vector<uint3
 }
 } // namespace
 
-TieredQIVFIndex::TieredQIVFIndex(TieredQ codec,uint32_t lists,uint64_t seed)
-    : documents_(TieredQIndex::make_list_storage(std::move(codec))),
+TieredQIVFIndex::TieredQIVFIndex(TieredQ codec,uint32_t lists,uint64_t seed,uint32_t prefix_bits)
+    : target_prefix_bits_(prefix_bits),documents_(TieredQIndex::make_list_storage(std::move(codec),prefix_bits)),
       coarse_lists_(lists),seed_(seed),
       input_space_coarse_(lists && documents_.codec().config().metric==TieredQMetric::l2) {
   if (lists>=TieredQRouterConfig::automatic_lists) router_config_=std::make_shared<const TieredQRouterConfig>();
@@ -466,7 +466,7 @@ void TieredQIVFIndex::scan_external_candidates(const float* queries,size_t rows,
   std::vector<TieredQQuery> single;
   if (weights && codec().manifolds()==1) single=codec().query_weights_gemm(queries,rows);
   search_rows(queries,single.empty() ? nullptr : single.data(),rows,depth,probes,
-      nullptr,nullptr,pruning,routing,&out,weights);
+      nullptr,nullptr,pruning,routing,0,&out,weights);
   for (size_t r=0;r<single.size();++r)
     (*weights)[r].by_manifold.push_back(std::move(single[r]));
 }
@@ -522,7 +522,7 @@ void TieredQIVFIndex::encode_lists(const RowLoader& rows,size_t count,TieredQRow
   std::fill(source.begin()+count,source.end(),count ? source[count-1] : 0);
   // Documents go to the fast storage a chunk at a time, so a build holds one chunk of codes besides it.
   TieredQIndex documents=external_fine_ ? TieredQIndex::make_external_fine(model,target_prefix_bits_,max_prefix_width_) :
-      TieredQIndex::make_list_storage(model);
+      TieredQIndex::make_list_storage(model,target_prefix_bits_,max_prefix_width_);
   std::vector<uint8_t> chunk_codes;
   for (size_t first=0;first<stored;first+=ivf_build_chunk) {
     const size_t n=std::min(ivf_build_chunk,stored-first);
@@ -607,21 +607,21 @@ size_t TieredQIVFIndex::storage_bytes() const {
 }
 
 std::vector<TieredQHit> TieredQIVFIndex::search(const float* query,size_t k,size_t nprobe,TieredQPruning pruning,
-                                                TieredQRouting routing) const {
-  return search_hits(query,nullptr,k,nprobe,pruning,routing);
+                                                TieredQRouting routing,size_t candidates) const {
+  return search_hits(query,nullptr,k,nprobe,pruning,routing,candidates);
 }
 
 std::vector<TieredQHit> TieredQIVFIndex::search(const float* query,const TieredQQuery& weights,size_t k,size_t nprobe,
-                                                TieredQPruning pruning,TieredQRouting routing) const {
-  return search_hits(query,&weights,k,nprobe,pruning,routing);
+                                                TieredQPruning pruning,TieredQRouting routing,size_t candidates) const {
+  return search_hits(query,&weights,k,nprobe,pruning,routing,candidates);
 }
 
 std::vector<TieredQHit> TieredQIVFIndex::search_hits(const float* query,const TieredQQuery* weights,size_t k,size_t nprobe,
-                                                     TieredQPruning pruning,TieredQRouting routing) const {
+                                                     TieredQPruning pruning,TieredQRouting routing,size_t candidates) const {
   const size_t found=std::min(k,size_);
   std::vector<float> scores(found);
   std::vector<uint32_t> ids(found);
-  search_rows(query,weights,1,k,nprobe,scores.data(),ids.data(),pruning,routing);
+  search_rows(query,weights,1,k,nprobe,scores.data(),ids.data(),pruning,routing,candidates);
   std::vector<TieredQHit> hits;
   for (size_t hit=0;hit<found && ids[hit]!=padding_id;++hit) hits.push_back({scores[hit],ids[hit]});
   return hits;
@@ -652,21 +652,22 @@ std::vector<uint32_t> TieredQIVFIndex::probe_lists(const float* query,size_t npr
 }
 
 void TieredQIVFIndex::search_batch(const float* queries,size_t rows,size_t k,size_t nprobe,
-    float* scores,uint32_t* ids,TieredQPruning pruning,TieredQRouting routing) const {
-  search_rows(queries,nullptr,rows,k,nprobe,scores,ids,pruning,routing);
+    float* scores,uint32_t* ids,TieredQPruning pruning,TieredQRouting routing,size_t candidates) const {
+  search_rows(queries,nullptr,rows,k,nprobe,scores,ids,pruning,routing,candidates);
 }
 
 void TieredQIVFIndex::search_batch(const float* queries,const TieredQQuery* weights,size_t rows,size_t k,size_t nprobe,
-    float* scores,uint32_t* ids,TieredQPruning pruning,TieredQRouting routing) const {
+    float* scores,uint32_t* ids,TieredQPruning pruning,TieredQRouting routing,size_t candidates) const {
   if (rows && !weights) bad("null query weights");
-  search_rows(queries,weights,rows,k,nprobe,scores,ids,pruning,routing);
+  search_rows(queries,weights,rows,k,nprobe,scores,ids,pruning,routing,candidates);
 }
 
 void TieredQIVFIndex::search_rows(const float* queries,const TieredQQuery* weights,size_t rows,size_t k,size_t nprobe,
-    float* scores,uint32_t* ids,TieredQPruning pruning,TieredQRouting routing,
+    float* scores,uint32_t* ids,TieredQPruning pruning,TieredQRouting routing,size_t shortlist,
     std::vector<std::vector<ExternalCandidate>>* pass,std::vector<ExternalQueryWeights>* pass_weights) const {
+  if (shortlist && shortlist<k) bad("rescoring needs at least k candidates");
   if (codec().manifolds()>1) {
-    search_rows_multi_manifold(queries,rows,k,nprobe,scores,ids,pruning,routing,pass,pass_weights);
+    search_rows_multi_manifold(queries,rows,k,nprobe,scores,ids,pruning,routing,shortlist,pass,pass_weights);
     return;
   }
   if (!(pruning.confidence>=0) || !std::isfinite(pruning.confidence)) bad("invalid pruning");
@@ -703,7 +704,8 @@ void TieredQIVFIndex::search_rows(const float* queries,const TieredQQuery* weigh
   std::vector<TieredQQuery> fine_weights;
   if (fine && !weights) fine_weights=documents_.fine_query_weights(model_queries,rows);
   const TieredQQuery* query_weights=fine && !weights ? fine_weights.data() : weights;
-  const size_t depth=fine && !pass ? documents_.fine_tiers_->candidate_depth(found,size_) : found;
+  const size_t depth=!fine || pass ? found :
+      shortlist ? std::min(shortlist,size_) : documents_.fine_tiers_->candidate_depth(found,size_);
   std::vector<std::vector<TieredQHit>> candidates(fine ? rows : 0);
   // Hits in stored documents -> the row's ids and scores in the metric's units; unfilled slots are marked.
   auto emit=[&](size_t row,const std::vector<TieredQHit>& hits) {

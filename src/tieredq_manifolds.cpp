@@ -1068,7 +1068,7 @@ void TieredQIVFIndex::build_multi_manifold(const RowLoader& rows, size_t count,
         TieredQ sub = model.manifold(m);
         auto docs = std::make_unique<TieredQIndex>(external_fine_ ?
             TieredQIndex::make_external_fine(sub,target_prefix_bits_,max_prefix_width_) :
-            TieredQIndex::make_list_storage(sub));
+            TieredQIndex::make_list_storage(sub,target_prefix_bits_,max_prefix_width_));
         const size_t stride = sub.bytes_per_vector();
 
         auto append=[&](const uint8_t* data,size_t n) {
@@ -1267,7 +1267,8 @@ std::vector<uint32_t> TieredQIVFIndex::probe_lists_multi_manifold(const float* q
 
 void TieredQIVFIndex::search_rows_multi_manifold(const float* queries, size_t rows, size_t k, size_t nprobe,
                                                  float* scores, uint32_t* ids, TieredQPruning pruning,
-                                                 TieredQRouting routing, std::vector<std::vector<ExternalCandidate>>* pass,
+                                                 TieredQRouting routing, size_t shortlist,
+                                                 std::vector<std::vector<ExternalCandidate>>* pass,
                                                  std::vector<ExternalQueryWeights>* pass_weights) const {
   if (!(pruning.confidence >= 0) || !std::isfinite(pruning.confidence)) bad("invalid pruning");
   if (routing.mode == TieredQRouting::Mode::router && !router_) bad("router search needs build_router() on a built index");
@@ -1371,7 +1372,7 @@ void TieredQIVFIndex::search_rows_multi_manifold(const float* queries, size_t ro
       size_t depth=found;
       if (any_fine && !pass && !external_fine_)
         for (const auto& docs:manifold_docs_) if (docs.fine_tiers_)
-          depth=std::max(depth,docs.fine_tiers_->candidate_depth(found,size_));
+          depth=std::max(depth,shortlist ? std::min(shortlist,size_) : docs.fine_tiers_->candidate_depth(found,size_));
       {
         ManifoldTopK top(depth);
         for (uint32_t l : selected) {
@@ -1558,10 +1559,8 @@ TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ model, Reader& read
       if (plen > reader.remaining()) bad("truncated multi-manifold fast payload");
       tieredq_detail::BoundedReader pr{reader, static_cast<size_t>(plen)};
       docs.read_fast_payload(pr, size_t(m_rows), /*allow_implicit_centroid=*/coarse_lists == 0);
-      if (docs.is_external_fine()) {
-        index.external_fine_=true;
-        index.target_prefix_bits_=docs.target_prefix_bits_;
-      }
+      if (docs.is_external_fine()) index.external_fine_=true;
+      if (docs.target_prefix_bits_) index.target_prefix_bits_=docs.target_prefix_bits_;
       if (pr.remaining()) bad("trailing multi-manifold fast payload");
     }
     docs.refit_prefix();  // files from before #54 share the full code's metadata

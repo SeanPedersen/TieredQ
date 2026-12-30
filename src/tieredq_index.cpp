@@ -287,21 +287,26 @@ void TieredQIndex::configure_split_pieces(const std::vector<std::pair<uint32_t,u
 
 TieredQIndex TieredQIndex::make_external_fine(TieredQ codec,uint32_t target,uint32_t cap) {
   TieredQIndex result(std::move(codec),TieredQIndexMode::fast);
-  const auto& model=result.codec_;
-  const auto plan=tieredq_detail::FastFine::plan_split_pieces(model.tiers_,model.levels_,model.sigma_,
-      model.config(),model.has_query_decoder(),target,cap);
-  if (plan.empty()) bad("invalid external prefix budget");
   result.external_fine_=true;
-  result.target_prefix_bits_=target;
-  result.max_prefix_width_=cap;
-  std::vector<std::pair<uint32_t,uint8_t>> pieces;
-  for (const auto& sp:plan) pieces.emplace_back(sp.dimensions,uint8_t(sp.prefix_bits));
-  result.configure_split_pieces(pieces);
+  result.split_at(target,cap);
   return result;
 }
 
-TieredQIndex TieredQIndex::make_list_storage(TieredQ codec) {
+void TieredQIndex::split_at(uint32_t target,uint32_t cap) {
+  const auto& model=codec_;
+  const auto plan=tieredq_detail::FastFine::plan_split_pieces(model.tiers_,model.levels_,model.sigma_,
+      model.config(),model.has_query_decoder(),target,cap);
+  if (plan.empty()) bad("prefix_bits must leave a prefix and a suffix of the code");
+  target_prefix_bits_=target;
+  max_prefix_width_=cap;
+  std::vector<std::pair<uint32_t,uint8_t>> pieces;
+  for (const auto& sp:plan) pieces.emplace_back(sp.dimensions,uint8_t(sp.prefix_bits));
+  configure_split_pieces(pieces);
+}
+
+TieredQIndex TieredQIndex::make_list_storage(TieredQ codec,uint32_t target,uint32_t cap) {
   TieredQIndex result(std::move(codec),TieredQIndexMode::fast);
+  if (target && result.codec_.manifolds()==1) result.split_at(target,cap);
   result.refit_prefix();
   return result;
 }
