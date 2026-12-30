@@ -1,10 +1,9 @@
 // E-means (#45): the resolved recipe (batch, initial step, epoch layout, step count, schedule) equals Faiss's
 // reference (faiss/contrib/e_means at fc1095a, values computed with its base.py), training on clustered data reaches
 // Lloyd's objective without empty clusters and is deterministic per seed, restricted batch assignment (supers) stays
-// within a few percent of exact assignment's objective, TieredQIVFFlatIndex and TieredQIVFIndex train with it, and
+// within a few percent of exact assignment's objective, TieredQIVFIndex trains with it, and
 // training through a row source equals training on the rows in RAM.
 #include "tieredq/tieredq.h"
-#include "tieredq/tieredq_ivf_flat.h"
 #include "tieredq_ivf_coarse.h"
 #include "tieredq_train_emeans.h"
 #include <cmath>
@@ -142,29 +141,12 @@ void coarse_index_test() {
   try { TieredQCoarseTraining{4,0,16,64,-1}.validate(); } catch (const std::runtime_error&) { rejected=true; }
   require(rejected,"negative e-means epochs accepted");
 }
-void index_test() {
-  const auto data=blobs(9);
-  TieredQIVFFlatConfig config; config.lists=16; config.trainer=TieredQIVFFlatTrainer::emeans; config.epochs=2;
-  config.sample_rows_per_list=128;
-  TieredQIVFFlatIndex index(dimensions,config);
-  index.build(data.data(),rows);
-  require(index.lists()==16 && index.build_stats().train_s>0,"e-means lists");
-  constexpr size_t k=5;
-  std::vector<float> scores(rows*k); std::vector<uint32_t> ids(rows*k);
-  index.knn_graph(k,16,scores.data(),ids.data());
-  for (size_t r=0;r<rows;++r) require(ids[r*k]!=r && ids[r*k]<rows,"full-probe graph over e-means lists");
-  config.epochs=0;
-  bool rejected=false;
-  try { TieredQIVFFlatIndex bad_index(dimensions,config); } catch (const std::runtime_error&) { rejected=true; }
-  require(rejected,"zero epochs accepted");
-}
 } // namespace
 
 void tieredq_emeans_tests() {
   recipe_test();
   quality_test();
   restricted_test();
-  index_test();
   coarse_index_test();
   row_source_test();
   std::cout<<"PASS e-means recipe, quality, restricted assignment, row sources and IVF lists\n";

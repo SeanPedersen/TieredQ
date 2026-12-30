@@ -57,7 +57,6 @@ uv add tieredq
 | `TieredQNestedIVFIndex` | **Lowest RAM** (1-bit prefix IVF in RAM + 4/8-bit suffix tier on NVMe SSD) | ~0.16× in RAM *(w/ SSD)* | 3–11k QPS (in-RAM tier) / 1–3 ms (NVMe) |
 | `TieredQIVFIndex` | Simple pure-IVF compressed scan (no graph overhead, optional 2-level router) | ~0.3–0.4× | 1–6k QPS |
 | `TieredQIndex` | Exhaustive flat scan / small datasets / codec-only use | Compressed rows | Exact over quantized codes |
-| `TieredQIVFFlatIndex` | Exact FP32/SQ8 IVF search and all-rows `knn_graph()` (UMAP / t-SNE) | 1× SQ8 or FP32 | Batch GEMM |
 
 ### Landmark-Nomic-768 (`760k × 768`, 8-thread i7-8550U, unit-normalized)
 
@@ -181,10 +180,6 @@ index.save("flat.tq")
 
 Key options: `mode="fast" | "full"`, `metric="ip" | "cosine" | "l2"`, `manifolds=0` (`0` = auto, `1` = single global PCA, `2..16` = explicit local manifolds), `fine_tiers=True` (enables 9–12 bit Lloyd-Max training on top PCA ranks up to `max_tier_bits=12`; wide tiers >4 bits always serve through unified per-tier `FastFine` ≤4-bit nibble scanning with exact Pass-2 candidate rescoring, while `mode="full"` scores bit-planes directly), `allocation_power=None`, `scale_search_stride=1`. With `manifolds=0`, training selects `M ∈ {1, 2, 4, 8}` by comparing held-out distortion savings against exact serving RAM overhead (gaining +1.3–6.3 pt R@10 at matched RAM on SIFT-1M and +0.2–0.9 pt on Landmark-Nomic-768 while staying at `M=1` on isotropic or high-`d`/low-`N` sets like GloVe and DBpedia). Optional ranking-trained projections can be installed via `set_query_decoder(...)` on `TieredQIndex`, `TieredQIVFIndex`, and `TieredQNestedIVFIndex` (not persisted across `save()`/`load()`; rejects fine-tier prefix models and multi-manifold models).
 
-### `TieredQIVFFlatIndex` (Exact IVF & All-Rows k-NN Graph)
-
-Exact FP32 or SQ8 (`storage="sq8"`) IVF index with a list-major GEMM engine and `knn_graph(k, nprobe=...)` for building all-rows k-NN graphs (e.g., UMAP/t-SNE).
-
 ## Rust
 
 The repository includes [Rust codec bindings](bindings/rust/README.md) for training, encoding, reconstruction, and inner-product scoring on Linux.
@@ -206,7 +201,6 @@ Link `TieredQ::TieredQ` via `find_package(TieredQ CONFIG REQUIRED)` or `FetchCon
 - `<tieredq/tieredq.h>` — `tq::TieredQ`, `tq::TieredQIndex`, `tq::TieredQIVFIndex`
 - `<tieredq/tieredq_nested.h>` — `tq::TieredQNestedIVFIndex`
 - `<tieredq/tieredq_rows.h>` — `tq::TieredQRowSource`, `tq::TieredQMemoryRows`, `tq::TieredQFileRows` (`io_uring`), `tq::TieredQSQ8Rows`
-- `<tieredq/tieredq_ivf_flat.h>` — `tq::TieredQIVFFlatIndex`
 
 ```cpp
 #include <tieredq/ivf_graph.h>
