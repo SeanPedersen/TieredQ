@@ -185,6 +185,66 @@ void prefix_quality_test() {
     require(unfitted<1.3*alone && fitted<1.2*alone,"prefix scan error over a codec of its size: "+ratios);
   }
 }
+// Percentage of the exact top 10 among the 30 best scores of a prefix of 1/4 bit per dimension, for rows and queries
+// scattered around common centers; the scale of rank j is (j + 1)^-decay. Mean over data seeds.
+double prefix_recall(uint32_t width,float decay) {
+  constexpr size_t count=8192,query_count=128,centers=256,k=10,depth=30,seeds=4;
+  size_t found=0;
+  for (uint32_t seed=1;seed<=seeds;++seed) {
+    std::mt19937 random(seed);
+    PortableNormal normal;
+    std::vector<float> scale(width),center(centers*width);
+    for (uint32_t j=0;j<width;++j) scale[j]=std::pow(float(j+1),-decay);
+    for (size_t i=0;i<center.size();++i) center[i]=normal(random)*scale[i%width];
+    const auto unit_rows=[&](size_t rows) {
+      std::vector<float> out(rows*width);
+      for (size_t i=0;i<rows;++i) {
+        float* row=out.data()+i*width;
+        const float* around=center.data()+random()%centers*width;
+        for (uint32_t j=0;j<width;++j) row[j]=around[j]+normal(random)*scale[j];
+        const float norm=std::sqrt(std::inner_product(row,row+width,row,0.0f));
+        for (uint32_t j=0;j<width;++j) row[j]/=norm;
+      }
+      return out;
+    };
+    const auto data=unit_rows(count),query_data=unit_rows(query_count);
+    tq::TieredQConfig config{width,4*width,16};
+    config.manifolds=1; config.metric=tq::TieredQMetric::cosine;
+    const auto codec=tq::TieredQ::train(config,data.data(),count);
+    const Blocks blocks(codec,width/4);
+    const auto rows=codec.encode(data.data(),count);
+    std::vector<uint8_t> scan_rows(count*blocks.scan_row_bytes()),fine_rows(count*blocks.fine_bytes()+Blocks::fine_read_slack);
+    std::vector<uint8_t> block(blocks.block_bytes(count));
+    blocks.split_rows(rows.data(),count,scan_rows.data(),fine_rows.data());
+    blocks.write_scan_rows(block.data(),count,scan_rows.data(),count);
+    Blocks::Scanner scanner(blocks);
+    std::vector<float> scores(count),exact(count);
+    const auto best=[&](const std::vector<float>& values,size_t wanted) {
+      std::vector<uint32_t> order(count);
+      std::iota(order.begin(),order.end(),0u);
+      std::partial_sort(order.begin(),order.begin()+std::ptrdiff_t(wanted),order.end(),
+                        [&](uint32_t a,uint32_t b) { return values[a]>values[b]; });
+      order.resize(wanted);
+      return order;
+    };
+    for (size_t q=0;q<query_count;++q) {
+      const float* query=query_data.data()+q*width;
+      scanner.set_query(query);
+      scanner.score(block.data(),count,count,scores.data());
+      for (size_t i=0;i<count;++i) exact[i]=std::inner_product(query,query+width,data.data()+i*width,0.0f);
+      const auto candidates=best(scores,depth);
+      for (const uint32_t row:best(exact,k)) found+=std::count(candidates.begin(),candidates.end(),row);
+    }
+  }
+  return 100.0*double(found)/double(k*query_count*seeds);
+}
+// Factors that leave out the energy beyond a short prefix lose neighbours in many dimensions (89% at 512); counting all
+// of it loses them in few (8% at 64).
+void short_prefix_recall_test() {
+  const double many=prefix_recall(512,0.5f),few=prefix_recall(64,0.7f);
+  const std::string measured=std::to_string(many)+"% at 512 dimensions, "+std::to_string(few)+"% at 64";
+  require(many>=91 && few>=40,"short prefixes lost recall: "+measured);
+}
 void l2_ignores_prefix_training_test() {
   const auto training=decaying_rows(training_rows,1);
   tq::TieredQConfig config{dimensions,4*dimensions,4};
@@ -255,5 +315,6 @@ void tieredq_list_blocks_tests() {
   }
   layout_test();
   prefix_quality_test();
+  short_prefix_recall_test();
   l2_ignores_prefix_training_test();
 }
