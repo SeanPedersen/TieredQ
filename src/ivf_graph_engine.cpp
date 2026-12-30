@@ -937,17 +937,21 @@ size_t QueryEngine::rows_in_cells() const {
   return rows;
 }
 
-void QueryEngine::widen_cells(size_t slot, const float* z) {
+bool QueryEngine::widen_cells(size_t slot, const float* z) {
   const auto& s = state_;
   const IVFGraphSearch given = params_;
-  while (rows_in_cells() < needed_ && (params_.shortlist < s.lists || params_.fine_cells < s.fines())) {
+  bool scans = true;
+  while (scans && rows_in_cells() < needed_ && (params_.shortlist < s.lists || params_.fine_cells < s.fines())) {
     params_.shortlist = uint32_t(std::min<size_t>(s.lists, 2 * size_t(params_.shortlist)));
     params_.fine_cells = uint32_t(std::min<size_t>(s.fines(), 2 * size_t(params_.fine_cells)));
+    scans = !scores_directly(scope_);
+    if (!scans) break;
     select_smallest(coarse_.data() + slot * s.lists, s.lists, params_.shortlist, coarse_sel_, select_);
     std::sort(coarse_sel_.begin(), coarse_sel_.end());
     rank_fine_cells(z);
   }
   params_ = given;
+  return scans;
 }
 
 bool QueryEngine::scores_directly(const RowScope& scope) const {
@@ -957,11 +961,15 @@ bool QueryEngine::scores_directly(const RowScope& scope) const {
                          : s.config.final_stage == IVFGraphFinal::fp16    ? 2 * s.dimensions()
                                                                           : s.dimensions();
   // What the search would score, in final-store rows. A walk needs 1 / selectivity times its unfiltered nodes; cells
-  // were widened for that already.
-  constexpr double unseen_neighbours = 0.5, random_access = 3.0;
+  // were widened for that already. Ranking a cell and scoring a sketch each read one bit plane. Costs are measured, per
+  // byte of an SQ8 row.
+  constexpr double unseen_neighbours = 0.5, random_access = 3.0, plane_cost = 2.0, decoding_cost = 16.0;
+  const double row_cost = s.config.final_stage == IVFGraphFinal::tieredq ? decoding_cost : 1.0;
   const bool walks = params_.ef > 0 && s.graph_k > 0;
   const double walked = random_access * unseen_neighbours * params_.ef * s.graph_k * (s.has_nav() ? double(nav_bytes_) / row_bytes : 1.0);
-  const double scanned = double(s.rows) * params_.fine_cells / double(s.fines()) * plane_bytes / double(row_bytes);
+  const double ranked = double(params_.shortlist) * s.fine_per_coarse;
+  const double sketched = double(s.rows) * params_.fine_cells / double(s.fines());
+  const double scanned = (ranked + sketched) * plane_cost * plane_bytes / (row_cost * double(row_bytes));
   const double selectivity = double(scope.built) / double(s.rows);
   return double(scope.built) <= (walks ? walked / selectivity : scanned) + params_.rerank;
 }
@@ -995,12 +1003,11 @@ void QueryEngine::search_rows(size_t slot, const float* query, size_t k, const R
   const size_t wanted = std::min(k, scope.built);
   out.clear();
   if (wanted && !scores_directly(scope)) {
+    scope_ = scope;
     allowed_ = scope.allowed;
-    // The selected cells hold their share of the allowed rows on average, but few when those lie far from the query.
-    constexpr double fewest_of_average = 0.5;
-    const double average = double(scope.built) * params_.fine_cells / double(s.fines());
-    needed_ = allowed_ ? std::min(scope.built, std::max({wanted, size_t(params_.rerank), size_t(fewest_of_average * average)}))
-                       : wanted;
+    // The selected cells hold this share of the allowed rows on average, but few when those lie far from the query.
+    const size_t share = size_t(double(scope.built) * params_.fine_cells / double(s.fines()));
+    needed_ = allowed_ ? std::min(scope.built, std::max({wanted, size_t(params_.rerank), share})) : wanted;
     finish(slot, query, wanted, out);
     allowed_ = nullptr;
     needed_ = 0;
@@ -1038,7 +1045,10 @@ void QueryEngine::finish(size_t slot, const float* query, size_t k, std::vector<
 
   best_.clear();
   const bool use_walk = params_.ef > 0 && s.graph_k > 0;
-  if (needed_ && !use_walk) widen_cells(slot, z);
+  if (needed_ && !use_walk && !widen_cells(slot, z)) {
+    prepare_final(slot, query);
+    return;
+  }
   const bool use_nav = (use_walk || nav_only_) && s.has_nav();
   if (use_nav) prepare_nav(z, resid_[slot]);
   if (!nav_only_) prepare_final(slot, query);

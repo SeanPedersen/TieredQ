@@ -257,7 +257,7 @@ void clipped_rows_are_counted() {
 void ivf_graph_live_tests() {
   using enum IVFGraphFinal;
   for (const Layout& layout : {Layout{64, 16, sq8, 0, 0.02, 0.9}, Layout{320, 16, sq8, 0, 0.02, 0.9},
-                               Layout{64, 0, sq8, 0, 0.02, 0.9, 0.7}, Layout{160, 16, fp16, 0, 0.002, 0.9},
+                               Layout{64, 0, sq8, 0, 0.02, 0.9}, Layout{160, 16, fp16, 0, 0.002, 0.9},
                                Layout{320, 0, fp16, 0, 0.002, 0.9, 0.7}, Layout{128, 16, tieredq, 512, 0.25, 0.7},
                                Layout{288, 16, tieredq, 288 * 2, 0.5, 0.5}, Layout{128, 0, tieredq, 512, 0.25, 0.7}})
     try {

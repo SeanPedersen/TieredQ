@@ -52,8 +52,8 @@ class QueryEngine {
   void rank_fine_cells(const float* z);
   // allowed: skips other records (null: none).
   void scan_sketches(const float* z, float resid, const uint64_t* allowed);
-  // Selects more cells until they hold needed_ allowed rows.
-  void widen_cells(size_t slot, const float* z);
+  // Selects more cells until they hold needed_ allowed rows. False: scoring every allowed row costs less than that.
+  bool widen_cells(size_t slot, const float* z);
   size_t rows_in_cells() const;
   bool scores_directly(const RowScope& scope) const;
   // Scores the allowed records of [first, last) and merges them into the best k of out.
@@ -112,6 +112,7 @@ class QueryEngine {
   std::vector<float> scores_, exact_, centered_;
   std::vector<Scored> best_, frontier_, kept_;
   const uint64_t* allowed_ = nullptr;  // of the current search_rows()
+  RowScope scope_{};
   size_t needed_ = 0;
   std::vector<uint64_t> seen_;
   std::vector<uint32_t> touched_words_;
