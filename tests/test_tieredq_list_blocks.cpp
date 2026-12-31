@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -287,6 +288,27 @@ template<class Call> void rejects(Call call,const char* message) {
   try { call(); } catch (const std::exception&) { return; }
   require(false,message);
 }
+
+// Blocks written with a trained model must be readable with the model loaded again. Evenly spread variance gives 4-bit
+// tiers, which the kernels scan whole; fine_tiers, which models do not save, must not split them.
+void saved_model_layout_test() {
+  constexpr uint32_t wide_dimensions=256;
+  std::mt19937 random(5);
+  std::normal_distribution<float> normal;
+  std::vector<float> data(training_rows*wide_dimensions);
+  for (float& value:data) value=normal(random);
+  tq::TieredQConfig config{wide_dimensions,wide_dimensions*4,4};
+  config.fine_tiers=false;
+  const auto trained=tq::TieredQ::train(config,data.data(),training_rows);
+  for (const auto& tier:trained.tiers()) require(tier.bits<=4,"expected tiers the kernels scan whole");
+  const auto path=std::filesystem::temp_directory_path()/("tieredq-list-blocks-"+std::to_string(getpid()));
+  trained.save(path.string());
+  const auto loaded=tq::TieredQ::load(path.string());
+  std::filesystem::remove(path);
+  const Blocks before(trained),after(loaded);
+  require(!before.fine_bytes() && !after.fine_bytes(),"split a code the kernels scan whole");
+  require(before.block_bytes(256)==after.block_bytes(256),"saving the model changed the block layout");
+}
 } // namespace
 
 void tieredq_list_blocks_tests() {
@@ -314,6 +336,7 @@ void tieredq_list_blocks_tests() {
     rejects([&] { Blocks::Scanner(blocks).score(nullptr,16,1,nullptr); },"scanned without a query");
   }
   layout_test();
+  saved_model_layout_test();
   prefix_quality_test();
   short_prefix_recall_test();
   l2_ignores_prefix_training_test();
