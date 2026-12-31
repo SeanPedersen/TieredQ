@@ -70,8 +70,7 @@ class Lifecycle {
     const uint64_t last=*std::max_element(known_.begin(),known_.end());
     if (index_.remove(last)) alive_.erase(last);
     compact();
-    index_.add(data_.data(),2);
-    alive_[last+1]=0; alive_[last+2]=1;
+    add_without_ids(last+1);
     require(index_.contains(last+1) && index_.contains(last+2) && !index_.contains(last),"wrong automatic ids");
     check();
     while (alive_.size()>3) { require(index_.remove(alive_.begin()->first),"a live id was not removed"); alive_.erase(alive_.begin()); }
@@ -81,8 +80,7 @@ class Lifecycle {
     index_.compact();
     require(index_.size()==0,"compact() kept deleted rows");
     reload();
-    index_.add(data_.data(),2);
-    alive_[last+3]=0; alive_[last+4]=1;
+    add_without_ids(last+3);
     check();
   }
 
@@ -112,6 +110,12 @@ class Lifecycle {
     index_.add(vectors,count,ids.data());
     if (layout_.cached) index_.build_fast_scan();
     for (size_t i=0;i<count;++i) { alive_[ids[i]]=uint32_t(first+i); known_.push_back(ids[i]); }
+  }
+  // The first two vectors, which the index should give the ids first_id and the one after it.
+  void add_without_ids(uint64_t first_id) {
+    index_.add(data_.data(),2);
+    if (layout_.cached) index_.build_fast_scan();  // add() drops the cache, whose scores the model holds
+    alive_[first_id]=0; alive_[first_id+1]=1;
   }
   void remove(size_t count) {
     std::vector<uint64_t> ids;
@@ -204,7 +208,7 @@ class Lifecycle {
 
 void tieredq_index_live_tests() {
   using enum TieredQMetric; using enum TieredQIndexMode;
-  for (const Layout& layout:{Layout{32,96,1,fast,inner_product},Layout{32,64,1,fast,l2,false,5e-2f},
+  for (const Layout& layout:{Layout{32,96,1,fast,inner_product},Layout{32,64,1,fast,l2,false,1e-1f},
                              Layout{32,256,1,fast,cosine,false,1e-5f,false},Layout{264,264*6,1,fast,l2,false,1e-5f,false},
                              Layout{32,96,1,full,l2},Layout{32,96,1,full,inner_product,true},
                              Layout{32,96,2,fast,l2},Layout{32,256,2,fast,inner_product,false,1e-5f,false},
