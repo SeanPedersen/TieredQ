@@ -75,7 +75,9 @@ inline void scan_range_lookup_avx2_cid(const FastScanCache& cache,const FastScan
     __m256 dots[fast_lookup_avx2_vectors];
     for (auto& dot:dots) dot=_mm256_setzero_ps();
     const uint8_t* base=lookup_codes_avx2(lookup,doc);
-    lookup_sections_avx2(lookup,q,base,0,prefix,dots);
+    const size_t block_stride=lookup.stride(doc/lookup_block_docs);
+    if (block_stride==lookup_block_docs) lookup_sections_avx2(lookup,q,base,0,prefix,dots);
+    else lookup_sections_avx2(lookup,q,base,0,prefix,dots,block_stride);
     bool live=false;
     for (size_t v=0;v<fast_lookup_avx2_vectors && !live && doc+v*fast_scan_avx2_lanes<end;++v) {
       const size_t at=doc+v*fast_scan_avx2_lanes;
@@ -85,7 +87,8 @@ inline void scan_range_lookup_avx2_cid(const FastScanCache& cache,const FastScan
       std::fill(scores+(doc-first),scores+(std::min(end,doc+fast_lookup_avx2_docs)-first),-std::numeric_limits<float>::infinity());
       continue;
     }
-    lookup_sections_avx2(lookup,q,base,prefix,sections,dots);
+    if (block_stride==lookup_block_docs) lookup_sections_avx2(lookup,q,base,prefix,sections,dots);
+    else lookup_sections_avx2(lookup,q,base,prefix,sections,dots,block_stride);
     lookup_chunk_epilogue_avx2(cache,q,doc,first,end,dots,scores,fixed_cid,compact_ptr);
   }
 }

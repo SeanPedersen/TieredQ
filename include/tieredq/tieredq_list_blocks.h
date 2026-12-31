@@ -7,6 +7,9 @@
 //   keeps beside the block or anywhere else, e.g. on disk. Rescoring reads both and scores the whole code.
 // - Block layout (version layout_version, little-endian, the same on every CPU):
 //     factor u16[capacity] | correction u16[capacity] | centroid u8[capacity] | padding to `alignment` | codes | slack
+//   With compact_meta (version compact_layout_version):
+//     f_lo, f_step, c_lo, c_step f32[4] | factor_q u8[capacity] | correction_q u8[capacity] | centroid u8[capacity] |
+//     padding to `alignment` | codes | slack
 //   Codes come in runs of 256 slots, the last one shortened to the slots left; within a run, byte p of every slot's
 //   code is contiguous, and each byte holds two 4-bit lookup codes.
 // - Scores follow TieredQ::map_scores: larger is better, negative squared distances for L2.
@@ -16,21 +19,27 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
+#include <vector>
 
 namespace tq {
 class TieredQListBlocks {
  public:
   static constexpr uint32_t layout_version = 2;
+  static constexpr uint32_t compact_layout_version = 3;
   static constexpr size_t alignment = 64;             // of block starts, for speed; any even address works
   static constexpr size_t capacity_granularity = 16;  // capacities are multiples of this
   static constexpr size_t fine_read_slack = 8;        // readable bytes needed past the last fine row
 
   // A codec of one manifold (pass TieredQ::manifold(m) of others). prefix_bits: about how many leading bits of each code
   // to scan, fewer than the code has; 0 splits only codes wider than the kernels, at an automatic width. Train the codec
-  // with the same TieredQConfig::prefix_bits for the best scan scores.
-  explicit TieredQListBlocks(const TieredQ& codec, uint32_t prefix_bits = 0);
+  // with the same TieredQConfig::prefix_bits for the best scan scores. compact_meta quantizes per-block factor and
+  // correction metadata to 8+8 bits (16-byte header + 3 B/row instead of 5 B/row).
+  explicit TieredQListBlocks(const TieredQ& codec, uint32_t prefix_bits = 0, bool compact_meta = false);
 
   const TieredQ& codec() const { return codec_; }
+  bool compact_meta() const { return compact_meta_; }
+  uint32_t block_layout_version() const { return compact_meta_ ? compact_layout_version : layout_version; }
   static constexpr size_t round_capacity(size_t rows) {
     return (rows + capacity_granularity - 1) / capacity_granularity * capacity_granularity;
   }
@@ -54,8 +63,23 @@ class TieredQListBlocks {
   void write_scan_row(uint8_t* block, size_t capacity, size_t slot, const uint8_t* scan_row) const;
   void read_scan_rows(const uint8_t* block, size_t capacity, const uint32_t* slots, size_t count,
                       uint8_t* scan_rows) const;
+  // A single slot inside one caller-owned block, for batched multi-block decoding.
+  struct BlockSlot {
+    const uint8_t* block;
+    size_t capacity;
+    uint32_t slot;
+  };
+  void read_scan_rows(const BlockSlot* refs, size_t count, uint8_t* scan_rows) const;
   // Approximate input vectors (count x config().dimensions floats) from scan rows alone, as TieredQ::decode().
   void decode_scan_rows(const uint8_t* scan_rows, size_t count, float* rows) const;
+
+  // Pre-projected query reusable across Scanners (e.g. parallel leaf scans of one query, or batched GEMM queries).
+  struct Query {
+    TieredQQuery weights;
+    std::pair<double, double> score_map{1.0, 0.0};
+  };
+  Query prepare_query(const float* query) const;
+  std::vector<Query> prepare_queries(const float* queries, size_t count) const;
 
   // One query's tables, reusable across queries and blocks of the TieredQListBlocks that made it, which must outlive it.
   class Scanner {
@@ -65,8 +89,13 @@ class TieredQListBlocks {
     Scanner(Scanner&&) noexcept;
     Scanner& operator=(Scanner&&) noexcept;
     void set_query(const float* query);  // codec().config().dimensions floats
+    void set_query(const Query& query);  // skips re-projecting the query
     // Scores slots [0, live): final scores, or prefix scores if codes split.
     void score(const uint8_t* block, size_t capacity, size_t live, float* scores);
+    // Range-checkpoint pruned scan: chunks that cannot reach `threshold` score -inf; survivors equal score().
+    // Falls back to score() when threshold is -inf or the model/CPU has no pruned kernel.
+    void score_pruned(const uint8_t* block, size_t capacity, size_t live, float threshold, float* scores,
+                      TieredQPruning pruning = {});
     // Whole-code scores of slots[0..count) of the block last passed to score(), written to scores[slot].
     void rescore(const uint8_t* fine, const uint32_t* slots, size_t count, float* scores);
     // The same for rows given apart from any block: count scan rows and a pointer to each one's fine row. The last scan
@@ -80,6 +109,7 @@ class TieredQListBlocks {
  private:
   const TieredQ& scan_codec() const;
   TieredQ codec_;
+  bool compact_meta_ = false;
   std::shared_ptr<const tieredq_detail::FastFine> fine_;          // null if codes do not split
   std::shared_ptr<const tieredq_detail::FastScanCache> geometry_;  // the scan layout, without rows
   std::shared_ptr<const tieredq_detail::FastRowReader> reader_;

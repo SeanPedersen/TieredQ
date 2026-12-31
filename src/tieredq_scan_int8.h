@@ -22,19 +22,20 @@ struct FastScanCache {
   // Per-document scale and correction as binary16 bits (legacy / ListBlocks) or compact per-centroid
   // 8+8 metadata: y = f_lo[cid] + f_step[cid] * factor_q, factor = y * y; correction = c_lo[cid] + c_step[cid] * correction_q.
   bool compact_meta = false;
+  bool uniform_compact_meta = false;  // single block-wide [lo, step] range at index 0 (TieredQListBlocks)
   BlockArray<uint16_t> factor, correction;
   BlockArray<uint8_t> factor_q, correction_q;
   std::vector<float> f_lo, f_step, c_lo, c_step;
   std::vector<uint8_t> cal_seen;
   float factor_at(size_t doc, int fixed_cid = -1) const {
     if (!compact_meta) return half_decode(factor[doc]);
-    const size_t cid = fixed_cid >= 0 ? size_t(fixed_cid) : size_t(centroid[doc]);
+    const size_t cid = uniform_compact_meta ? 0 : (fixed_cid >= 0 ? size_t(fixed_cid) : size_t(centroid[doc]));
     const float y = f_lo[cid] + f_step[cid] * float(factor_q[doc]);
     return y * y;
   }
   float correction_at(size_t doc, int fixed_cid = -1) const {
     if (!compact_meta) return half_decode(correction[doc]);
-    const size_t cid = fixed_cid >= 0 ? size_t(fixed_cid) : size_t(centroid[doc]);
+    const size_t cid = uniform_compact_meta ? 0 : (fixed_cid >= 0 ? size_t(fixed_cid) : size_t(centroid[doc]));
     return c_lo[cid] + c_step[cid] * float(correction_q[doc]);
   }
   BlockArray<uint8_t> centroid;
@@ -60,21 +61,23 @@ constexpr float compact_meta_levels = 255.0f;
 
 inline void build_compact_centroid_meta(const FastScanCache& cache, const std::vector<float>& centers,
     const std::vector<float>& corrections, CompactCentroidMeta* out) {
-  const size_t k = cache.f_lo.size();
+  const size_t k = centers.size();
   for (size_t c = 0; c < k; ++c) {
-    out[c] = {centers[c] + corrections[c] * cache.c_lo[c],
-              corrections[c] * cache.c_step[c],
-              cache.f_lo[c],
-              cache.f_step[c]};
+    const size_t m = cache.uniform_compact_meta ? 0 : c;
+    out[c] = {centers[c] + corrections[c] * cache.c_lo[m],
+              corrections[c] * cache.c_step[m],
+              cache.f_lo[m],
+              cache.f_step[m]};
   }
 }
 
 inline CompactCentroidMeta single_compact_centroid_meta(const FastScanCache& cache, const std::vector<float>& centers,
     const std::vector<float>& corrections, size_t cid) {
-  return {centers[cid] + corrections[cid] * cache.c_lo[cid],
-          corrections[cid] * cache.c_step[cid],
-          cache.f_lo[cid],
-          cache.f_step[cid]};
+  const size_t m = cache.uniform_compact_meta ? 0 : cid;
+  return {centers[cid] + corrections[cid] * cache.c_lo[m],
+          corrections[cid] * cache.c_step[m],
+          cache.f_lo[m],
+          cache.f_step[m]};
 }
 
 inline uint8_t quantize_u8_affine(float value, float lo, float inv_step) {

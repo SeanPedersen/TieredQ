@@ -309,6 +309,87 @@ void saved_model_layout_test() {
   require(!before.fine_bytes() && !after.fine_bytes(),"split a code the kernels scan whole");
   require(before.block_bytes(256)==after.block_bytes(256),"saving the model changed the block layout");
 }
+// Compact metadata, range-checkpoint pruning on whole and tail blocks, shared/batched queries, and multi-block decode.
+void extended_list_blocks_test() {
+  constexpr uint32_t wide=256;
+  std::mt19937 random(13);
+  PortableNormal normal;
+  std::vector<float> data(training_rows*wide);
+  for (size_t i=0;i<training_rows;++i) for (uint32_t j=0;j<wide;++j)
+    data[i*wide+j]=float(normal(random)*std::pow(0.98,j));
+  tq::TieredQConfig config{wide,wide*6,16};
+  config.metric=tq::TieredQMetric::cosine; config.max_tier_bits=12; config.prefix_bits=wide;
+  const auto codec=tq::TieredQ::train(config,data.data(),training_rows,7);
+  const auto query_data=std::vector<float>(data.begin(),data.begin()+8*wide);
+
+  for (const bool compact:{false,true}) {
+    const Blocks blocks(codec,wide,compact);
+    require(blocks.compact_meta()==compact,"compact_meta flag");
+    require(blocks.block_layout_version()==(compact ? Blocks::compact_layout_version : Blocks::layout_version),"layout version");
+    if (compact) require(blocks.block_bytes(256)<Blocks(codec,wide,false).block_bytes(256),"compact block smaller");
+
+    // Multi-block decode (3 blocks of varying capacities) + pruned vs unpruned exactness on whole & tail blocks.
+    const std::array<std::pair<size_t,size_t>,3> shapes{{{80,67},{256,256},{288,271}}};
+    std::vector<std::vector<uint8_t>> raw_blocks(3),scan_sets(3),fine_sets(3);
+    const size_t scan_stride=blocks.scan_row_bytes(),fine_stride=blocks.fine_bytes();
+    size_t off=0;
+    for (size_t b=0;b<3;++b) {
+      const auto [cap,live]=shapes[b];
+      const auto rows=codec.encode(data.data()+off*wide,live);
+      off+=live;
+      scan_sets[b].resize(live*scan_stride+Blocks::fine_read_slack);
+      fine_sets[b].resize(live*fine_stride+Blocks::fine_read_slack);
+      raw_blocks[b].resize(blocks.block_bytes(cap));
+      blocks.split_rows(rows.data(),live,scan_sets[b].data(),fine_sets[b].data());
+      blocks.write_scan_rows(raw_blocks[b].data(),cap,scan_sets[b].data(),live);
+    }
+
+    // Multi-block batched read_scan_rows matches single-block reads (and exact scan_rows for fp16).
+    std::vector<Blocks::BlockSlot> refs;
+    std::vector<uint8_t> expected_batch;
+    for (size_t b=0;b<3;++b) {
+      const auto [cap,live]=shapes[b];
+      for (uint32_t s=0;s<live;s+=19) {
+        refs.push_back({raw_blocks[b].data(),cap,s});
+        std::vector<uint8_t> one(scan_stride);
+        blocks.read_scan_rows(raw_blocks[b].data(),cap,&s,1,one.data());
+        expected_batch.insert(expected_batch.end(),one.begin(),one.end());
+      }
+    }
+    std::vector<uint8_t> got_batch(refs.size()*scan_stride);
+    blocks.read_scan_rows(refs.data(),refs.size(),got_batch.data());
+    require(got_batch==expected_batch,"batched multi-block read_scan_rows mismatch");
+
+    // Batched prepare_queries matches per-query set_query, and exact pruning preserves every surviving score bit-for-bit.
+    const auto prepared=blocks.prepare_queries(query_data.data(),8);
+    Blocks::Scanner s_ref(blocks),s_shared(blocks);
+    for (size_t q=0;q<8;++q) {
+      const float* qv=query_data.data()+q*wide;
+      s_ref.set_query(qv);
+      s_shared.set_query(prepared[q]);
+      for (size_t b=0;b<3;++b) {
+        const auto [cap,live]=shapes[b];
+        const GuardedBytes mapped(raw_blocks[b]);
+        std::vector<float> ref_scores(live),shared_scores(live),pruned_scores(live);
+        s_ref.score(mapped.data(),cap,live,ref_scores.data());
+        s_shared.score(mapped.data(),cap,live,shared_scores.data());
+        for (size_t i=0;i<live;++i)
+          require(std::fabs(ref_scores[i]-shared_scores[i])<=1e-4f,"prepare_queries mismatch");
+        std::vector<float> sorted=shared_scores;
+        std::sort(sorted.begin(),sorted.end(),std::greater<float>());
+        const float threshold=sorted[std::min<size_t>(5,live-1)];
+        s_shared.score_pruned(mapped.data(),cap,live,threshold,pruned_scores.data(),{});
+        for (size_t i=0;i<live;++i) {
+          if (shared_scores[i]>=threshold)
+            require(pruned_scores[i]==shared_scores[i],"exact pruning dropped or altered survivor");
+          else
+            require(pruned_scores[i]==shared_scores[i] || pruned_scores[i]==-std::numeric_limits<float>::infinity(),
+                    "exact pruning wrote unexpected score");
+        }
+      }
+    }
+  }
+}
 } // namespace
 
 void tieredq_list_blocks_tests() {
@@ -340,4 +421,5 @@ void tieredq_list_blocks_tests() {
   prefix_quality_test();
   short_prefix_recall_test();
   l2_ignores_prefix_training_test();
+  extended_list_blocks_test();
 }

@@ -18,16 +18,24 @@ inline bool lookup_vector_survives(const FastScanCache& c,const FastScanLookupQu
       const auto m=single_compact_centroid_meta(c,q.centroid_scores,q.correction_weights,size_t(fixed_cid));
       centers=_mm512_set1_ps(m.cen); corr_weight=_mm512_set1_ps(m.cw);
       flo=_mm512_set1_ps(m.f_lo); fstep=_mm512_set1_ps(m.f_step);
+    } else if (c.uniform_compact_meta) {
+      const uint8_t* cids=c.centroid.data()+doc;
+      const auto cen0=scalar_gather16_u8_avx512(q.centroid_scores.data(),cids);
+      const auto cw0=scalar_gather16_u8_avx512(q.correction_weights.data(),cids);
+      centers=_mm512_add_ps(cen0,_mm512_mul_ps(cw0,_mm512_set1_ps(c.c_lo[0])));
+      corr_weight=_mm512_mul_ps(cw0,_mm512_set1_ps(c.c_step[0]));
+      flo=_mm512_set1_ps(c.f_lo[0]);
+      fstep=_mm512_set1_ps(c.f_step[0]);
     } else {
-      const auto cid=_mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c.centroid.data()+doc)));
-      const auto cen0=_mm512_i32gather_ps(cid,q.centroid_scores.data(),sizeof(float));
-      const auto cw0=_mm512_i32gather_ps(cid,q.correction_weights.data(),sizeof(float));
-      const auto clo=_mm512_i32gather_ps(cid,c.c_lo.data(),sizeof(float));
-      const auto cstep=_mm512_i32gather_ps(cid,c.c_step.data(),sizeof(float));
+      const uint8_t* cids=c.centroid.data()+doc;
+      const auto cen0=scalar_gather16_u8_avx512(q.centroid_scores.data(),cids);
+      const auto cw0=scalar_gather16_u8_avx512(q.correction_weights.data(),cids);
+      const auto clo=scalar_gather16_u8_avx512(c.c_lo.data(),cids);
+      const auto cstep=scalar_gather16_u8_avx512(c.c_step.data(),cids);
       centers=_mm512_add_ps(cen0,_mm512_mul_ps(cw0,clo));
       corr_weight=_mm512_mul_ps(cw0,cstep);
-      flo=_mm512_i32gather_ps(cid,c.f_lo.data(),sizeof(float));
-      fstep=_mm512_i32gather_ps(cid,c.f_step.data(),sizeof(float));
+      flo=scalar_gather16_u8_avx512(c.f_lo.data(),cids);
+      fstep=scalar_gather16_u8_avx512(c.f_step.data(),cids);
     }
     const auto fq=_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c.factor_q.data()+doc))));
     correction=_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c.correction_q.data()+doc))));
@@ -38,9 +46,9 @@ inline bool lookup_vector_survives(const FastScanCache& c,const FastScanLookupQu
       centers=_mm512_set1_ps(q.centroid_scores[size_t(fixed_cid)]);
       corr_weight=_mm512_set1_ps(q.correction_weights[size_t(fixed_cid)]);
     } else {
-      const auto cid=_mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c.centroid.data()+doc)));
-      centers=_mm512_i32gather_ps(cid,q.centroid_scores.data(),sizeof(float));
-      corr_weight=_mm512_i32gather_ps(cid,q.correction_weights.data(),sizeof(float));
+      const uint8_t* cids=c.centroid.data()+doc;
+      centers=scalar_gather16_u8_avx512(q.centroid_scores.data(),cids);
+      corr_weight=scalar_gather16_u8_avx512(q.correction_weights.data(),cids);
     }
     correction=_mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c.correction.data()+doc)));
     factor=_mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c.factor.data()+doc)));
@@ -69,9 +77,11 @@ inline void scan_range_lookup_chunks_avx512(const FastScanCache& c,const FastSca
   const auto& lookup=*c.lookup;
   const auto* base=lookup.codes.data()+block*lookup.pairs()*lookup_block_docs;
   const size_t prefix=checkpoint.bounds.prefix_sections,sections=lookup.section_ends.size();
+  const size_t stride=lookup.stride(block);
   __m512 dots[Chunks][4];
   for(size_t chunk=0;chunk<Chunks;++chunk)for(auto& dot:dots[chunk])dot=_mm512_setzero_ps();
-  lookup_sections_avx512<Chunks>(lookup,q,base,first_chunk,0,prefix,dots);
+  if (stride==lookup_block_docs) lookup_sections_avx512<Chunks>(lookup,q,base,first_chunk,0,prefix,dots);
+  else lookup_sections_avx512<Chunks>(lookup,q,base,first_chunk,0,prefix,dots,stride);
   auto document=[&](size_t chunk,size_t t) { return block*lookup_block_docs+(first_chunk+chunk)*lookup_chunk_docs+t*lookup_vector_docs; };
   auto in_range=[&](size_t doc) { return doc>=first && doc<first+count; };
   bool live[Chunks]; size_t survivors=0;
@@ -83,10 +93,14 @@ inline void scan_range_lookup_chunks_avx512(const FastScanCache& c,const FastSca
     }
     survivors+=live[chunk];
   }
-  if(survivors==Chunks)lookup_sections_avx512<Chunks>(lookup,q,base,first_chunk,prefix,sections,dots);
+  if(survivors==Chunks){
+    if (stride==lookup_block_docs) lookup_sections_avx512<Chunks>(lookup,q,base,first_chunk,prefix,sections,dots);
+    else lookup_sections_avx512<Chunks>(lookup,q,base,first_chunk,prefix,sections,dots,stride);
+  }
   else for(size_t chunk=0;chunk<Chunks;++chunk)if(live[chunk]){
     __m512 single[1][4]={{dots[chunk][0],dots[chunk][1],dots[chunk][2],dots[chunk][3]}};
-    lookup_sections_avx512<1>(lookup,q,base,first_chunk+chunk,prefix,sections,single);
+    if (stride==lookup_block_docs) lookup_sections_avx512<1>(lookup,q,base,first_chunk+chunk,prefix,sections,single);
+    else lookup_sections_avx512<1>(lookup,q,base,first_chunk+chunk,prefix,sections,single,stride);
     for(size_t t=0;t<4;++t)dots[chunk][t]=single[0][t];
   }
   const auto rejected=_mm512_set1_ps(-std::numeric_limits<float>::infinity());

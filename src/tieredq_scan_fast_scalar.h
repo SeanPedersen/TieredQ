@@ -33,9 +33,10 @@ inline void scan_fast_scalar_tile(const FastScanCache& cache,const FastScanScala
     const auto& corrections=q.lookup.correction_weights;
     float score;
     if (cache.compact_meta) {
-      const float cen=centers[cid]+corrections[cid]*cache.c_lo[cid];
-      const float cw=corrections[cid]*cache.c_step[cid];
-      const float y=cache.f_lo[cid]+cache.f_step[cid]*float(cache.factor_q[doc]);
+      const size_t mid=cache.uniform_compact_meta ? 0 : cid;
+      const float cen=centers[cid]+corrections[cid]*cache.c_lo[mid];
+      const float cw=corrections[cid]*cache.c_step[mid];
+      const float y=cache.f_lo[mid]+cache.f_step[mid]*float(cache.factor_q[doc]);
       const float factor=y*y;
       score=cen+cw*float(cache.correction_q[doc]);
       score+=factor*dot;

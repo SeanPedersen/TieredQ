@@ -47,9 +47,11 @@ inline void scan_range_lookup_vectors_neon(const FastScanCache& cache,const Fast
     size_t doc,size_t end,float* out,const LookupRangeCheckpoint& checkpoint,int fixed_cid=-1) {
   const auto& lookup=*cache.lookup;
   const size_t prefix=checkpoint.bounds.prefix_sections,sections=lookup.section_ends.size();
+  const size_t stride=lookup.stride(doc/lookup_block_docs);
   float32x4_t dots[Vectors][lookup_neon_quarters];
   for (auto& vector:dots) for (auto& dot:vector) dot=vdupq_n_f32(0);
-  lookup_sections_neon<Vectors>(lookup,q,base,0,prefix,dots);
+  if (stride==lookup_block_docs) lookup_sections_neon<Vectors>(lookup,q,base,0,prefix,dots);
+  else lookup_sections_neon<Vectors>(lookup,q,base,0,prefix,dots,stride);
   auto valid=[&](size_t v) { return std::min(lookup_vector_docs,end-(doc+v*lookup_vector_docs)); };
   bool live[Vectors];
   size_t survivors=0;
@@ -58,11 +60,14 @@ inline void scan_range_lookup_vectors_neon(const FastScanCache& cache,const Fast
     survivors+=live[v];
   }
   // All survivors finish their suffix together; otherwise each survivor finishes alone.
-  if (survivors==Vectors) lookup_sections_neon<Vectors>(lookup,q,base,prefix,sections,dots);
-  else for (size_t v=0;v<Vectors;++v) if (live[v]) {
+  if (survivors==Vectors) {
+    if (stride==lookup_block_docs) lookup_sections_neon<Vectors>(lookup,q,base,prefix,sections,dots);
+    else lookup_sections_neon<Vectors>(lookup,q,base,prefix,sections,dots,stride);
+  } else for (size_t v=0;v<Vectors;++v) if (live[v]) {
     float32x4_t single[1][lookup_neon_quarters];
     std::copy_n(dots[v],lookup_neon_quarters,single[0]);
-    lookup_sections_neon<1>(lookup,q,base+v*lookup_vector_docs,prefix,sections,single);
+    if (stride==lookup_block_docs) lookup_sections_neon<1>(lookup,q,base+v*lookup_vector_docs,prefix,sections,single);
+    else lookup_sections_neon<1>(lookup,q,base+v*lookup_vector_docs,prefix,sections,single,stride);
     std::copy_n(single[0],lookup_neon_quarters,dots[v]);
   }
   for (size_t v=0;v<Vectors;++v) {

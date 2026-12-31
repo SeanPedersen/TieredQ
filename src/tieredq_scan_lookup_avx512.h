@@ -93,6 +93,18 @@ inline void lookup_epilogue_preloaded(const FastScanCache& c, const FastScanLook
       const auto m = single_compact_centroid_meta(c, q.centroid_scores, q.correction_weights, cid_val);
       cen = _mm512_set1_ps(m.cen); cw = _mm512_set1_ps(m.cw);
       flo = _mm512_set1_ps(m.f_lo); fstep = _mm512_set1_ps(m.f_step);
+    } else if (c.uniform_compact_meta) {
+      __m512 cen0, cw0;
+      if (ct) fetch_centroid_pair_avx512(*ct, c.centroid.data() + first, cen0, cw0);
+      else {
+        const uint8_t* cids = c.centroid.data() + first;
+        cen0 = scalar_gather16_u8_avx512(q.centroid_scores.data(), cids);
+        cw0 = scalar_gather16_u8_avx512(q.correction_weights.data(), cids);
+      }
+      cen = _mm512_add_ps(cen0, _mm512_mul_ps(cw0, _mm512_set1_ps(c.c_lo[0])));
+      cw = _mm512_mul_ps(cw0, _mm512_set1_ps(c.c_step[0]));
+      flo = _mm512_set1_ps(c.f_lo[0]);
+      fstep = _mm512_set1_ps(c.f_step[0]);
     } else {
       const uint8_t* cids = c.centroid.data() + first;
       const __m512 cen0 = scalar_gather16_u8_avx512(q.centroid_scores.data(), cids);
@@ -198,7 +210,7 @@ inline void scan_lookup_chunks_avx512(const FastScanCache& c, const FastScanLook
   if (stride==lookup_block_docs) lookup_chunks_avx512<Chunks>(lookup,q,base,first_chunk,dots);
   else lookup_chunks_avx512<Chunks>(lookup,q,base,first_chunk,dots,stride);
   // Preload centroid tables only after the shuffle loop finishes so they add zero register pressure inside it.
-  const bool use_ct = !c.compact_meta && fixed_cid < 0;
+  const bool use_ct = (!c.compact_meta || c.uniform_compact_meta) && fixed_cid < 0;
   const LookupCentroidTableAVX512 ct = use_ct ? make_lookup_centroid_table_avx512(q) : LookupCentroidTableAVX512{};
   const LookupCentroidTableAVX512* ct_ptr = use_ct ? &ct : nullptr;
   for(size_t chunk=0;chunk<Chunks;++chunk)for(size_t t=0;t<4;++t){
@@ -279,7 +291,7 @@ inline void scan_lookup_chunks_avx512_2q(const FastScanCache& c, const FastScanL
   const size_t stride=lookup.stride(block);
   if (stride==lookup_block_docs) lookup_chunks_avx512_2q<Chunks>(lookup,q0,q1,base,first_chunk,dots0,dots1);
   else lookup_chunks_avx512_2q<Chunks>(lookup,q0,q1,base,first_chunk,dots0,dots1,stride);
-  const bool use_ct = !c.compact_meta && fixed_cid < 0;
+  const bool use_ct = (!c.compact_meta || c.uniform_compact_meta) && fixed_cid < 0;
   const LookupCentroidTableAVX512 ct0 = use_ct ? make_lookup_centroid_table_avx512(q0) : LookupCentroidTableAVX512{};
   const LookupCentroidTableAVX512 ct1 = use_ct ? make_lookup_centroid_table_avx512(q1) : LookupCentroidTableAVX512{};
   const LookupCentroidTableAVX512* ct0_ptr = use_ct ? &ct0 : nullptr;
