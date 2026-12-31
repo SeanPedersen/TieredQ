@@ -18,9 +18,17 @@ inline __mmask16 fast_mask(size_t n) {
 constexpr size_t fast_scan_query_tile_x86 = 16;
 inline void scan_fast_avx512_tile_cid(const FastScanCache& cache,const FastScanQueryX86* queries,
     size_t query_count,size_t first,size_t count,float* scores,size_t stride,int fixed_cid) {
-  scan_lookup_query_group(query_count,first,count,scores,stride,[&](size_t row,size_t begin,size_t documents,float* out) {
-    scan_fast_lookup_avx512_range_cid(cache,queries[row].lookup,begin,documents,out,fixed_cid);
-  });
+  for (size_t begin=first,end=first+count;begin<end;) {
+    const size_t documents=std::min((begin/lookup_block_docs+1)*lookup_block_docs,end)-begin;
+    size_t row=0;
+    for (;row+2<=query_count;row+=2)
+      scan_fast_lookup_avx512_range2_cid(cache,queries[row].lookup,queries[row+1].lookup,begin,documents,
+          scores+row*stride+(begin-first),scores+(row+1)*stride+(begin-first),fixed_cid);
+    if (row<query_count)
+      scan_fast_lookup_avx512_range_cid(cache,queries[row].lookup,begin,documents,
+          scores+row*stride+(begin-first),fixed_cid);
+    begin+=documents;
+  }
 }
 inline void scan_fast_avx512_tile(const FastScanCache& cache,const FastScanQueryX86* queries,
     size_t query_count,size_t first,size_t count,float* scores,size_t stride) {

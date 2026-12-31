@@ -181,6 +181,80 @@ __attribute__((target("avx2"))) void pack_a_f64_mr8_avx2(bool ta, size_t mc, siz
   }
 }
 
+// Fast AVX-512 packer for FP64 op(B) with NR=12 (4x unrolled reads when !tb).
+__attribute__((target("avx512f"))) void pack_b_f64_nr12_avx512(bool tb, size_t kc, size_t nc, const double* b,
+                                                               size_t ldb, size_t k0, size_t col0, double* out) {
+  for (size_t jr = 0; jr < nc; jr += 12) {
+    const size_t nr = std::min<size_t>(12, nc - jr);
+    if (!tb && nr == 12) {
+      const double* bp[12];
+      for (size_t j = 0; j < 12; ++j) bp[j] = b + k0 + (col0 + jr + j) * ldb;
+      size_t p = 0;
+      for (; p + 4 <= kc; p += 4) {
+        for (size_t u = 0; u < 4; ++u) {
+          for (size_t j = 0; j < 12; ++j) out[u * 12 + j] = bp[j][p + u];
+        }
+        out += 48;
+      }
+      for (; p < kc; ++p) {
+        for (size_t j = 0; j < 12; ++j) out[j] = bp[j][p];
+        out += 12;
+      }
+    } else if (!tb) {
+      for (size_t p = 0; p < kc; ++p) {
+        const double* src = b + (k0 + p) + (col0 + jr) * ldb;
+        for (size_t j = 0; j < nr; ++j) out[j] = src[j * ldb];
+        for (size_t j = nr; j < 12; ++j) out[j] = 0.0;
+        out += 12;
+      }
+    } else {
+      for (size_t p = 0; p < kc; ++p) {
+        const double* src = b + (col0 + jr) + (k0 + p) * ldb;
+        for (size_t j = 0; j < nr; ++j) out[j] = src[j];
+        for (size_t j = nr; j < 12; ++j) out[j] = 0.0;
+        out += 12;
+      }
+    }
+  }
+}
+
+// Fast AVX-512 packer for FP32 op(B) with NR=12 (4x unrolled reads when !tb).
+__attribute__((target("avx512f"))) void pack_b_f32_nr12_avx512(bool tb, size_t kc, size_t nc, const float* b,
+                                                               size_t ldb, size_t k0, size_t col0, float* out) {
+  for (size_t jr = 0; jr < nc; jr += 12) {
+    const size_t nr = std::min<size_t>(12, nc - jr);
+    if (!tb && nr == 12) {
+      const float* bp[12];
+      for (size_t j = 0; j < 12; ++j) bp[j] = b + k0 + (col0 + jr + j) * ldb;
+      size_t p = 0;
+      for (; p + 4 <= kc; p += 4) {
+        for (size_t u = 0; u < 4; ++u) {
+          for (size_t j = 0; j < 12; ++j) out[u * 12 + j] = bp[j][p + u];
+        }
+        out += 48;
+      }
+      for (; p < kc; ++p) {
+        for (size_t j = 0; j < 12; ++j) out[j] = bp[j][p];
+        out += 12;
+      }
+    } else if (!tb) {
+      for (size_t p = 0; p < kc; ++p) {
+        const float* src = b + (k0 + p) + (col0 + jr) * ldb;
+        for (size_t j = 0; j < nr; ++j) out[j] = src[j * ldb];
+        for (size_t j = nr; j < 12; ++j) out[j] = 0.0f;
+        out += 12;
+      }
+    } else {
+      for (size_t p = 0; p < kc; ++p) {
+        const float* src = b + (col0 + jr) + (k0 + p) * ldb;
+        for (size_t j = 0; j < nr; ++j) out[j] = src[j];
+        for (size_t j = nr; j < 12; ++j) out[j] = 0.0f;
+        out += 12;
+      }
+    }
+  }
+}
+
 // Fast AVX2 packer for FP64 op(B) with NR=6 (4x unrolled reads when !tb).
 __attribute__((target("avx2"))) void pack_b_f64_nr6_avx2(bool tb, size_t kc, size_t nc, const double* b, size_t ldb,
                                                          size_t k0, size_t col0, double* out) {
@@ -1386,90 +1460,73 @@ void sgemm_sq8_tn_small_n_avx512(size_t m, size_t n, size_t k, const int8_t* cod
   }
 }
 
-// 4x-unrolled 32 x 6 FP32 AVX-512 micro-kernel templated on BetaMode (12 ZMM accs, zero spills).
+// 4x-unrolled 32 x 12 FP32 AVX-512 micro-kernel templated on BetaMode (24 ZMM accs, zero spills).
 template <int BetaMode>
-__attribute__((target("avx512f"))) void sgemm_ukernel_32x6_avx512_mode(size_t kc, float alpha,
-                                                                       const float* __restrict ap,
-                                                                       const float* __restrict bp, float beta,
-                                                                       float* __restrict c, size_t ldc, size_t mr,
-                                                                       size_t nr) {
-  __m512 c00 = _mm512_setzero_ps(), c10 = _mm512_setzero_ps();
-  __m512 c01 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps();
-  __m512 c02 = _mm512_setzero_ps(), c12 = _mm512_setzero_ps();
-  __m512 c03 = _mm512_setzero_ps(), c13 = _mm512_setzero_ps();
-  __m512 c04 = _mm512_setzero_ps(), c14 = _mm512_setzero_ps();
-  __m512 c05 = _mm512_setzero_ps(), c15 = _mm512_setzero_ps();
+__attribute__((target("avx512f"))) void sgemm_ukernel_32x12_avx512_mode(size_t kc, float alpha,
+                                                                        const float* __restrict ap,
+                                                                        const float* __restrict bp, float beta,
+                                                                        float* __restrict c, size_t ldc, size_t mr,
+                                                                        size_t nr) {
+  __m512 c0[12], c1[12];
+#pragma GCC unroll 12
+  for (int j = 0; j < 12; ++j) { c0[j] = _mm512_setzero_ps(); c1[j] = _mm512_setzero_ps(); }
 
-#define TQ_F32_AVX512_STEP(AP, BP)                                           \
-  do {                                                                       \
-    const __m512 a0 = _mm512_load_ps((AP));                                  \
-    const __m512 a1 = _mm512_load_ps((AP) + 16);                             \
-    __m512 b = _mm512_set1_ps((BP)[0]);                                      \
-    c00 = _mm512_fmadd_ps(a0, b, c00); c10 = _mm512_fmadd_ps(a1, b, c10);    \
-    b = _mm512_set1_ps((BP)[1]);                                             \
-    c01 = _mm512_fmadd_ps(a0, b, c01); c11 = _mm512_fmadd_ps(a1, b, c11);    \
-    b = _mm512_set1_ps((BP)[2]);                                             \
-    c02 = _mm512_fmadd_ps(a0, b, c02); c12 = _mm512_fmadd_ps(a1, b, c12);    \
-    b = _mm512_set1_ps((BP)[3]);                                             \
-    c03 = _mm512_fmadd_ps(a0, b, c03); c13 = _mm512_fmadd_ps(a1, b, c13);    \
-    b = _mm512_set1_ps((BP)[4]);                                             \
-    c04 = _mm512_fmadd_ps(a0, b, c04); c14 = _mm512_fmadd_ps(a1, b, c14);    \
-    b = _mm512_set1_ps((BP)[5]);                                             \
-    c05 = _mm512_fmadd_ps(a0, b, c05); c15 = _mm512_fmadd_ps(a1, b, c15);    \
+#define TQ_F32_32X12_STEP(AP, BP)                                              \
+  do {                                                                         \
+    const __m512 a0 = _mm512_load_ps((AP));                                    \
+    const __m512 a1 = _mm512_load_ps((AP) + 16);                               \
+    for (int j = 0; j < 12; ++j) {                                             \
+      const __m512 b = _mm512_set1_ps((BP)[j]);                                \
+      c0[j] = _mm512_fmadd_ps(a0, b, c0[j]);                                   \
+      c1[j] = _mm512_fmadd_ps(a1, b, c1[j]);                                   \
+    }                                                                          \
   } while (0)
 
   size_t p = 0;
-  for (; p + 4 <= kc; p += 4, ap += 128, bp += 24) {
+  for (; p + 4 <= kc; p += 4, ap += 128, bp += 48) {
     _mm_prefetch(reinterpret_cast<const char*>(ap + 256), _MM_HINT_T0);
-    TQ_F32_AVX512_STEP(ap + 0, bp + 0);
-    TQ_F32_AVX512_STEP(ap + 32, bp + 6);
-    TQ_F32_AVX512_STEP(ap + 64, bp + 12);
-    TQ_F32_AVX512_STEP(ap + 96, bp + 18);
+    _mm_prefetch(reinterpret_cast<const char*>(bp + 96), _MM_HINT_T0);
+    TQ_F32_32X12_STEP(ap + 0, bp + 0);
+    TQ_F32_32X12_STEP(ap + 32, bp + 12);
+    TQ_F32_32X12_STEP(ap + 64, bp + 24);
+    TQ_F32_32X12_STEP(ap + 96, bp + 36);
   }
-  for (; p < kc; ++p, ap += 32, bp += 6) {
-    TQ_F32_AVX512_STEP(ap, bp);
+  for (; p < kc; ++p, ap += 32, bp += 12) {
+    TQ_F32_32X12_STEP(ap, bp);
   }
-#undef TQ_F32_AVX512_STEP
+#undef TQ_F32_32X12_STEP
 
   if (alpha != 1.0f) {
     const __m512 va = _mm512_set1_ps(alpha);
-    c00 = _mm512_mul_ps(c00, va); c10 = _mm512_mul_ps(c10, va);
-    c01 = _mm512_mul_ps(c01, va); c11 = _mm512_mul_ps(c11, va);
-    c02 = _mm512_mul_ps(c02, va); c12 = _mm512_mul_ps(c12, va);
-    c03 = _mm512_mul_ps(c03, va); c13 = _mm512_mul_ps(c13, va);
-    c04 = _mm512_mul_ps(c04, va); c14 = _mm512_mul_ps(c14, va);
-    c05 = _mm512_mul_ps(c05, va); c15 = _mm512_mul_ps(c15, va);
+#pragma GCC unroll 12
+    for (int j = 0; j < 12; ++j) { c0[j] = _mm512_mul_ps(c0[j], va); c1[j] = _mm512_mul_ps(c1[j], va); }
   }
 
-  if (mr == 32 && nr == 6) {
-#define TQ_STORE_F32_AVX512(J, V0, V1)                                                   \
-  do {                                                                                   \
-    float* col = c + (J) * ldc;                                                          \
-    if constexpr (BetaMode == 0) {                                                       \
-      _mm512_storeu_ps(col, (V0));                                                       \
-      _mm512_storeu_ps(col + 16, (V1));                                                  \
-    } else if constexpr (BetaMode == 1) {                                                \
-      _mm512_storeu_ps(col, _mm512_add_ps(_mm512_loadu_ps(col), (V0)));                  \
-      _mm512_storeu_ps(col + 16, _mm512_add_ps(_mm512_loadu_ps(col + 16), (V1)));        \
-    } else {                                                                             \
-      const __m512 vb = _mm512_set1_ps(beta);                                            \
-      _mm512_storeu_ps(col, _mm512_fmadd_ps(_mm512_loadu_ps(col), vb, (V0)));            \
-      _mm512_storeu_ps(col + 16, _mm512_fmadd_ps(_mm512_loadu_ps(col + 16), vb, (V1)));  \
-    }                                                                                    \
-  } while (0)
-    TQ_STORE_F32_AVX512(0, c00, c10); TQ_STORE_F32_AVX512(1, c01, c11); TQ_STORE_F32_AVX512(2, c02, c12);
-    TQ_STORE_F32_AVX512(3, c03, c13); TQ_STORE_F32_AVX512(4, c04, c14); TQ_STORE_F32_AVX512(5, c05, c15);
-#undef TQ_STORE_F32_AVX512
+  if (mr == 32 && nr == 12) {
+    const __m512 vb = _mm512_set1_ps(beta);
+#pragma GCC unroll 12
+    for (int j = 0; j < 12; ++j) {
+      float* col = c + size_t(j) * ldc;
+      if constexpr (BetaMode == 0) {
+        _mm512_storeu_ps(col, c0[j]);
+        _mm512_storeu_ps(col + 16, c1[j]);
+      } else if constexpr (BetaMode == 1) {
+        _mm512_storeu_ps(col, _mm512_add_ps(_mm512_loadu_ps(col), c0[j]));
+        _mm512_storeu_ps(col + 16, _mm512_add_ps(_mm512_loadu_ps(col + 16), c1[j]));
+      } else {
+        _mm512_storeu_ps(col, _mm512_fmadd_ps(_mm512_loadu_ps(col), vb, c0[j]));
+        _mm512_storeu_ps(col + 16, _mm512_fmadd_ps(_mm512_loadu_ps(col + 16), vb, c1[j]));
+      }
+    }
     return;
   }
 
-  alignas(64) float tmp[6][32];
-  _mm512_store_ps(tmp[0], c00); _mm512_store_ps(tmp[0] + 16, c10);
-  _mm512_store_ps(tmp[1], c01); _mm512_store_ps(tmp[1] + 16, c11);
-  _mm512_store_ps(tmp[2], c02); _mm512_store_ps(tmp[2] + 16, c12);
-  _mm512_store_ps(tmp[3], c03); _mm512_store_ps(tmp[3] + 16, c13);
-  _mm512_store_ps(tmp[4], c04); _mm512_store_ps(tmp[4] + 16, c14);
-  _mm512_store_ps(tmp[5], c05); _mm512_store_ps(tmp[5] + 16, c15);
+  alignas(64) float tmp[12][32];
+#pragma GCC unroll 12
+  for (int j = 0; j < 12; ++j) {
+    _mm512_store_ps(tmp[j], c0[j]);
+    _mm512_store_ps(tmp[j] + 16, c1[j]);
+  }
   for (size_t j = 0; j < nr; ++j) {
     float* col = c + j * ldc;
     if constexpr (BetaMode == 0) {
@@ -1482,14 +1539,14 @@ __attribute__((target("avx512f"))) void sgemm_ukernel_32x6_avx512_mode(size_t kc
   }
 }
 
-void sgemm_ukernel_32x6_avx512(size_t kc, float alpha, const float* __restrict ap, const float* __restrict bp,
-                               float beta, float* __restrict c, size_t ldc, size_t mr, size_t nr) {
-  if (beta == 0.0f) sgemm_ukernel_32x6_avx512_mode<0>(kc, alpha, ap, bp, 0.0f, c, ldc, mr, nr);
-  else if (beta == 1.0f) sgemm_ukernel_32x6_avx512_mode<1>(kc, alpha, ap, bp, 1.0f, c, ldc, mr, nr);
-  else sgemm_ukernel_32x6_avx512_mode<2>(kc, alpha, ap, bp, beta, c, ldc, mr, nr);
+void sgemm_ukernel_32x12_avx512(size_t kc, float alpha, const float* __restrict ap, const float* __restrict bp,
+                                float beta, float* __restrict c, size_t ldc, size_t mr, size_t nr) {
+  if (beta == 0.0f) sgemm_ukernel_32x12_avx512_mode<0>(kc, alpha, ap, bp, 0.0f, c, ldc, mr, nr);
+  else if (beta == 1.0f) sgemm_ukernel_32x12_avx512_mode<1>(kc, alpha, ap, bp, 1.0f, c, ldc, mr, nr);
+  else sgemm_ukernel_32x12_avx512_mode<2>(kc, alpha, ap, bp, beta, c, ldc, mr, nr);
 }
 
-// 2x-unrolled 8 x 6 FP64 AVX2+FMA micro-kernel templated on BetaMode (zero YMM spills on GCC/ftlc).
+// 4x-unrolled 8 x 6 FP64 AVX2+FMA micro-kernel templated on BetaMode (zero YMM spills on GCC/ftlc).
 template <int BetaMode>
 __attribute__((target("avx2,fma"))) void dgemm_ukernel_8x6_avx2_mode(size_t kc, double alpha,
                                                                      const double* __restrict ap,
@@ -1592,90 +1649,73 @@ void dgemm_ukernel_8x6_avx2(size_t kc, double alpha, const double* __restrict ap
   else dgemm_ukernel_8x6_avx2_mode<2>(kc, alpha, ap, bp, beta, c, ldc, mr, nr);
 }
 
-// 4x-unrolled 16 x 6 FP64 AVX-512 micro-kernel templated on BetaMode (12 ZMM accs, zero spills).
+// 4x-unrolled 16 x 12 FP64 AVX-512 micro-kernel templated on BetaMode (24 ZMM accs, zero spills).
 template <int BetaMode>
-__attribute__((target("avx512f"))) void dgemm_ukernel_16x6_avx512_mode(size_t kc, double alpha,
-                                                                       const double* __restrict ap,
-                                                                       const double* __restrict bp, double beta,
-                                                                       double* __restrict c, size_t ldc, size_t mr,
-                                                                       size_t nr) {
-  __m512d c00 = _mm512_setzero_pd(), c10 = _mm512_setzero_pd();
-  __m512d c01 = _mm512_setzero_pd(), c11 = _mm512_setzero_pd();
-  __m512d c02 = _mm512_setzero_pd(), c12 = _mm512_setzero_pd();
-  __m512d c03 = _mm512_setzero_pd(), c13 = _mm512_setzero_pd();
-  __m512d c04 = _mm512_setzero_pd(), c14 = _mm512_setzero_pd();
-  __m512d c05 = _mm512_setzero_pd(), c15 = _mm512_setzero_pd();
+__attribute__((target("avx512f"))) void dgemm_ukernel_16x12_avx512_mode(size_t kc, double alpha,
+                                                                        const double* __restrict ap,
+                                                                        const double* __restrict bp, double beta,
+                                                                        double* __restrict c, size_t ldc, size_t mr,
+                                                                        size_t nr) {
+  __m512d c0[12], c1[12];
+#pragma GCC unroll 12
+  for (int j = 0; j < 12; ++j) { c0[j] = _mm512_setzero_pd(); c1[j] = _mm512_setzero_pd(); }
 
-#define TQ_F64_AVX512_STEP(AP, BP)                                           \
-  do {                                                                       \
-    const __m512d a0 = _mm512_load_pd((AP));                                 \
-    const __m512d a1 = _mm512_load_pd((AP) + 8);                             \
-    __m512d b = _mm512_set1_pd((BP)[0]);                                     \
-    c00 = _mm512_fmadd_pd(a0, b, c00); c10 = _mm512_fmadd_pd(a1, b, c10);    \
-    b = _mm512_set1_pd((BP)[1]);                                             \
-    c01 = _mm512_fmadd_pd(a0, b, c01); c11 = _mm512_fmadd_pd(a1, b, c11);    \
-    b = _mm512_set1_pd((BP)[2]);                                             \
-    c02 = _mm512_fmadd_pd(a0, b, c02); c12 = _mm512_fmadd_pd(a1, b, c12);    \
-    b = _mm512_set1_pd((BP)[3]);                                             \
-    c03 = _mm512_fmadd_pd(a0, b, c03); c13 = _mm512_fmadd_pd(a1, b, c13);    \
-    b = _mm512_set1_pd((BP)[4]);                                             \
-    c04 = _mm512_fmadd_pd(a0, b, c04); c14 = _mm512_fmadd_pd(a1, b, c14);    \
-    b = _mm512_set1_pd((BP)[5]);                                             \
-    c05 = _mm512_fmadd_pd(a0, b, c05); c15 = _mm512_fmadd_pd(a1, b, c15);    \
+#define TQ_F64_16X12_STEP(AP, BP)                                              \
+  do {                                                                         \
+    const __m512d a0 = _mm512_load_pd((AP));                                   \
+    const __m512d a1 = _mm512_load_pd((AP) + 8);                               \
+    for (int j = 0; j < 12; ++j) {                                             \
+      const __m512d b = _mm512_set1_pd((BP)[j]);                               \
+      c0[j] = _mm512_fmadd_pd(a0, b, c0[j]);                                   \
+      c1[j] = _mm512_fmadd_pd(a1, b, c1[j]);                                   \
+    }                                                                          \
   } while (0)
 
   size_t p = 0;
-  for (; p + 4 <= kc; p += 4, ap += 64, bp += 24) {
+  for (; p + 4 <= kc; p += 4, ap += 64, bp += 48) {
     _mm_prefetch(reinterpret_cast<const char*>(ap + 128), _MM_HINT_T0);
-    TQ_F64_AVX512_STEP(ap + 0, bp + 0);
-    TQ_F64_AVX512_STEP(ap + 16, bp + 6);
-    TQ_F64_AVX512_STEP(ap + 32, bp + 12);
-    TQ_F64_AVX512_STEP(ap + 48, bp + 18);
+    _mm_prefetch(reinterpret_cast<const char*>(bp + 96), _MM_HINT_T0);
+    TQ_F64_16X12_STEP(ap + 0, bp + 0);
+    TQ_F64_16X12_STEP(ap + 16, bp + 12);
+    TQ_F64_16X12_STEP(ap + 32, bp + 24);
+    TQ_F64_16X12_STEP(ap + 48, bp + 36);
   }
-  for (; p < kc; ++p, ap += 16, bp += 6) {
-    TQ_F64_AVX512_STEP(ap, bp);
+  for (; p < kc; ++p, ap += 16, bp += 12) {
+    TQ_F64_16X12_STEP(ap, bp);
   }
-#undef TQ_F64_AVX512_STEP
+#undef TQ_F64_16X12_STEP
 
   if (alpha != 1.0) {
     const __m512d va = _mm512_set1_pd(alpha);
-    c00 = _mm512_mul_pd(c00, va); c10 = _mm512_mul_pd(c10, va);
-    c01 = _mm512_mul_pd(c01, va); c11 = _mm512_mul_pd(c11, va);
-    c02 = _mm512_mul_pd(c02, va); c12 = _mm512_mul_pd(c12, va);
-    c03 = _mm512_mul_pd(c03, va); c13 = _mm512_mul_pd(c13, va);
-    c04 = _mm512_mul_pd(c04, va); c14 = _mm512_mul_pd(c14, va);
-    c05 = _mm512_mul_pd(c05, va); c15 = _mm512_mul_pd(c15, va);
+#pragma GCC unroll 12
+    for (int j = 0; j < 12; ++j) { c0[j] = _mm512_mul_pd(c0[j], va); c1[j] = _mm512_mul_pd(c1[j], va); }
   }
 
-  if (mr == 16 && nr == 6) {
-#define TQ_STORE_F64_AVX512(J, V0, V1)                                                   \
-  do {                                                                                   \
-    double* col = c + (J) * ldc;                                                         \
-    if constexpr (BetaMode == 0) {                                                       \
-      _mm512_storeu_pd(col, (V0));                                                       \
-      _mm512_storeu_pd(col + 8, (V1));                                                   \
-    } else if constexpr (BetaMode == 1) {                                                \
-      _mm512_storeu_pd(col, _mm512_add_pd(_mm512_loadu_pd(col), (V0)));                  \
-      _mm512_storeu_pd(col + 8, _mm512_add_pd(_mm512_loadu_pd(col + 8), (V1)));          \
-    } else {                                                                             \
-      const __m512d vb = _mm512_set1_pd(beta);                                           \
-      _mm512_storeu_pd(col, _mm512_fmadd_pd(_mm512_loadu_pd(col), vb, (V0)));            \
-      _mm512_storeu_pd(col + 8, _mm512_fmadd_pd(_mm512_loadu_pd(col + 8), vb, (V1)));    \
-    }                                                                                    \
-  } while (0)
-    TQ_STORE_F64_AVX512(0, c00, c10); TQ_STORE_F64_AVX512(1, c01, c11); TQ_STORE_F64_AVX512(2, c02, c12);
-    TQ_STORE_F64_AVX512(3, c03, c13); TQ_STORE_F64_AVX512(4, c04, c14); TQ_STORE_F64_AVX512(5, c05, c15);
-#undef TQ_STORE_F64_AVX512
+  if (mr == 16 && nr == 12) {
+    const __m512d vb = _mm512_set1_pd(beta);
+#pragma GCC unroll 12
+    for (int j = 0; j < 12; ++j) {
+      double* col = c + size_t(j) * ldc;
+      if constexpr (BetaMode == 0) {
+        _mm512_storeu_pd(col, c0[j]);
+        _mm512_storeu_pd(col + 8, c1[j]);
+      } else if constexpr (BetaMode == 1) {
+        _mm512_storeu_pd(col, _mm512_add_pd(_mm512_loadu_pd(col), c0[j]));
+        _mm512_storeu_pd(col + 8, _mm512_add_pd(_mm512_loadu_pd(col + 8), c1[j]));
+      } else {
+        _mm512_storeu_pd(col, _mm512_fmadd_pd(_mm512_loadu_pd(col), vb, c0[j]));
+        _mm512_storeu_pd(col + 8, _mm512_fmadd_pd(_mm512_loadu_pd(col + 8), vb, c1[j]));
+      }
+    }
     return;
   }
 
-  alignas(64) double tmp[6][16];
-  _mm512_store_pd(tmp[0], c00); _mm512_store_pd(tmp[0] + 8, c10);
-  _mm512_store_pd(tmp[1], c01); _mm512_store_pd(tmp[1] + 8, c11);
-  _mm512_store_pd(tmp[2], c02); _mm512_store_pd(tmp[2] + 8, c12);
-  _mm512_store_pd(tmp[3], c03); _mm512_store_pd(tmp[3] + 8, c13);
-  _mm512_store_pd(tmp[4], c04); _mm512_store_pd(tmp[4] + 8, c14);
-  _mm512_store_pd(tmp[5], c05); _mm512_store_pd(tmp[5] + 8, c15);
+  alignas(64) double tmp[12][16];
+#pragma GCC unroll 12
+  for (int j = 0; j < 12; ++j) {
+    _mm512_store_pd(tmp[j], c0[j]);
+    _mm512_store_pd(tmp[j] + 8, c1[j]);
+  }
   for (size_t j = 0; j < nr; ++j) {
     double* col = c + j * ldc;
     if constexpr (BetaMode == 0) {
@@ -1688,12 +1728,13 @@ __attribute__((target("avx512f"))) void dgemm_ukernel_16x6_avx512_mode(size_t kc
   }
 }
 
-void dgemm_ukernel_16x6_avx512(size_t kc, double alpha, const double* __restrict ap, const double* __restrict bp,
-                               double beta, double* __restrict c, size_t ldc, size_t mr, size_t nr) {
-  if (beta == 0.0) dgemm_ukernel_16x6_avx512_mode<0>(kc, alpha, ap, bp, 0.0, c, ldc, mr, nr);
-  else if (beta == 1.0) dgemm_ukernel_16x6_avx512_mode<1>(kc, alpha, ap, bp, 1.0, c, ldc, mr, nr);
-  else dgemm_ukernel_16x6_avx512_mode<2>(kc, alpha, ap, bp, beta, c, ldc, mr, nr);
+void dgemm_ukernel_16x12_avx512(size_t kc, double alpha, const double* __restrict ap, const double* __restrict bp,
+                                double beta, double* __restrict c, size_t ldc, size_t mr, size_t nr) {
+  if (beta == 0.0) dgemm_ukernel_16x12_avx512_mode<0>(kc, alpha, ap, bp, 0.0, c, ldc, mr, nr);
+  else if (beta == 1.0) dgemm_ukernel_16x12_avx512_mode<1>(kc, alpha, ap, bp, 1.0, c, ldc, mr, nr);
+  else dgemm_ukernel_16x12_avx512_mode<2>(kc, alpha, ap, bp, beta, c, ldc, mr, nr);
 }
+
 #endif
 
 #ifdef TQ_LINALG_NEON
@@ -2768,9 +2809,9 @@ void native_sgemm(const char* transa, const char* transb, const int* m, const in
       sgemm_tn_small_n_avx512(M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c, size_t(*ldc));
       return;
     }
-    gemm_driver<float, 32, 6, 128, 256, 512>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
-                                             size_t(*ldc), pack_a_f32_mr32_avx512, pack_b_f32_nr6_avx2,
-                                             sgemm_ukernel_32x6_avx512);
+    gemm_driver<float, 32, 12, 128, 256, 480>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
+                                              size_t(*ldc), pack_a_f32_mr32_avx512, pack_b_f32_nr12_avx512,
+                                              sgemm_ukernel_32x12_avx512);
     return;
   }
   if (has_avx2_fma()) {
@@ -2819,9 +2860,9 @@ void native_dgemm(const char* transa, const char* transb, const int* m, const in
       dgemv_avx512(ta, M, K, *alpha, a, size_t(*lda), b, tb ? size_t(*ldb) : 1, *beta, c);
       return;
     }
-    gemm_driver<double, 16, 6, 96, 192, 256>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
-                                             size_t(*ldc), pack_a_f64_mr16_avx512, pack_b_f64_nr6_avx2,
-                                             dgemm_ukernel_16x6_avx512);
+    gemm_driver<double, 16, 12, 96, 192, 240>(ta, tb, M, N, K, *alpha, a, size_t(*lda), b, size_t(*ldb), *beta, c,
+                                              size_t(*ldc), pack_a_f64_mr16_avx512, pack_b_f64_nr12_avx512,
+                                              dgemm_ukernel_16x12_avx512);
     return;
   }
   if (has_avx2_fma()) {
@@ -2985,9 +3026,9 @@ void native_sgemm_sq8_tn(size_t m, size_t n, size_t k, const int8_t* codes, size
       sgemm_sq8_tn_small_n_avx512(m, n, k, codes, lda, scales, offsets, b, ldb, out, ldc);
       return;
     }
-    sgemm_sq8_tn_blocked_driver<32, 6, 128, 256, 512>(
-        m, n, k, codes, lda, scales, offsets, b, ldb, out, ldc, pack_a_sq8_f32_mr32_avx512, pack_b_f32_nr6_avx2,
-        sgemm_ukernel_32x6_avx512_mode<0>, sgemm_ukernel_32x6_avx512_mode<1>);
+    sgemm_sq8_tn_blocked_driver<32, 12, 128, 256, 480>(
+        m, n, k, codes, lda, scales, offsets, b, ldb, out, ldc, pack_a_sq8_f32_mr32_avx512, pack_b_f32_nr12_avx512,
+        sgemm_ukernel_32x12_avx512_mode<0>, sgemm_ukernel_32x12_avx512_mode<1>);
     return;
   }
   if (has_avx2_fma()) {

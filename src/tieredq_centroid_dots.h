@@ -36,12 +36,38 @@ constexpr size_t single_query_centroids=centroid_fill_tile;
 constexpr size_t single_query_rows=4;  // up to here, one query at a time beats a mostly padded tile
 #ifdef TQ_CENTROID_DOTS_X86
 inline bool single_query_dots_supported() {
-  static const bool supported=__builtin_cpu_supports("avx2");
+  static const bool supported=__builtin_cpu_supports("avx2") || __builtin_cpu_supports("avx512f");
   return supported;
+}
+// AVX-512F: all 16 centroids in one ZMM register, transposed four dimensions at a time.
+// Preserves exact ascending-dimension separate multiply-then-add order.
+__attribute__((target("avx512f"))) inline void single_query_dots_avx512(const float* query,
+    const float* const* centroids,size_t d,float* dots) {
+  constexpr size_t dims=4;
+  __m512 sum=_mm512_setzero_ps();
+  size_t i=0;
+  for (;i+dims<=d;i+=dims) {
+    auto pack4=[&](size_t off) __attribute__((target("avx512f"),always_inline)) -> __m512 {
+      __m512 v=_mm512_castps128_ps512(_mm_loadu_ps(centroids[off]+i));
+      v=_mm512_insertf32x4(v,_mm_loadu_ps(centroids[off+4]+i),1);
+      v=_mm512_insertf32x4(v,_mm_loadu_ps(centroids[off+8]+i),2);
+      v=_mm512_insertf32x4(v,_mm_loadu_ps(centroids[off+12]+i),3);
+      return v;
+    };
+    const __m512 r0=pack4(0),r1=pack4(1),r2=pack4(2),r3=pack4(3);
+    const __m512 low01=_mm512_unpacklo_ps(r0,r1),high01=_mm512_unpackhi_ps(r0,r1);
+    const __m512 low23=_mm512_unpacklo_ps(r2,r3),high23=_mm512_unpackhi_ps(r2,r3);
+    sum=_mm512_add_ps(sum,_mm512_mul_ps(_mm512_set1_ps(query[i]),_mm512_shuffle_ps(low01,low23,0x44)));
+    sum=_mm512_add_ps(sum,_mm512_mul_ps(_mm512_set1_ps(query[i+1]),_mm512_shuffle_ps(low01,low23,0xEE)));
+    sum=_mm512_add_ps(sum,_mm512_mul_ps(_mm512_set1_ps(query[i+2]),_mm512_shuffle_ps(high01,high23,0x44)));
+    sum=_mm512_add_ps(sum,_mm512_mul_ps(_mm512_set1_ps(query[i+3]),_mm512_shuffle_ps(high01,high23,0xEE)));
+  }
+  _mm512_storeu_ps(dots,sum);
+  for (;i<d;++i) for (size_t id=0;id<single_query_centroids;++id) dots[id]+=query[i]*centroids[id][i];
 }
 // One query against single_query_centroids centroids given by their rows: SIMD lanes run across centroids, whose rows are
 // transposed four dimensions at a time. Two groups of eight hide the latency of the ordered additions.
-__attribute__((target("avx2"))) inline void single_query_dots(const float* query,const float* const* centroids,size_t d,
+__attribute__((target("avx2"))) inline void single_query_dots_avx2(const float* query,const float* const* centroids,size_t d,
                                                               float* dots) {
   constexpr size_t groups=2,lanes=8,dims=4;
   __m256 sum[groups]={_mm256_setzero_ps(),_mm256_setzero_ps()};
@@ -67,6 +93,11 @@ __attribute__((target("avx2"))) inline void single_query_dots(const float* query
   }
   for (size_t group=0;group<groups;++group) _mm256_storeu_ps(dots+group*lanes,sum[group]);
   for (;i<d;++i) for (size_t id=0;id<single_query_centroids;++id) dots[id]+=query[i]*centroids[id][i];
+}
+inline void single_query_dots(const float* query,const float* const* centroids,size_t d,float* dots) {
+  static const bool has_avx512=__builtin_cpu_supports("avx512f");
+  if (has_avx512) { single_query_dots_avx512(query,centroids,d,dots); return; }
+  single_query_dots_avx2(query,centroids,d,dots);
 }
 #elif defined(TQ_CENTROID_DOTS_LANES)
 inline bool single_query_dots_supported() { return true; }
