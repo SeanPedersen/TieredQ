@@ -25,7 +25,7 @@ std::vector<float> gaussian_rows(size_t count,uint32_t seed) {
 }
 TieredQ codec(TieredQMetric metric,const std::vector<float>& data) {
   auto config=TieredQConfig::target_code_bits(dimensions,2*dimensions);
-  config.metric=metric; config.fine_tiers=false;
+  config.metric=metric; config.max_tier_bits=8;
   return TieredQ::train(config,data.data(),rows,3);
 }
 // Labels of data on fixed lists (the first rows as centroids), assigned as training says.

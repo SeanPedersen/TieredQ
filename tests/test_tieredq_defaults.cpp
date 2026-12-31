@@ -23,7 +23,7 @@ std::vector<float> gaussian_rows(size_t count,uint32_t noise_seed) {
 }
 TieredQ codec(const std::vector<float>& data,uint32_t max_scan_bits=0) {
   auto config=TieredQConfig::target_code_bits(dimensions,2*dimensions);
-  config.fine_tiers=false; config.max_scan_bits=max_scan_bits;
+  config.max_tier_bits=8; config.max_scan_bits=max_scan_bits;
   return TieredQ::train(config,data.data(),4096,seed);
 }
 bool same(const TieredQCoarseTraining& a,const TieredQCoarseTraining& b) {
@@ -54,13 +54,11 @@ void automatic_lists_test() {
 }
 
 void scan_cap_test() {
-  auto config=TieredQConfig::target_code_bits(dimensions,2*dimensions); config.fine_tiers=false;
+  auto config=TieredQConfig::target_code_bits(dimensions,2*dimensions);
   require(TieredQIVFIndex::automatic_scan_bits(config)==4,"2-bit IVF codecs do not scan on nibbles");
   config.max_scan_bits=6;
   require(TieredQIVFIndex::automatic_scan_bits(config)==6,"an explicit scan cap is overridden");
-  config.max_scan_bits=0; config.fine_tiers=true;
-  require(TieredQIVFIndex::automatic_scan_bits(config)==0,"fine tiers lose their 6-bit cap");
-  config=TieredQConfig::target_code_bits(dimensions,4*dimensions); config.fine_tiers=false;
+  config=TieredQConfig::target_code_bits(dimensions,4*dimensions);
   require(TieredQIVFIndex::automatic_scan_bits(config)==0,"4-bit IVF codecs get the 4-bit cap");
 }
 
@@ -142,7 +140,7 @@ void external_tier_test(const std::filesystem::path& dir) {
   std::vector<float> loaded(count*dimensions); loader(ids.data(),count,loaded.data());
   require(loaded==store.decoded,"the SQ8 loader decodes unlike codes * scales + offsets");
 
-  auto config=TieredQConfig::target_code_bits(dimensions,8*dimensions); config.fine_tiers=true;
+  auto config=TieredQConfig::target_code_bits(dimensions,8*dimensions);
   const auto codec=TieredQ::train(config,store.decoded.data(),count,0);
   auto index=TieredQIVFIndex::with_external_tier(codec,TieredQIVFIndex::automatic_lists(count));
   auto streamed=index;

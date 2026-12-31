@@ -67,7 +67,7 @@ def test_ivf_scanning_every_list_matches_the_flat_index(data):
     vectors, queries = data
     ivf = TieredQIVFIndex(DIMENSIONS, CODE_BITS)
     ivf.build(vectors)
-    flat = TieredQIndex(DIMENSIONS, CODE_BITS, fine_tiers=False, max_scan_bits=4)  # the IVF's 2-bit codec defaults
+    flat = TieredQIndex(DIMENSIONS, CODE_BITS, max_scan_bits=4)  # the IVF's 2-bit codec defaults
     flat.add(vectors)
     assert len(ivf) == ROWS and ivf.code_bits == flat.code_bits and ivf.metric == "ip"
     scores, ids = ivf.search(queries, k=K, nprobe=ivf.lists)
@@ -81,7 +81,7 @@ def test_ivf_codec_options_match_the_flat_index(data, bits, options):
     vectors, queries = data
     ivf = TieredQIVFIndex(DIMENSIONS, bits, **options)
     ivf.build(vectors)
-    flat = TieredQIndex(DIMENSIONS, bits, fine_tiers=False, **options)
+    flat = TieredQIndex(DIMENSIONS, bits, **options)
     flat.add(vectors)
     scores, ids = ivf.search(queries, k=K, nprobe=ivf.lists)
     flat_scores, flat_ids = flat.search(queries, k=K)
@@ -95,7 +95,7 @@ def test_ivf_fine_tiers_match_the_flat_index_and_round_trip(tmp_path):
     vectors = (rng.normal(size=(ROWS, DIMENSIONS)) * steep).astype(np.float32)
     queries = (rng.normal(size=(QUERIES, DIMENSIONS)) * steep).astype(np.float32)
     bits = 8 * DIMENSIONS
-    ivf = TieredQIVFIndex(DIMENSIONS, bits, lists=LISTS, fine_tiers=True)
+    ivf = TieredQIVFIndex(DIMENSIONS, bits, lists=LISTS)
     flat = TieredQIndex(DIMENSIONS, bits)
     ivf.build(vectors)
     flat.add(vectors)
@@ -371,8 +371,8 @@ def test_nested_fine_suffix_round_trips(tmp_path, layout, metric, scan_bits):
     queries = (rng.normal(size=(QUERIES, DIMENSIONS)) * 0.85 ** np.arange(DIMENSIONS)).astype(np.float32)
     options = dict(scan_bits=scan_bits, code_bits=8 * DIMENSIONS, lists=LISTS,
                    refine_rows=layout, metric=metric, manifolds=1)
-    baseline = external(vectors, fine_tiers=False, **options)
-    fine = external(vectors, fine_tiers=True, **options)
+    baseline = external(vectors, max_tier_bits=8, **options)
+    fine = external(vectors, max_tier_bits=12, **options)
     assert baseline.max_refinement_bits <= 8 < fine.max_refinement_bits <= 12
     ids = fine.candidates(queries, k=CANDIDATES, nprobe=NPROBE)
     tier = fine.encode_refine(vectors)
@@ -391,10 +391,39 @@ def test_nested_fine_suffix_round_trips(tmp_path, layout, metric, scan_bits):
     assert_same(restored.search(queries, k=K, nprobe=NPROBE, candidates=CANDIDATES), expected)
 
 
-@pytest.mark.parametrize("cap", [0, 7, 13])
+@pytest.mark.parametrize("cap", [0, 13])
 def test_nested_fine_suffix_rejects_invalid_cap(data, cap):
     with pytest.raises(RuntimeError, match="max tier bits"):
-        nested(data[0], "suffix", fine_tiers=True, max_tier_bits=cap)
+        nested(data[0], "suffix", max_tier_bits=cap)
+
+
+def test_ivf_rejects_removed_fine_tiers_kwarg():
+    with pytest.raises(TypeError):
+        TieredQIVFIndex(DIMENSIONS, CODE_BITS, fine_tiers=False)
+
+
+def test_four_bit_flat_and_ivf_round_trip(tmp_path):
+    rng = np.random.default_rng(97)
+    d, n = 256, 2048
+    vectors = rng.normal(size=(n, d)).astype(np.float32)
+    queries = rng.normal(size=(8, d)).astype(np.float32)
+    flat = TieredQIndex(d, 4 * d, max_tier_bits=8)
+    flat.add(vectors)
+    flat_path = tmp_path / "flat4.tq"
+    flat.save(flat_path)
+    flat_loaded = TieredQIndex.load(flat_path)
+    assert flat_loaded.bytes_per_vector == flat.bytes_per_vector
+    assert flat_loaded.to_bytes() == flat.to_bytes()
+    assert_same(flat_loaded.search(queries, k=K), flat.search(queries, k=K))
+
+    ivf = TieredQIVFIndex(d, 4 * d, lists=16, max_tier_bits=8)
+    ivf.build(vectors)
+    ivf_path = tmp_path / "ivf4.tq"
+    ivf.save(ivf_path)
+    ivf_loaded = TieredQIVFIndex.load(ivf_path)
+    assert ivf.scan_bits == ivf.code_bits and ivf_loaded.scan_bits == ivf.code_bits
+    assert ivf_loaded.to_bytes() == ivf.to_bytes()
+    assert_same(ivf_loaded.search(queries, k=K, nprobe=8), ivf.search(queries, k=K, nprobe=8))
 
 
 def test_inline_split_and_candidates(data):

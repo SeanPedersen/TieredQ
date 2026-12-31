@@ -103,7 +103,8 @@ const std::array<double, 9>& gate_distortion_table() {
 unsigned gate_max_bits(const TieredQConfig& config) {
   const uint32_t d = config.dimensions;
   unsigned cap = config.max_scan_bits ? std::min<unsigned>(config.max_scan_bits, 8u) : 8u;
-  if (uint64_t(config.code_bits) > uint64_t(cap - 1) * d) cap = std::min<unsigned>(8u, cap + 1);
+  cap = std::min<unsigned>(cap, config.max_tier_bits);
+  if (cap > 1 && uint64_t(config.code_bits) > uint64_t(cap - 1) * d) cap = std::min<unsigned>(8u, cap + 1);
   return cap;
 }
 
@@ -1546,7 +1547,7 @@ TieredQIVFIndex TieredQIVFIndex::read_multi_manifold(TieredQ model, Reader& read
   for (uint32_t m = 0; m < m_count; ++m) {
     const uint64_t m_rows = reader.u64();
     if (!index.added_.empty() && m_rows != index.added_.documents(m)) bad("added rows do not match their manifold");
-    TieredQIndex docs(index.codec().manifold(m), TieredQIndexMode::fast);
+    TieredQIndex docs = TieredQIndex::make_list_storage(index.codec().manifold(m));
     if (m_rows) {
       const uint64_t plen = reader.u64();
       if (plen > reader.remaining()) bad("truncated multi-manifold fast payload");

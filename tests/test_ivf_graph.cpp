@@ -589,7 +589,7 @@ void deferred_centroids_match_query_weights() {
   config.dimensions = dims;
   config.code_bits = 4 * dims;
   config.num_centroids = 37;
-  config.fine_tiers = false;
+  config.max_tier_bits = 8;
   config.metric = TieredQMetric::cosine;
   const auto codec = TieredQ::train(config, data.data(), count);
   if (!Access::defers_centroids(codec)) return;

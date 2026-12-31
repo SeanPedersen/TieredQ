@@ -48,7 +48,7 @@ def tieredq_index(vectors, bits, seed, l2, code_bits=0, variant="fine", native_m
     """A flat fast-index TieredQ variant; code_bits (if set) overrides bits per dimension."""
     import codec_native
     return codec_native.Index(vectors, bits, seed, True, l2, True, code_bits, native_metric,
-                              exact=variant == "exact", fine_tiers=variant != "nofine")
+                              exact=variant == "exact", max_tier_bits=8 if variant == "nofine" else 12)
 
 
 def build_index(args, vectors):

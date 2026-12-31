@@ -59,9 +59,9 @@ def _assert_optional(index, query, path=None):
 def test_flat_and_ivf_decoder_is_cleared_and_not_saved(tmp_path):
     rows = _rows(64, 32, seed=0)
     query = rows[:1]
-    flat = TieredQIndex(dimensions=32, code_bits=32, fine_tiers=False)
+    flat = TieredQIndex(dimensions=32, code_bits=32, max_tier_bits=8)
     flat.add(rows)
-    ivf = TieredQIVFIndex(dimensions=32, code_bits=32, lists=4, fine_tiers=False)
+    ivf = TieredQIVFIndex(dimensions=32, code_bits=32, lists=4, max_tier_bits=8)
     ivf.build(rows)
     _assert_optional(flat, query, tmp_path / "flat.tq")
     _assert_optional(ivf, query, tmp_path / "ivf.tq")
@@ -69,7 +69,7 @@ def test_flat_and_ivf_decoder_is_cleared_and_not_saved(tmp_path):
 
 def test_nested_decoder_changes_the_prefix_scan_and_clears(tmp_path):
     rows = _rows(48, 16, seed=1)
-    index = TieredQIVFIndex(16, 48, scan_bits=16, lists=4, fine_tiers=False, store_refine=False)
+    index = TieredQIVFIndex(16, 48, scan_bits=16, lists=4, max_tier_bits=8, store_refine=False)
     index.build(rows)
     refine_rows = index.encode_refine(rows)
     index.attach_refine(refine_rows)
@@ -98,7 +98,7 @@ def test_fine_tier_model_rejects_the_decoder():
     rng = np.random.default_rng(2)
     weights = np.geomspace(10.0, 0.05, 32, dtype=np.float32)
     rows = (rng.standard_normal((128, 32)).astype(np.float32) * weights)
-    index = TieredQIndex(dimensions=32, code_bits=8 * 32, fine_tiers=True)
+    index = TieredQIndex(dimensions=32, code_bits=8 * 32)
     index.add(rows)
     assert index.fast_prefix_bits > 0
     basis = np.zeros((32, 1), np.float32)
@@ -108,7 +108,7 @@ def test_fine_tier_model_rejects_the_decoder():
 
 def test_query_decoder_rejects_transposed_same_size_axes_and_multi_manifold():
     rows = _rows(128, 32, seed=5)
-    index = TieredQIndex(dimensions=32, code_bits=32, fine_tiers=False)
+    index = TieredQIndex(dimensions=32, code_bits=32, max_tier_bits=8)
     index.add(rows)
     dimensions, coded, centroids = _shape(index)
     assert dimensions != coded
@@ -124,7 +124,7 @@ def test_query_decoder_rejects_transposed_same_size_axes_and_multi_manifold():
             index.set_query_decoder(basis, centers, np.ascontiguousarray(corr_dirs.T), scale, offset)
 
     # Multi-manifold models must reject set_query_decoder explicitly.
-    multi = TieredQIndex(dimensions=32, code_bits=32, manifolds=2, fine_tiers=False)
+    multi = TieredQIndex(dimensions=32, code_bits=32, manifolds=2, max_tier_bits=8)
     multi.add(rows)
     with pytest.raises(RuntimeError, match="multi-manifold"):
         multi.set_query_decoder(basis, centers, corr_dirs, scale, offset)
@@ -136,7 +136,7 @@ def test_row_input_rejects_incompatible_build_kwargs():
     offsets = np.zeros(16, np.float32)
     codes = np.zeros((32, 16), np.int8)
 
-    ivf = TieredQIVFIndex(dimensions=16, code_bits=16, lists=2, fine_tiers=False)
+    ivf = TieredQIVFIndex(dimensions=16, code_bits=16, lists=2, max_tier_bits=8)
     with pytest.raises(ValueError, match="rows does not accept"):
         ivf.build(rows, scales=scales)
     with pytest.raises(ValueError, match="rows does not accept"):
@@ -149,7 +149,7 @@ def test_row_input_rejects_incompatible_build_kwargs():
 
 def test_decoder_scores_agree_across_batching_and_correction_forms():
     rows = _rows(600, 48, seed=3)
-    index = TieredQIndex(dimensions=48, code_bits=96, fine_tiers=False)
+    index = TieredQIndex(dimensions=48, code_bits=96, max_tier_bits=8)
     index.add(rows)
     dimensions, coded, centroids = _shape(index)
     rng = np.random.default_rng(4)
@@ -178,7 +178,7 @@ def test_decoder_matches_independent_numpy_oracle_with_non_collinear_corr_dirs()
     # For inner_product with B' = 0, score(q, x) = <q, C'[cid]> + <q, U'[cid]> * corr(x), and with B' != 0,
     # score(q, x) is affine in (scale, offset, C', U'): verify linearity and exact dot-product formula independently.
     rows = _rows(160, 32, seed=7)
-    index = TieredQIndex(dimensions=32, code_bits=64, metric="ip", mode="full", fine_tiers=False)
+    index = TieredQIndex(dimensions=32, code_bits=64, metric="ip", mode="full", max_tier_bits=8)
     index.add(rows)
     dimensions, coded, centroids = _shape(index)
     rng = np.random.default_rng(8)

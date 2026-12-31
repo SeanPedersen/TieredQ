@@ -29,7 +29,7 @@ std::vector<float> gaussian_rows(size_t count,uint32_t seed) {
 }
 TieredQIVFIndex built(TieredQMetric metric,const std::vector<float>& data) {
   auto config=TieredQConfig::target_code_bits(dimensions,2*dimensions);
-  config.metric=metric; config.fine_tiers=false; config.max_scan_bits=4;
+  config.metric=metric; config.max_tier_bits=4; config.max_scan_bits=4;
   TieredQIVFIndex ivf(TieredQ::train(config,data.data(),rows,3),lists,5);
   ivf.build(data.data(),rows);
   return ivf;
@@ -62,7 +62,7 @@ void exhaustive_router_test(TieredQMetric metric) {
 void probe_lists_test(TieredQMetric metric,uint32_t list_count) {
   const auto data=gaussian_rows(rows,43),queries=gaussian_rows(20,47);
   auto config=TieredQConfig::target_code_bits(dimensions,2*dimensions);
-  config.metric=metric; config.fine_tiers=false; config.max_scan_bits=4;
+  config.metric=metric; config.max_tier_bits=4; config.max_scan_bits=4;
   TieredQIVFIndex ivf(TieredQ::train(config,data.data(),rows,3),list_count,5);
   ivf.build(data.data(),rows);
   const size_t probes=std::min<size_t>(nprobe,ivf.lists()/4);
@@ -129,7 +129,7 @@ void batch_routing_test() {
 void lifecycle_test() {
   const auto data=gaussian_rows(rows,31),queries=gaussian_rows(8,37);
   auto config=TieredQConfig::target_code_bits(dimensions,2*dimensions);
-  config.metric=TieredQMetric::l2; config.fine_tiers=false; config.max_scan_bits=4;
+  config.metric=TieredQMetric::l2; config.max_tier_bits=4; config.max_scan_bits=4;
   const auto codec=TieredQ::train(config,data.data(),rows,3);
   TieredQRouterConfig router; router.lists_per_super=lists_per_super;
   TieredQIVFIndex ivf(codec,lists,5);

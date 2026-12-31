@@ -640,9 +640,11 @@ TieredQ TieredQ::train_model(TieredQConfig config,const tieredq_detail::Training
   tieredq_detail::DistortionTable gaussian{1};
   for (unsigned b=1;b<=tieredq_detail::widest_code_bits;++b) { c.levels_[b]=tieredq_detail::gaussian_codebooks()[b]; gaussian[b]=tieredq_detail::distortion(c.levels_[b]); }
   auto additive_gaussian=gaussian; additive_gaussian[tieredq_detail::split_code_bits]=tieredq_detail::distortion(additive);
-  if (!config.max_scan_bits) config.max_scan_bits=tieredq_detail::widest_code_bits;
-  const bool fine_possible=config.max_scan_bits>=tieredq_detail::min_fine_prefix_bits;
-  const bool fine_tiers=fine_possible && config.fine_tiers && config.max_tier_bits>config.max_scan_bits;
+  const uint32_t scan_cap=config.max_scan_bits ? config.max_scan_bits : tieredq_detail::widest_code_bits;
+  const uint32_t base_cap=std::min(scan_cap,config.max_tier_bits);
+  config.max_scan_bits=base_cap;
+  const bool fine_possible=base_cap>=tieredq_detail::min_fine_prefix_bits;
+  const bool fine_tiers=fine_possible && config.max_tier_bits>base_cap;
   tieredq_detail::AllocationModel allocation{std::vector<double>(d),std::vector<uint32_t>(d),std::vector(d,gaussian)};
   for (int j=0;j<d;++j) {
     allocation.variance[j]=eigenvalues[d-1-j];

@@ -34,7 +34,7 @@ constexpr uint32_t packed_payload_version=6,multi_manifold_payload_version=7,ext
 // This version and the LiveRows come before any of those; the untrained one lacks their training fit and is only read.
 constexpr uint32_t live_rows_payload_version=10,untrained_live_rows_payload_version=9;
 constexpr uint32_t oldest_nested_version=2,newest_nested_version=4;
-constexpr uint32_t narrowest_fine_tier_bits=8,widest_scan_bits=8;
+constexpr uint32_t widest_scan_bits=8;
 
 // TieredQNestedIVFIndex payloads (removed in #54) open with their version and tier layout.
 void reject_nested_payload(uint32_t version,uint32_t layout) {
@@ -119,7 +119,7 @@ uint32_t TieredQIVFIndex::automatic_lists(size_t rows) {
 
 uint32_t TieredQIVFIndex::automatic_scan_bits(const TieredQConfig& config) {
   if (config.max_scan_bits) return config.max_scan_bits;
-  const bool nibble=config.target_mode==TieredQIndexMode::fast && !config.fine_tiers &&
+  const bool nibble=config.target_mode==TieredQIndexMode::fast &&
                     config.code_bits<=nibble_bits_per_dimension*uint64_t(config.dimensions);
   return nibble ? nibble_scan_bits : 0;
 }
@@ -257,7 +257,6 @@ void TieredQIVFIndex::build(const float* rows,size_t count) {
 TieredQIVFIndex TieredQIVFIndex::with_external_tier(TieredQ model,uint32_t lists,uint64_t seed,uint32_t prefix_bits,
                                                     TieredQTierRows tier_rows,uint32_t max_scan_bits) {
   const auto& config=model.config();
-  if (config.fine_tiers && config.max_tier_bits<narrowest_fine_tier_bits) bad("max tier bits must be in [8, 12]");
   if (max_scan_bits>widest_scan_bits) bad("max_scan_bits must be at most 8");
   if (tier_rows!=TieredQTierRows::suffix && tier_rows!=TieredQTierRows::prefix_and_suffix) bad("invalid tier layout");
   const uint32_t prefix=prefix_bits ? prefix_bits : config.dimensions;

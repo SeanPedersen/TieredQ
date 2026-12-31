@@ -43,7 +43,7 @@ class Index {
   // exact serves a full-target model through the fast index (exact_fast_scores in the Python bindings). Full mode
   // trains without fine tiers, which only the fast index serves.
   Index(Matrix base, size_t bits, uint64_t seed, bool tieredq, bool l2, bool fast = true, size_t code_bits = 0,
-        bool native_metric = false, bool exact = false, bool fine_tiers = true)
+        bool native_metric = false, bool exact = false, uint32_t max_tier_bits = 12)
       : width_(base.shape(1)), count_(base.shape(0)) {
     if (count_ < top_k || !width_ || bits < 1 || bits > 8) throw std::invalid_argument("invalid index shape/bits");
     if (exact && !fast) throw std::invalid_argument("exact scores need the fast index");
@@ -54,7 +54,7 @@ class Index {
       if (l2 && native_metric) config.metric = tq::TieredQMetric::l2;
       config.num_centroids = std::min<size_t>(256, count_ / 2);
       config.target_mode = fast && !exact ? tq::TieredQIndexMode::fast : tq::TieredQIndexMode::full;
-      config.fine_tiers = fine_tiers && fast;
+      config.max_tier_bits = fast ? max_tier_bits : std::min<uint32_t>(max_tier_bits, 8u);
       const size_t train_count = std::min(count_, training_limit);
       std::vector<uint32_t> order(count_);
       std::iota(order.begin(), order.end(), 0);
@@ -143,7 +143,6 @@ class NestedIndex {
     std::vector<float> sample(train_count*width_);
     for (size_t i=0; i<train_count; ++i) std::copy_n(base.data()+size_t(order[i])*width_, width_, sample.data()+i*width_);
     auto config = tq::TieredQConfig::target_code_bits(uint32_t(width_), uint32_t(code_bits));
-    config.fine_tiers = true;
     const tq::TieredQIVFIndex::RowLoader rows = [&](const uint32_t* ids, size_t n, float* out) {
       for (size_t i = 0; i < n; ++i)
         std::copy_n(base.data() + size_t(ids[i]) * width_, width_, out + i * width_);
@@ -192,9 +191,9 @@ NB_MODULE(codec_native, m) {
 #endif
   m.def("set_threads", [](int n){ omp_set_dynamic(0); omp_set_num_threads(n); });
   nb::class_<Index>(m,"Index")
-    .def(nb::init<Matrix,size_t,uint64_t,bool,bool,bool,size_t,bool,bool,bool>(), nb::arg("base"), nb::arg("bits"),
+    .def(nb::init<Matrix,size_t,uint64_t,bool,bool,bool,size_t,bool,bool,uint32_t>(), nb::arg("base"), nb::arg("bits"),
          nb::arg("seed"), nb::arg("tieredq"), nb::arg("l2"), nb::arg("fast") = true, nb::arg("code_bits") = 0,
-         nb::arg("native_metric") = false, nb::arg("exact") = false, nb::arg("fine_tiers") = true,
+         nb::arg("native_metric") = false, nb::arg("exact") = false, nb::arg("max_tier_bits") = 12,
          nb::call_guard<nb::gil_scoped_release>())
     .def("diagnostics", &Index::diagnostics)
     .def_prop_ro("encode_seconds", &Index::encode_seconds)

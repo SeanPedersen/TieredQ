@@ -26,7 +26,7 @@ def test_flat_and_ivf_multi_manifold_roundtrip(metric, tmp_path):
     queries = make_manifolds(nq, d, 4, seed=13)
 
     # Flat TieredQIndex with manifolds=4
-    flat = TieredQIndex(dimensions=d, code_bits=d * 2, metric=metric, fine_tiers=False, manifolds=4)
+    flat = TieredQIndex(dimensions=d, code_bits=d * 2, metric=metric, max_tier_bits=8, manifolds=4)
     flat.add(data)
     assert len(flat) == n
     assert 2 <= flat.manifolds <= 4
@@ -43,7 +43,7 @@ def test_flat_and_ivf_multi_manifold_roundtrip(metric, tmp_path):
     # TieredQIVFIndex with lists=0 and lists=32
     for lists in (0, 32):
         ivf = TieredQIVFIndex(dimensions=d, code_bits=d * 2, lists=lists, metric=metric,
-                              fine_tiers=False, seed=5, manifolds=4)
+                              max_tier_bits=8, seed=5, manifolds=4)
         ivf.build(data)
         assert len(ivf) == n
         assert 2 <= ivf.manifolds <= 4

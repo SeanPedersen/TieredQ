@@ -156,7 +156,7 @@ class Lifecycle {
   // Unbuilt, with fixed coarse lists, so that every build of it assigns rows (and manifolds) alike.
   TieredQIVFIndex created(const Layout& layout) {
     auto config=TieredQConfig::target_code_bits(dimensions,layout.bits);
-    config.metric=layout.metric; config.manifolds=layout.manifolds; config.num_centroids=16; config.fine_tiers=false;
+    config.metric=layout.metric; config.manifolds=layout.manifolds; config.num_centroids=16; config.max_tier_bits=8;
     const auto codec=TieredQ::train(config,data_.data(),rows,0);
     auto index=layout.external ? TieredQIVFIndex::with_external_tier(codec,layout.lists) : TieredQIVFIndex(codec,layout.lists);
     if (layout.lists) {
@@ -248,7 +248,7 @@ class Lifecycle {
 void errors_test() {
   const auto data=clustered(rows,1);
   auto config=TieredQConfig::target_code_bits(dimensions,2*dimensions);
-  config.num_centroids=16; config.fine_tiers=false;
+  config.num_centroids=16; config.max_tier_bits=8;
   TieredQIVFIndex index(TieredQ::train(config,data.data(),rows,0));
   index.build(data.data(),rows);
   const auto plain=index.serialize();

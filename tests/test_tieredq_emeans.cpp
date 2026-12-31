@@ -129,7 +129,7 @@ void coarse_index_test() {
   const auto data=blobs(17);
   constexpr uint32_t ivf_lists=32;
   auto codec_config=TieredQConfig::target_code_bits(dimensions,2*dimensions);
-  codec_config.metric=TieredQMetric::l2; codec_config.fine_tiers=false;
+  codec_config.metric=TieredQMetric::l2; codec_config.max_tier_bits=8;
   TieredQIVFIndex index(TieredQ::train(codec_config,data.data(),rows,3),ivf_lists,5);
   index.set_coarse_training(TieredQCoarseTraining{4,8,3,64,2.5});
   index.build(data.data(),rows);

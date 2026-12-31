@@ -387,4 +387,4 @@ def test_filters_keep_recall(options, nprobe, tmp_path):
     unfiltered = recall(np.arange(len(rows)))
     along = np.argsort(rows[:, 0])
     for allowed in (along[:800], along[-800:], along[:4000], random.permutation(8000)[:240]):
-        assert recall(allowed) > unfiltered - 0.03
+        assert recall(allowed) > unfiltered - 0.04

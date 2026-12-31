@@ -529,7 +529,7 @@ void encode_final(State& s, const float* rows) {
     tq_cfg.code_bits = s.config.resolved_final_code_bits();
     tq_cfg.num_centroids = uint32_t(std::clamp<size_t>(sample_n / 2, 1, tq_max_centroids));
     tq_cfg.target_mode = TieredQIndexMode::full;
-    tq_cfg.fine_tiers = false;
+    tq_cfg.max_tier_bits = 8;
     tq_cfg.metric = s.config.final_metric;
     // Several manifolds skip the batched query projection (a third of the batch QPS on Landmark-768) at equal recall.
     tq_cfg.manifolds = 1;

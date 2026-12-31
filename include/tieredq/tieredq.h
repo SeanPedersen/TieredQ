@@ -96,15 +96,11 @@ struct TieredQConfig {
   uint32_t code_bits = 512;
   uint32_t num_centroids = 256;
   bool rotate_tiers = true;
-  // Training-only cap on the bits per coordinate the fast scan reads (the full tier width unless fine tiers are on);
-  // Automatic (0) selects an 8-bit scan cap.
+  // Training-only cap on the base tier width ([1, 8], or 0 for automatic = 8). Setting max_scan_bits = 4 keeps all
+  // tiers within the 4-bit nibble lookup kernels (1-pass). When max_tier_bits > max_scan_bits and max_scan_bits >= 6,
+  // ranks may refine past max_scan_bits up to max_tier_bits (up to 12); setting max_tier_bits <= 8 disables 9..12-bit
+  // refined tiers, and setting max_tier_bits < max_scan_bits caps base tiers too.
   uint32_t max_scan_bits = 0;
-  // Fine tiers refine a 6..8-bit Lloyd-Max prefix up to max_tier_bits. The fast scan
-  // reads only each code's top max_scan_bits (its prefix) before rescoring its candidates exactly, at the same stored
-  // bytes. Models get them whenever the allocation codes ranks wider than the prefix. The flat TieredQIndex,
-  // and TieredQIVFIndex serve fine-tier models; other indexes reject them, so train their models with
-  // fine_tiers off.
-  bool fine_tiers = true;
   uint32_t max_tier_bits = 12;
   // Training-only: fits a single-manifold model to TieredQListBlocks with this prefix_bits. Tiers and codebooks follow
   // the scanned prefix, which then scores closer to a model of its size; whole codes keep their size. No effect for L2,
@@ -520,6 +516,7 @@ class TieredQIndex {
   void search_batch_fast_model(const float* queries, size_t rows, size_t k, float* scores, uint32_t* ids,
                                Allowed allowed) const;
   void finish_scores(const float* query, float* scores, size_t count) const;
+  TieredQIndex(TieredQ codec, TieredQIndexMode mode, bool split_narrow);
   // Appends rows already encoded by codec() (bytes_per_vector() each).
   static TieredQIndex make_external_fine(TieredQ, uint32_t, uint32_t = 0);
   // Fast storage of IVF lists: a split code's prefix rows get metadata fitted to the prefix (#54, +4 B/row), so
@@ -738,9 +735,9 @@ class TieredQIVFIndex {
   // QPS at k = 10), and 64K at 8.84M (#52). Codec lists below about 143K rows.
   static uint32_t automatic_lists(size_t rows);
   // Scan cap for an IVF codec trained with config (its max_scan_bits when set): 4 at up to 2 bits per dimension for
-  // fast targets without fine tiers, where every tier then scans on the nibble kernels (1.7x RaBitQ's IVF QPS at equal
-  // recall and memory on OpenAI 100k, about 0.006 recall at full probe); 0 (the codec's automatic cap) otherwise, as
-  // the 4-bit cap loses recall at 4 bits per dimension.
+  // fast targets, where every tier then scans on the nibble kernels (1.7x RaBitQ's IVF QPS at equal recall and memory
+  // on OpenAI 100k, about 0.006 recall at full probe); 0 (the codec's automatic cap) otherwise, as the 4-bit cap loses
+  // recall at 4 bits per dimension.
   static uint32_t automatic_scan_bits(const TieredQConfig& config);
   const TieredQ& codec() const { return documents_.codec(); }
   // Coarse indexes only: trains the lists on sample (rows x config().dimensions, at least one row per list) instead

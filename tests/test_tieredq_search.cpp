@@ -59,7 +59,7 @@ void reject_legacy_fast_payloads_test() {
   std::vector<float> rows(documents*dimensions);
   for (auto& value:rows) value=normal(random);
   tq::TieredQConfig config{dimensions,16,4};
-  config.fine_tiers=false;
+  config.max_tier_bits=8;
   const auto codec=tq::TieredQ::train(config,rows.data(),documents);
   const auto path=std::filesystem::temp_directory_path()/("tieredq-legacy-codes-"+std::to_string(random()));
   for (uint32_t version:{2u,3u,4u,5u,6u,7u,99u}) {

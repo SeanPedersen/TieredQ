@@ -14,7 +14,7 @@ def test_rank_deficient_fp16_training(metric, seed, count):
     rows /= np.linalg.norm(rows, axis=1, keepdims=True)
     rows = rows.astype(np.float16).astype(np.float32)
     index = TieredQIndex(
-        dimensions=dimensions, code_bits=4 * dimensions, metric=metric, fine_tiers=False
+        dimensions=dimensions, code_bits=4 * dimensions, metric=metric, max_tier_bits=8
     )
     index.add(rows)
     scores, ids = index.search(rows[:2], k=10)
@@ -37,7 +37,7 @@ def test_degenerate_training_and_persistence(kind, mode, tmp_path):
     dimensions, count = 64, 32
     rng = np.random.default_rng(42)
     rows = _degenerate_rows(rng, kind, count, dimensions)
-    index = TieredQIndex(dimensions=dimensions, code_bits=4 * dimensions, mode=mode, fine_tiers=False)
+    index = TieredQIndex(dimensions=dimensions, code_bits=4 * dimensions, mode=mode, max_tier_bits=8)
     index.add(rows)
     expected = index.search(rows[:2], k=10)
     assert np.isfinite(expected[0]).all()
@@ -66,7 +66,7 @@ def test_add_after_rank_deficient_training(metric, seed, first, then):
     """#35: rows added later carry energy in directions the small training sample never varied in."""
     dimensions = 512
     rows = _unit_rows(np.random.default_rng(seed), first + then, dimensions).astype(np.float16).astype(np.float32)
-    index = TieredQIndex(dimensions=dimensions, code_bits=4 * dimensions, metric=metric, fine_tiers=False)
+    index = TieredQIndex(dimensions=dimensions, code_bits=4 * dimensions, metric=metric, max_tier_bits=8)
     index.add(rows[:first])
     index.add(rows[first:])
     scores, ids = index.search(rows[-2:], k=10)
@@ -81,7 +81,7 @@ def test_added_rows_stay_searchable_after_rank_deficient_training():
     dimensions, first, then, k = 512, 300, 300, 10
     rng = np.random.default_rng(0)
     rows, queries = _unit_rows(rng, first + then, dimensions), _unit_rows(rng, 50, dimensions)
-    index = TieredQIndex(dimensions=dimensions, code_bits=4 * dimensions, metric="cosine", fine_tiers=False)
+    index = TieredQIndex(dimensions=dimensions, code_bits=4 * dimensions, metric="cosine", max_tier_bits=8)
     index.add(rows[:first])
     index.add(rows[first:])
     assert _recall_at(index, rows, queries, k) >= minimum_recall
@@ -95,7 +95,7 @@ def test_add_after_degenerate_training(kind, metric, count):
     dimensions = 64
     rng = np.random.default_rng(42)
     rows = _degenerate_rows(rng, kind, count, dimensions)
-    index = TieredQIndex(dimensions=dimensions, code_bits=4 * dimensions, metric=metric, fine_tiers=False)
+    index = TieredQIndex(dimensions=dimensions, code_bits=4 * dimensions, metric=metric, max_tier_bits=8)
     index.add(rows)
     added = _unit_rows(rng, 200, dimensions)
     index.add(added)

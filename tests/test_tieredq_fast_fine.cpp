@@ -54,8 +54,10 @@ std::vector<float> decaying_rows(size_t count,std::mt19937& random,double decay=
 tq::TieredQ train(const std::vector<float>& data,uint32_t bits_per_dim,bool fine,
                   tq::TieredQIndexMode target=tq::TieredQIndexMode::fast,tq::TieredQMetric metric=tq::TieredQMetric::inner_product) {
   tq::TieredQConfig config{dimensions,bits_per_dim*dimensions,centroids};
-  if (target==tq::TieredQIndexMode::fast && metric!=tq::TieredQMetric::l2 && bits_per_dim<8) config.max_scan_bits=bits_per_dim;
-  config.fine_tiers=fine; config.target_mode=target; config.metric=metric;
+  const uint32_t scan_bits=target==tq::TieredQIndexMode::fast && metric!=tq::TieredQMetric::l2 && bits_per_dim<8 ? bits_per_dim : 0;
+  config.max_scan_bits=scan_bits;
+  config.max_tier_bits=fine ? 12 : (scan_bits ? scan_bits : 8);
+  config.target_mode=target; config.metric=metric;
   // Fine tiers need the 1.5 power's wide top ranks; these rows vary in norm and would default to 0.5 (#76).
   if (metric==tq::TieredQMetric::inner_product) config.allocation_power=1.5;
   return tq::TieredQ::train(config,data.data(),rows);
@@ -97,7 +99,7 @@ void tiny_wide_test() {
   std::vector<float> data(257*d);
   for (auto& value:data) value=normal(random);
   tq::TieredQConfig config{d,48,4};
-  config.fine_tiers=false;
+  config.max_tier_bits=8;
   const auto model=tq::TieredQ::train(config,data.data(),257);
   require(widest(model)>4,
           "tiny wide model skipped the nibble split");
@@ -364,7 +366,7 @@ void narrow_split_l2_test() {
   const auto probe=decaying_rows(queries,random,0.93);
   for (uint32_t manifolds:{1u,2u}) {
     tq::TieredQConfig cfg{dimensions,4u*dimensions,centroids};
-    cfg.metric=tq::TieredQMetric::l2; cfg.manifolds=manifolds; cfg.fine_tiers=true;
+    cfg.metric=tq::TieredQMetric::l2; cfg.manifolds=manifolds;
     const auto codec=tq::TieredQ::train(cfg,data.data(),rows,0);
     tq::TieredQIndex fast(codec,tq::TieredQIndexMode::fast),full(codec,tq::TieredQIndexMode::full);
     fast.add(data.data(),rows); full.add(data.data(),rows);
@@ -686,6 +688,65 @@ void lane_dots_test() {
       require(dots[lane]==fine.dot(levels,prefix_row[lane],fine_row[lane],weights.data()),"lane dots change a score");
   }
 }
+// Uniform 4-bit codes (>= 512 bits): flat TieredQIndex uses 2-pass and round-trips; TieredQIVFIndex uses 1-pass and
+// round-trips without mismatching the payload; max_tier_bits alone bounds tier widths even when < max_scan_bits.
+void narrow_four_bit_persistence_and_cap_test() {
+  constexpr uint32_t wide_d=256;
+  constexpr size_t n=2048,nq=16;
+  std::mt19937 random(97);
+  std::normal_distribution<float> normal;
+  std::vector<float> data(n*wide_d),probe(nq*wide_d);
+  for (float& v:data) v=normal(random);
+  for (float& v:probe) v=normal(random);
+
+  // max_tier_bits = 4 caps tiers to <= 4 even with automatic max_scan_bits (0).
+  {
+    auto capped=tq::TieredQConfig::target_code_bits(wide_d,wide_d*4);
+    capped.num_centroids=4; capped.max_tier_bits=4;
+    const auto codec=tq::TieredQ::train(capped,data.data(),n,0);
+    require(widest(codec)<=4 && !codec.fast_prefix_bits(),"max_tier_bits=4 did not cap base tiers");
+  }
+
+  auto cfg=tq::TieredQConfig::target_code_bits(wide_d,wide_d*4);
+  cfg.num_centroids=4; cfg.max_tier_bits=8;
+  const auto codec=tq::TieredQ::train(cfg,data.data(),n,0);
+  require(widest(codec)<=4,"expected uniform <=4-bit tiers on isotropic data");
+
+  // Flat index: 2-pass split, preserves layout and exact hits across save/load.
+  tq::TieredQIndex flat(codec,tq::TieredQIndexMode::fast);
+  flat.add(data.data(),n);
+  const auto flat_bytes=flat.serialize();
+  const auto flat_loaded=tq::TieredQIndex::deserialize(flat_bytes);
+  require(flat_loaded.bytes_per_vector()==flat.bytes_per_vector() &&
+          flat_loaded.serialize()==flat_bytes,"flat 4-bit layout changed on reload");
+  std::vector<float> f_s1(nq*k),f_s2(nq*k); std::vector<uint32_t> f_i1(nq*k),f_i2(nq*k);
+  flat.search_batch(probe.data(),nq,k,f_s1.data(),f_i1.data());
+  flat_loaded.search_batch(probe.data(),nq,k,f_s2.data(),f_i2.data());
+  require(f_i1==f_i2 && f_s1==f_s2,"flat 4-bit reload changed hits");
+
+  // IVF index: 1-pass default (no split), preserves layout and exact hits across save/load.
+  tq::TieredQIVFIndex ivf(codec,16,0);
+  ivf.build(data.data(),n);
+  const auto ivf_bytes=ivf.serialize();
+  const auto ivf_loaded=tq::TieredQIVFIndex::deserialize(ivf_bytes);
+  require(ivf.prefix_bits()==codec.config().code_bits && ivf_loaded.prefix_bits()==codec.config().code_bits &&
+          ivf_loaded.serialize()==ivf_bytes,"IVF 4-bit 1-pass layout changed on reload");
+  std::vector<float> i_s1(nq*k),i_s2(nq*k); std::vector<uint32_t> i_i1(nq*k),i_i2(nq*k);
+  ivf.search_batch(probe.data(),nq,k,8,i_s1.data(),i_i1.data());
+  ivf_loaded.search_batch(probe.data(),nq,k,8,i_s2.data(),i_i2.data());
+  require(i_i1==i_i2 && i_s1==i_s2,"IVF 4-bit 1-pass reload changed hits");
+
+  // Explicit split on IVF: 2-pass, preserves layout and exact hits across save/load.
+  tq::TieredQIVFIndex ivf_split(codec,16,0,wide_d*2);
+  ivf_split.build(data.data(),n);
+  const auto ivf_split_bytes=ivf_split.serialize();
+  const auto ivf_split_loaded=tq::TieredQIVFIndex::deserialize(ivf_split_bytes);
+  require(ivf_split.prefix_bits()<codec.config().code_bits && ivf_split_loaded.prefix_bits()==ivf_split.prefix_bits() &&
+          ivf_split_loaded.serialize()==ivf_split_bytes,"IVF 4-bit explicit split layout changed on reload");
+  ivf_split.search_batch(probe.data(),nq,k,8,i_s1.data(),i_i1.data());
+  ivf_split_loaded.search_batch(probe.data(),nq,k,8,i_s2.data(),i_i2.data());
+  require(i_i1==i_i2 && i_s1==i_s2,"IVF 4-bit explicit split reload changed hits");
+}
 } // namespace
 
 void tieredq_fast_fine_tests() {
@@ -716,5 +777,6 @@ void tieredq_fast_fine_tests() {
   high_bit_l2_monotonicity_test();
   rescoring_test(8,tq::TieredQIndexMode::fast,tq::TieredQMetric::cosine);
   narrow_split_l2_test();
+  narrow_four_bit_persistence_and_cap_test();
   flat_three_bit_split_regression_test();
 }

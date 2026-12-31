@@ -51,7 +51,7 @@ class GuardedBytes {
   size_t usable_,mapped_;
 };
 
-struct Case { const char* name; uint32_t code_bits,prefix_bits; bool fine_tiers,splits; tq::TieredQMetric metric; };
+struct Case { const char* name; uint32_t code_bits,prefix_bits; uint32_t max_tier_bits; bool splits; tq::TieredQMetric metric; };
 
 void round_trip_and_score_test(const Case& test,const tq::TieredQ& codec,size_t capacity,size_t live) {
   const std::string name=std::string(test.name)+" capacity "+std::to_string(capacity)+" live "+std::to_string(live);
@@ -258,7 +258,7 @@ void l2_ignores_prefix_training_test() {
 // Recomputes a block from the documented layout, for a prefix of one width: the block then keeps the order of its codes.
 void layout_test() {
   tq::TieredQConfig config{dimensions,4*dimensions,4};
-  config.fine_tiers=false;
+  config.max_tier_bits=8;
   const auto data=decaying_rows(training_rows,1);
   const auto codec=tq::TieredQ::train(config,data.data(),training_rows);
   const Blocks blocks(codec,dimensions/4);  // one bit of each of the leading ranks
@@ -290,7 +290,7 @@ template<class Call> void rejects(Call call,const char* message) {
 }
 
 // Blocks written with a trained model must be readable with the model loaded again. Evenly spread variance gives 4-bit
-// tiers, which the kernels scan whole; fine_tiers, which models do not save, must not split them.
+// tiers, which the kernels scan whole; list blocks must not split them before or after saving the model.
 void saved_model_layout_test() {
   constexpr uint32_t wide_dimensions=256;
   std::mt19937 random(5);
@@ -298,7 +298,7 @@ void saved_model_layout_test() {
   std::vector<float> data(training_rows*wide_dimensions);
   for (float& value:data) value=normal(random);
   tq::TieredQConfig config{wide_dimensions,wide_dimensions*4,4};
-  config.fine_tiers=false;
+  config.max_tier_bits=8;
   const auto trained=tq::TieredQ::train(config,data.data(),training_rows);
   for (const auto& tier:trained.tiers()) require(tier.bits<=4,"expected tiers the kernels scan whole");
   const auto path=std::filesystem::temp_directory_path()/("tieredq-list-blocks-"+std::to_string(getpid()));
@@ -314,16 +314,16 @@ void saved_model_layout_test() {
 void tieredq_list_blocks_tests() {
   using Metric=tq::TieredQMetric;
   const auto data=decaying_rows(training_rows,1);
-  const Case cases[]={{"2-bit",128,0,false,false,Metric::inner_product},
-                      {"2-bit cosine",128,0,false,false,Metric::cosine},
-                      {"2-bit l2",128,0,false,false,Metric::l2},
-                      {"8-bit automatic split",512,0,true,true,Metric::inner_product},
-                      {"4-bit code, 1-bit prefix",256,64,true,true,Metric::cosine},
-                      {"6-bit code, 2-bit prefix",384,128,true,true,Metric::inner_product},
-                      {"6-bit code, 2-bit prefix, l2",384,128,true,true,Metric::l2}};
+  const Case cases[]={{"2-bit",128,0,8,false,Metric::inner_product},
+                      {"2-bit cosine",128,0,8,false,Metric::cosine},
+                      {"2-bit l2",128,0,8,false,Metric::l2},
+                      {"8-bit automatic split",512,0,12,true,Metric::inner_product},
+                      {"4-bit code, 1-bit prefix",256,64,12,true,Metric::cosine},
+                      {"6-bit code, 2-bit prefix",384,128,12,true,Metric::inner_product},
+                      {"6-bit code, 2-bit prefix, l2",384,128,12,true,Metric::l2}};
   for (const auto& test:cases) {
     tq::TieredQConfig config{dimensions,test.code_bits,4};
-    config.metric=test.metric; config.fine_tiers=test.fine_tiers;
+    config.metric=test.metric; config.max_tier_bits=test.max_tier_bits;
     if (!test.splits) config.max_scan_bits=4;
     const auto codec=tq::TieredQ::train(config,data.data(),training_rows);
     for (const auto& [capacity,live]:{std::pair<size_t,size_t>{16,1},{48,37},{80,80},{256,256},{272,257},{592,585}})

@@ -35,7 +35,7 @@ std::vector<float> clustered_rows(size_t count,uint32_t noise_seed) {
 TieredQ train(const std::vector<float>& data,uint32_t code_bits,TieredQMetric metric,
               TieredQIndexMode mode=TieredQIndexMode::fast) {
   auto config=TieredQConfig::target_code_bits(dimensions,code_bits);
-  config.num_centroids=centroids; config.metric=metric; config.target_mode=mode; config.fine_tiers=false;
+  config.num_centroids=centroids; config.metric=metric; config.target_mode=mode; config.max_tier_bits=8;
   return TieredQ::train(config,data.data(),rows,seed);
 }
 TieredQIVFIndex built(const TieredQ& codec,const std::vector<float>& data) {
@@ -103,7 +103,7 @@ void prefix_coverage_test(TieredQMetric metric,uint32_t manifolds) {
   // The nibble cap keeps the standalone model to one pass, as the prefix scan is; wider tiers would rescore.
   constexpr uint32_t nibble_bits=4;
   auto narrow_config=TieredQConfig::target_code_bits(dimensions,prefix_bits);
-  narrow_config.num_centroids=centroids; narrow_config.metric=metric; narrow_config.fine_tiers=false;
+  narrow_config.num_centroids=centroids; narrow_config.metric=metric; narrow_config.max_tier_bits=nibble_bits;
   narrow_config.max_scan_bits=nibble_bits;
   const auto narrow=built(TieredQ::train(narrow_config,data.data(),rows,seed),data);
   std::vector<float> scores(probes_count*shortlist);

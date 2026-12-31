@@ -390,7 +390,7 @@ void TieredQIndex::configure_split_pieces(const std::vector<std::pair<uint32_t,u
 }
 
 TieredQIndex TieredQIndex::make_external_fine(TieredQ codec,uint32_t target,uint32_t cap) {
-  TieredQIndex result(std::move(codec),TieredQIndexMode::fast);
+  TieredQIndex result(std::move(codec),TieredQIndexMode::fast,false);
   result.external_fine_=true;
   result.split_at(target,cap);
   return result;
@@ -409,7 +409,7 @@ void TieredQIndex::split_at(uint32_t target,uint32_t cap) {
 }
 
 TieredQIndex TieredQIndex::make_list_storage(TieredQ codec,uint32_t target,uint32_t cap) {
-  TieredQIndex result(std::move(codec),TieredQIndexMode::fast);
+  TieredQIndex result(std::move(codec),TieredQIndexMode::fast,false);
   if (target && result.codec_.manifolds()==1) result.split_at(target,cap);
   result.refit_prefix();
   return result;
@@ -474,20 +474,22 @@ void TieredQIndex::score_fine_external(const TieredQQuery& weights,const uint32_
 }
 
 TieredQIndex::TieredQIndex(TieredQ codec,TieredQIndexMode mode)
+    : TieredQIndex(std::move(codec),mode,true) {}
+TieredQIndex::TieredQIndex(TieredQ codec,TieredQIndexMode mode,bool split_narrow)
     : codec_(std::move(codec)),fast_mode_(mode==TieredQIndexMode::fast) {
   if (mode!=TieredQIndexMode::fast && mode!=TieredQIndexMode::full)
     throw std::invalid_argument("TieredQ: invalid index mode");
   if (codec_.manifolds()>1) {
     const size_t active=codec_.manifolds();
     manifold_buckets_.reserve(active);
-    for (size_t m=0;m<active;++m) manifold_buckets_.emplace_back(codec_.manifold(m),mode);
+    for (size_t m=0;m<active;++m) manifold_buckets_.push_back(TieredQIndex(codec_.manifold(m),mode,split_narrow));
     manifold_sizes_.assign(active,0);
     manifold_ids_=tieredq_detail::EliasFanoLists::encode({},active);
     return;
   }
   if (!fast_mode_) return;
   const auto split_bits=tieredq_detail::FastFine::plan_split_prefix(
-      codec_.tiers_,codec_.levels_,codec_.sigma_,codec_.config(),codec_.has_query_decoder());
+      codec_.tiers_,codec_.levels_,codec_.sigma_,codec_.config(),codec_.has_query_decoder(),0,0,nullptr,split_narrow);
   if (!split_bits.empty()) {
     configure_split(split_bits);
     return;

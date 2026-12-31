@@ -90,7 +90,7 @@ class Lifecycle {
   TieredQIndex empty_index() const {
     auto config=TieredQConfig::target_code_bits(layout_.dimensions,layout_.bits);
     config.metric=layout_.metric; config.manifolds=layout_.manifolds; config.num_centroids=16;
-    config.fine_tiers=false; config.target_mode=layout_.mode;
+    config.max_tier_bits=8; config.target_mode=layout_.mode;
     return TieredQIndex(TieredQ::train(config,data_.data(),rows,0),layout_.mode);
   }
   void add(size_t first,size_t count) {

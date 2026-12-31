@@ -76,7 +76,7 @@ void test_metric_end_to_end(tq::TieredQMetric metric) {
   cfg.dimensions = uint32_t(d);
   cfg.code_bits = uint32_t(d * 2);
   cfg.metric = metric;
-  cfg.fine_tiers = false;
+  cfg.max_tier_bits = 8;
   cfg.manifolds = 4;
 
   const auto codec = tq::TieredQ::train(cfg, data.data(), n, 42);
@@ -271,7 +271,7 @@ void test_load_rss_trimmed() {
   cfg.dimensions = uint32_t(d);
   cfg.code_bits = uint32_t(d * 2);
   cfg.metric = tq::TieredQMetric::l2;
-  cfg.fine_tiers = false;
+  cfg.max_tier_bits = 8;
   cfg.manifolds = 4;
 
   const auto tmp_dir = std::filesystem::temp_directory_path();

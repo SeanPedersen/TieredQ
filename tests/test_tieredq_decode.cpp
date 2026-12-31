@@ -182,7 +182,7 @@ TieredQ train(TieredQMetric metric,uint32_t bits_per_dim,uint32_t manifolds,bool
   const auto sample=make_rows(train_rows,11,fine ? steep_decay : decay);
   auto config=TieredQConfig::target_code_bits(dimensions,dimensions*bits_per_dim);
   config.num_centroids=centroids*manifolds; config.metric=metric; config.manifolds=manifolds;
-  config.target_mode=TieredQIndexMode::full; config.fine_tiers=fine;
+  config.target_mode=TieredQIndexMode::full; config.max_tier_bits=fine ? 12 : 8;
   config.allocation_power=1.5;
   return TieredQ::train(config,sample.data(),train_rows,3);
 }

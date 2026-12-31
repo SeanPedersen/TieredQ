@@ -121,7 +121,7 @@ class NativeTests(unittest.TestCase):
         probes = base[:16] + 0.05*rng.normal(size=(16, 64)).astype(np.float32)
         truth = ground_truth(base, probes, False, 100)
         codec_native.set_threads(8)
-        for variant in (dict(), dict(fine_tiers=False), dict(exact=True)):
+        for variant in (dict(), dict(max_tier_bits=8), dict(exact=True)):
             index = codec_native.Index(base, 8, 0, True, False, True, 0, True, **variant)
             ids = np.empty((16, 100), dtype=np.uint32)
             index.search(probes, ids, 8)

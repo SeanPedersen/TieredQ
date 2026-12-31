@@ -11,13 +11,13 @@ from numpy.typing import NDArray
 class TieredQIndex:
     """Trained exhaustive in-memory vector index."""
 
-    def __init__(self, dimensions: int, code_bits: int, *, mode: str = 'fast', metric: str = 'ip', allocation_power: float | None = None, max_scan_bits: int = 0, fine_tiers: bool = True, max_tier_bits: int = 12, scale_search_stride: int = 1, manifolds: int = 0) -> None:
+    def __init__(self, dimensions: int, code_bits: int, *, mode: str = 'fast', metric: str = 'ip', allocation_power: float | None = None, max_scan_bits: int = 0, max_tier_bits: int = 12, scale_search_stride: int = 1, manifolds: int = 0) -> None:
         """
         metric is 'ip', 'cosine' or 'l2' (scores are -squared distances); allocation_power overrides the
         variance power bit allocation uses (default: 1.5 for ip/cosine, 0.5 for ip on rows of varying norm, 1 for
         l2). The 0.5 default assumes queries unlike the rows (asymmetric retrieval); pass 1.5 if they follow the
         rows. Wide tiers use a prefix of up to four bits per coordinate and exact candidate rescoring.
-        fine_tiers enables training with up to max_tier_bits (at most 12) in fast mode.
+        max_tier_bits (1..12, default 12; capped at 8 in full mode) bounds tier widths; <= 8 disables 9..12-bit refined tiers.
         scale_search_stride > 1 is a fast build: each row's scale search reads every stride-th rank of each tier
         (4: 1.7x faster encode-heavy builds for about -0.15 to -0.4 pt recall@10; not saved with the index).
         """
@@ -298,7 +298,7 @@ class TieredQIVFIndex:
     Inverted-file vector index with its codes in RAM, or a prefix in RAM and the rest in a tier on SSD.
     """
 
-    def __init__(self, dimensions: int, code_bits: int, *, lists: int | None = None, metric: str = 'ip', fine_tiers: bool | None = None, max_scan_bits: int = 0, coarse_training: TieredQCoarseTraining | None = None, router: object | None = None, seed: int = 0, scale_search_stride: int = 1, manifolds: int = 0, scan_bits: int | None = None, refine_path: str | os.PathLike | None = None, store_refine: bool = True, refine_rows: str = 'suffix', max_tier_bits: int = 12) -> None:
+    def __init__(self, dimensions: int, code_bits: int, *, lists: int | None = None, metric: str = 'ip', max_scan_bits: int = 0, coarse_training: TieredQCoarseTraining | None = None, router: object | None = None, seed: int = 0, scale_search_stride: int = 1, manifolds: int = 0, scan_bits: int | None = None, refine_path: str | os.PathLike | None = None, store_refine: bool = True, refine_rows: str = 'suffix', max_tier_bits: int = 12) -> None:
         """
         lists None (default) picks the count from the first build's rows (2K at 1M rows, 64K at 8.84M; one
         list per codec centroid below about 143K rows); lists 0 makes one list per codec centroid at no extra
@@ -306,8 +306,8 @@ class TieredQIVFIndex:
         and from TieredQRouterConfig.automatic_lists lists on with the two-level router: coarse_training and
         router (True, False or a TieredQRouterConfig) override them. metric is 'ip', 'cosine' or 'l2' (scores
         are -squared distances). Tiers wider than 4 bits per coordinate automatically split into a nibble
-        prefix of up to 4 bits and a fine suffix for exact second-pass candidate rescoring. fine_tiers
-        trains codes up to max_tier_bits (12) wide (None: only when the refine rows are kept outside the index). max_scan_bits caps scan width (0: automatic).
+        prefix of up to 4 bits and a fine suffix for exact second-pass candidate rescoring. max_tier_bits
+        (1..12, default 12) bounds tier widths; <= 8 disables 9..12-bit refined tiers. max_scan_bits caps base tier width (0: automatic).
         train_lists, set_lists and set_coarse_training before the first build need an explicit lists. seed
         seeds the list sample and training (the partition alone moves recall@10 by up to 0.0045 at 8.84M).
         scale_search_stride > 1 is a fast build: each row's scale search reads every stride-th rank of each tier

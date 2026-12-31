@@ -209,7 +209,8 @@ struct FastFine {
                                                  const TieredQConfig& config,
                                                  bool has_query_decoder,uint32_t target_prefix_bits=0,
                                                  uint32_t max_prefix_width=0,
-                                                 std::vector<SplitPiece>* pieces=nullptr) {
+                                                 std::vector<SplitPiece>* pieces=nullptr,
+                                                 bool split_narrow=true) {
     if (model_tiers.empty()) return {};
     uint64_t realized=0;
     for (const auto& t:model_tiers) realized+=uint64_t(t.dimensions)*t.bits;
@@ -217,7 +218,7 @@ struct FastFine {
     const bool needs_lookup=!fast_lookup_supported(model_tiers);
     const uint32_t model_dims=uint32_t(config.dimensions+(config.metric==TieredQMetric::l2 ? 1 : 0));
     if (!target_prefix_bits && !needs_lookup) {
-      if (!config.fine_tiers || config.target_mode==TieredQIndexMode::full || has_query_decoder) return {};
+      if (!split_narrow || has_query_decoder) return {};
       if (sigma.size()<16 || config.code_bits<64) return {};
       if (config.code_bits<512u || config.code_bits<=2*model_dims) return {};
     }

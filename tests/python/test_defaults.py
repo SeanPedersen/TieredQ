@@ -96,7 +96,7 @@ def test_nested_defaults_and_round_trip(tmp_path):
     np.testing.assert_array_equal(loaded.search(probes, k=10, nprobe=8)[1], defaulted[1])
 
     explicit = external(4 * DIMENSIONS, dict(rows=rows), scan_bits=2 * DIMENSIONS, lists=32,
-                        refine_rows="prefix_and_suffix", fine_tiers=False)
+                        refine_rows="prefix_and_suffix", max_tier_bits=8)
     assert explicit.refine_rows == "prefix_and_suffix" and explicit.lists == 32
     assert 0 < explicit.scan_bits <= 2 * DIMENSIONS and explicit.code_bits <= 4 * DIMENSIONS
 

@@ -168,7 +168,7 @@ void full_mode_allocation() {
   std::vector<float> sample(2*d*d,0);
   for(unsigned i=0;i<d;++i) { sample[i*d+i]=1; sample[(d+i)*d+i]=-1; }
   for (uint32_t code_bits:{3*d,2*d+1}) {
-    TieredQConfig config{d,code_bits,1,false}; config.target_mode=tq::TieredQIndexMode::full; config.fine_tiers=false;
+    TieredQConfig config{d,code_bits,1,false}; config.target_mode=tq::TieredQIndexMode::full; config.max_tier_bits=8;
     auto codec=TieredQ::train(config,sample.data(),2*d);
     uint32_t stored=0,three=0;
     for (const auto& tier:codec.tiers()) { stored+=tier.dimensions*tier.bits; if (tier.bits==3) three+=tier.dimensions; }
@@ -244,7 +244,7 @@ void fast_scan_test(unsigned code_bits=384,unsigned max_scan_bits=8) {
   for(auto& v:sample) v=normal(rng); for(auto& v:docs) v=normal(rng); for(auto& v:query) v=normal(rng);
   TieredQConfig config{d,code_bits,16,false,max_scan_bits};
   config.target_mode=tq::TieredQIndexMode::full;
-  config.fine_tiers=false;
+  config.max_tier_bits=8;
   auto codec=TieredQ::train(config,sample.data(),512);
   const bool wide=code_bits>4*d;
   TieredQIndex index(codec,tq::TieredQIndexMode::full); index.add(docs.data(),n);

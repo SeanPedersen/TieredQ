@@ -23,7 +23,7 @@ def assert_same(actual, expected):
 @pytest.mark.parametrize("code_bits", [DIMENSIONS, DIMENSIONS * 8])
 def test_fast_only_search_storage_append_and_roundtrip(code_bits, tmp_path):
     rows = np.random.default_rng(13).normal(size=(INITIAL_ROWS * 2, DIMENSIONS)).astype(np.float32)
-    fast = TieredQIndex(DIMENSIONS, code_bits, mode="fast", fine_tiers=False)
+    fast = TieredQIndex(DIMENSIONS, code_bits, mode="fast", max_tier_bits=8)
     exact = TieredQIndex(dimensions=DIMENSIONS, code_bits=code_bits, mode="full")
     assert fast.mode == "fast" and exact.mode == "full"
     assert fast.storage_bytes == 0
@@ -116,7 +116,7 @@ def check_wide_split(code_bits, metric, tmp_path):
     import struct
 
     rows = np.random.default_rng(37).normal(size=(INITIAL_ROWS, DIMENSIONS)).astype(np.float32)
-    index = TieredQIndex(DIMENSIONS, code_bits, metric=metric, mode="fast", fine_tiers=False)
+    index = TieredQIndex(DIMENSIONS, code_bits, metric=metric, mode="fast", max_tier_bits=8)
     index.add(rows)
     path = tmp_path / "index.tq"
     index.save(str(path))
@@ -170,7 +170,7 @@ def test_rejects_malformed_fast_only_files(tmp_path, corruption):
     import struct
 
     rows = np.random.default_rng(41).normal(size=(INITIAL_ROWS, DIMENSIONS)).astype(np.float32)
-    index = TieredQIndex(dimensions=DIMENSIONS, code_bits=3 * DIMENSIONS, mode="fast", max_scan_bits=4, fine_tiers=False)
+    index = TieredQIndex(dimensions=DIMENSIONS, code_bits=3 * DIMENSIONS, mode="fast", max_scan_bits=4)
     index.add(rows)
     path = tmp_path / "index.tq"
     index.save(str(path))

@@ -17,10 +17,11 @@ def steep_rows(count, seed):
     return (rng.normal(size=(count, DIMENSIONS)) * DECAY ** np.arange(DIMENSIONS)).astype(np.float32)
 
 
-@pytest.mark.parametrize("value", ["auto", "on", "off"])
-def test_fine_tiers_takes_a_bool(value):
+def test_fine_tiers_kwarg_is_removed():
     with pytest.raises(TypeError):
-        TieredQIndex(DIMENSIONS, BITS_PER_DIM * DIMENSIONS, fine_tiers=value)
+        TieredQIndex(DIMENSIONS, BITS_PER_DIM * DIMENSIONS, fine_tiers=True)
+    with pytest.raises(TypeError):
+        TieredQIndex(DIMENSIONS, BITS_PER_DIM * DIMENSIONS, fine_tiers=False)
 
 
 @pytest.mark.parametrize("options", [{"max_scan_bits": 9}, {"max_tier_bits": 13}, {"max_tier_bits": 0}])
@@ -34,7 +35,7 @@ def test_fine_tiers_search_and_round_trip(tmp_path, scan_bits):
     rate = scan_bits or BITS_PER_DIM
     prefix = scan_bits or LLOYD_MAX_PREFIX_BITS
     vectors, queries = steep_rows(ROWS, 26), steep_rows(QUERIES, 27)
-    plain = TieredQIndex(DIMENSIONS, rate * DIMENSIONS, max_scan_bits=scan_bits, fine_tiers=False)
+    plain = TieredQIndex(DIMENSIONS, rate * DIMENSIONS, max_scan_bits=scan_bits, max_tier_bits=prefix)
     fine = TieredQIndex(DIMENSIONS, rate * DIMENSIONS, max_scan_bits=scan_bits)
     plain.add(vectors)
     fine.add(vectors)
@@ -51,8 +52,8 @@ def test_fine_tiers_search_and_round_trip(tmp_path, scan_bits):
         np.testing.assert_array_equal(actual, reference)
 
 
-def test_full_mode_ignores_fine_tiers():
-    index = TieredQIndex(DIMENSIONS, BITS_PER_DIM * DIMENSIONS, mode="full", fine_tiers=True)
+def test_full_mode_caps_max_tier_bits():
+    index = TieredQIndex(DIMENSIONS, BITS_PER_DIM * DIMENSIONS, mode="full", max_tier_bits=12)
     index.add(steep_rows(ROWS, 26))
     assert index.fast_prefix_bits == 0
 

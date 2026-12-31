@@ -37,7 +37,7 @@ void bind_ivf(nb::module_& module) {
       "Inverted-file vector index with its codes in RAM, or a prefix in RAM and the rest in a tier on SSD.");
   index
       .def("__init__", [](PythonIVFIndex* self, uint32_t dimensions, uint32_t code_bits, std::optional<uint32_t> lists,
-                          const std::string& metric, std::optional<bool> fine_tiers, uint32_t max_scan_bits,
+                          const std::string& metric, uint32_t max_scan_bits,
                           std::optional<tq::TieredQCoarseTraining> coarse_training, nb::handle router, uint64_t seed,
                           uint32_t scale_search_stride, uint32_t manifolds, std::optional<uint32_t> scan_bits,
                           const std::optional<std::filesystem::path>& refine_path, bool store_refine,
@@ -45,10 +45,10 @@ void bind_ivf(nb::module_& module) {
         if (refine_path && !store_refine) throw std::invalid_argument("refine_path needs store_refine=True");
         TierChoice choice{refine_path || !store_refine, scan_bits.value_or(0), parse_tier_rows(refine_rows), max_tier_bits};
         if (refine_path) choice.path = refine_path->string();
-        new (self) PythonIVFIndex(dimensions, code_bits, lists, metric, fine_tiers.value_or(choice.external),
+        new (self) PythonIVFIndex(dimensions, code_bits, lists, metric,
                                   max_scan_bits, coarse_training, parse_router(router), seed, scale_search_stride,
                                   manifolds, choice);
-      }, "dimensions"_a, "code_bits"_a, nb::kw_only(), "lists"_a = nb::none(), "metric"_a = "ip", "fine_tiers"_a = nb::none(),
+      }, "dimensions"_a, "code_bits"_a, nb::kw_only(), "lists"_a = nb::none(), "metric"_a = "ip",
            "max_scan_bits"_a = 0, "coarse_training"_a = nb::none(),
            "router"_a = nb::none(), "seed"_a = training_seed, "scale_search_stride"_a = 1, "manifolds"_a = 0,
            "scan_bits"_a = nb::none(), "refine_path"_a = nb::none(), "store_refine"_a = true,
@@ -59,8 +59,8 @@ void bind_ivf(nb::module_& module) {
            "and from TieredQRouterConfig.automatic_lists lists on with the two-level router: coarse_training and\n"
            "router (True, False or a TieredQRouterConfig) override them. metric is 'ip', 'cosine' or 'l2' (scores\n"
            "are -squared distances). Tiers wider than 4 bits per coordinate automatically split into a nibble\n"
-           "prefix of up to 4 bits and a fine suffix for exact second-pass candidate rescoring. fine_tiers\n"
-           "trains codes up to max_tier_bits (12) wide (None: only when the refine rows are kept outside the index). max_scan_bits caps scan width (0: automatic).\n"
+           "prefix of up to 4 bits and a fine suffix for exact second-pass candidate rescoring. max_tier_bits\n"
+           "(1..12, default 12) bounds tier widths; <= 8 disables 9..12-bit refined tiers. max_scan_bits caps base tier width (0: automatic).\n"
            "train_lists, set_lists and set_coarse_training before the first build need an explicit lists. seed\n"
            "seeds the list sample and training (the partition alone moves recall@10 by up to 0.0045 at 8.84M).\n"
            "scale_search_stride > 1 is a fast build: each row's scale search reads every stride-th rank of each tier\n"

@@ -33,8 +33,13 @@ template<class Reader> void TieredQIndex::read_fast_payload(Reader& reader,size_
     }
     configure_split_pieces(pieces);
     target_prefix_bits_=prefix_code_bits();
-  } else if (has_fine!=bool(fine_tiers_)) {
-    bad("fast payload fine-tier mismatch");
+  } else if (!has_fine) {
+    fine_tiers_.reset();
+  } else if (!fine_tiers_) {
+    const auto split_bits=FastFine::plan_split_prefix(
+        codec_.tiers_,codec_.levels_,codec_.sigma_,codec_.config(),codec_.has_query_decoder(),0,0,nullptr,true);
+    if (split_bits.empty()) bad("fast payload fine-tier mismatch");
+    configure_split(split_bits);
   }
   if (fine_tiers_ && fine_tiers_->refitted!=(refitted || external_fine_)) {
     auto split=std::make_shared<FastFine>(*fine_tiers_);

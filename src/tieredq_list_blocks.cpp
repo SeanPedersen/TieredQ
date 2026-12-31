@@ -106,11 +106,8 @@ TieredQListBlocks::TieredQListBlocks(const TieredQ& codec,uint32_t prefix_bits) 
       plan=plan_list_prefix(codec_.tiers_,tier_variances(codec_.tiers_,codec_.sigma_),codec_.levels_,codec_.config_,prefix_bits);
     if (plan.books.empty()) bad("prefix_bits must leave a prefix and a suffix of the code");
   } else {
-    // Models do not save fine_tiers, so a layout that followed it would change when the model is loaded again.
-    TieredQConfig config=codec_.config_;
-    config.fine_tiers=false;
-    const auto widths=FastFine::plan_split_prefix(codec_.tiers_,codec_.levels_,codec_.sigma_,config,
-                                                  codec_.has_query_decoder());
+    const auto widths=FastFine::plan_split_prefix(codec_.tiers_,codec_.levels_,codec_.sigma_,codec_.config_,
+                                                  codec_.has_query_decoder(),0,0,nullptr,false);
     for (size_t i=0;i<widths.size();++i) plan.pieces.push_back({uint32_t(i),codec_.tiers_[i].dimensions,widths[i]});
   }
   if (!plan.pieces.empty()) {

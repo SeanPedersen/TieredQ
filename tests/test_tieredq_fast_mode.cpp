@@ -20,7 +20,7 @@ void ownership_test(uint32_t bits) {
   for (auto& value:training) value=normal(random);
   for (auto& value:data) value=normal(random);
   tq::TieredQConfig config{dimensions,bits,centroids,false};
-  config.fine_tiers=false;
+  config.max_tier_bits=8;
   if (bits==48) config.target_mode=tq::TieredQIndexMode::full;
   auto codec=tq::TieredQ::train(config,training.data(),training_rows);
   tq::TieredQIndex index(codec);
@@ -109,7 +109,7 @@ void chunked_add_test(uint32_t bits_per_dimension) {
   for (auto& value:data) value=normal(random);
   for (auto& value:probes) value=normal(random);
   tq::TieredQConfig config{dimensions,bits_per_dimension*dimensions,centroids,false};
-  config.fine_tiers=false;
+  config.max_tier_bits=8;
   const auto codec=tq::TieredQ::train(config,training.data(),training_rows);
   tq::TieredQIndex chunked(codec),bulk(codec,tq::TieredQIndexMode::full);
   chunked.add(data.data(),rows);
@@ -182,7 +182,7 @@ void append_after_load_test() {
   std::vector<float> data(training_rows*dimensions);
   for (auto& value:data) value=normal(random);
   tq::TieredQConfig config=tq::TieredQConfig::target_code_bits(dimensions,dimensions);
-  config.num_centroids=centroids;config.fine_tiers=false;
+  config.num_centroids=centroids;config.max_tier_bits=8;
   tq::TieredQIndex index(tq::TieredQ::train(config,data.data(),training_rows));
   index.add(data.data(),first_rows);
   const auto path=std::filesystem::temp_directory_path()/("tieredq-append-after-load-"+std::to_string(getpid()));

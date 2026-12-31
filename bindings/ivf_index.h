@@ -57,13 +57,12 @@ class PythonIVFIndex {
   }
   // lists unset: TieredQIVFIndex::automatic_lists() of the first build's rows.
   PythonIVFIndex(uint32_t dimensions, uint32_t code_bits, std::optional<uint32_t> lists, const std::string& metric,
-                 bool fine_tiers, uint32_t max_scan_bits,
+                 uint32_t max_scan_bits,
                  std::optional<tq::TieredQCoarseTraining> training, RouterChoice router, uint64_t seed,
                  uint32_t scale_search_stride, uint32_t manifolds, TierChoice tier)
       : config_(tq::TieredQConfig::target_code_bits(dimensions, code_bits)), lists_(lists), router_(router),
         tier_(tier), seed_(seed) {
     config_.metric = parse_metric(metric);
-    config_.fine_tiers = fine_tiers;
     config_.max_tier_bits = tier.max_tier_bits;
     // A split code trains without the scan cap: only its prefix is scanned, and an external tier caps that itself.
     if (!tier.external) config_.max_scan_bits = max_scan_bits;
