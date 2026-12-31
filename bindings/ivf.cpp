@@ -55,7 +55,7 @@ void bind_ivf(nb::module_& module) {
            "refine_rows"_a = "suffix", "max_tier_bits"_a = 12,
            "lists None (default) picks the count from the first build's rows (2K at 1M rows, 64K at 8.84M; one\n"
            "list per codec centroid below about 143K rows); lists 0 makes one list per codec centroid at no extra\n"
-           "storage; otherwise a coarse quantizer with that many lists is trained, by default as TieredQCoarseTraining.automatic(lists) (fast from 8,192 lists),\n"
+           "storage; otherwise a coarse quantizer with that many lists is trained, by default as TieredQCoarseTraining.automatic(lists) (grouped from 1,024 lists),\n"
            "and from TieredQRouterConfig.automatic_lists lists on with the two-level router: coarse_training and\n"
            "router (True, False or a TieredQRouterConfig) override them. metric is 'ip', 'cosine' or 'l2' (scores\n"
            "are -squared distances). Tiers wider than 4 bits per coordinate automatically split into a nibble\n"

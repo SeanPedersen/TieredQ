@@ -206,7 +206,7 @@ class TieredQCoarseTraining:
     @staticmethod
     def automatic(lists: int) -> TieredQCoarseTraining:
         """
-        The training an index with this many lists uses by default: e-means, restricted from fast_lists lists on.
+        The training an index with this many lists uses by default: e-means, with grouped assignment from grouped_lists lists on.
         """
 
     @staticmethod
@@ -214,6 +214,9 @@ class TieredQCoarseTraining:
         """
         The Lloyd recipe automatic() replaced (#45): fast from fast_lists lists on, else exact.
         """
+
+    grouped_lists: Final[int] = ...
+    """(arg: object, /) -> int"""
 
     fast_lists: Final[int] = ...
     """(arg: object, /) -> int"""
@@ -302,7 +305,7 @@ class TieredQIVFIndex:
         """
         lists None (default) picks the count from the first build's rows (2K at 1M rows, 64K at 8.84M; one
         list per codec centroid below about 143K rows); lists 0 makes one list per codec centroid at no extra
-        storage; otherwise a coarse quantizer with that many lists is trained, by default as TieredQCoarseTraining.automatic(lists) (fast from 8,192 lists),
+        storage; otherwise a coarse quantizer with that many lists is trained, by default as TieredQCoarseTraining.automatic(lists) (grouped from 1,024 lists),
         and from TieredQRouterConfig.automatic_lists lists on with the two-level router: coarse_training and
         router (True, False or a TieredQRouterConfig) override them. metric is 'ip', 'cosine' or 'l2' (scores
         are -squared distances). Tiers wider than 4 bits per coordinate automatically split into a nibble

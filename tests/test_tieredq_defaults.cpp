@@ -64,7 +64,10 @@ void scan_cap_test() {
 
 void coarse_training_threshold_test() {
   const TieredQCoarseTraining exact{20,0,16,256,2.5},fast{4,256,16,256,2.0,4},bounded{4,256,16,256,2.0,4,224};
-  require(same(TieredQCoarseTraining::automatic(TieredQCoarseTraining::fast_lists-1),exact),"few lists train exactly");
+  const TieredQCoarseTraining grouped{20,32,6,256,2.5},grouped_4k{20,64,6,256,2.5};
+  require(same(TieredQCoarseTraining::automatic(TieredQCoarseTraining::grouped_lists-1),exact),"few lists train exactly");
+  require(same(TieredQCoarseTraining::automatic(TieredQCoarseTraining::grouped_lists),grouped),"grouped_lists lists train ungrouped");
+  require(TieredQCoarseTraining::automatic(TieredQCoarseTraining::fast_lists-1).assignment_supers==91,"supers are not sqrt(lists)");
   require(same(TieredQCoarseTraining::automatic(TieredQCoarseTraining::fast_lists),fast),"many lists train fast");
   require(same(TieredQCoarseTraining::lloyd(TieredQCoarseTraining::fast_lists-1),TieredQCoarseTraining{}),"exact Lloyd");
   require(same(TieredQCoarseTraining::lloyd(TieredQCoarseTraining::fast_lists),{4,256,16,40}),"fast Lloyd");
@@ -78,7 +81,7 @@ void coarse_training_threshold_test() {
   many.set_coarse_training(chosen);
   require(same(many.coarse_training(),chosen),"an explicit coarse training overrides the automatic one");
   TieredQIVFIndex few(codec(data),TieredQCoarseTraining::fast_lists/2);
-  require(same(few.coarse_training(),exact),"a few-list index trains exactly");
+  require(same(few.coarse_training(),grouped_4k),"a 4K-list index does not group its lists");
   bool rejected=false;
   try { TieredQCoarseTraining{4,0,16,0}.validate(); } catch (const std::runtime_error&) { rejected=true; }
   require(rejected,"a list-training sample of no rows per list is accepted");

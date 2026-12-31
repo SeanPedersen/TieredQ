@@ -115,6 +115,13 @@ void project_rows(const State& s, const Projector& projector, size_t count, Held
   }
 }
 
+TieredQCoarseTraining coarse_training(const State& s) {
+  TieredQCoarseTraining training;
+  training.sample_rows_per_list = s.config.sample_rows_per_list;
+  training.emeans_epochs = s.config.coarse_epochs;
+  return tqd::grouped_training(training, s.lists);
+}
+
 // Coarse e-means on a seeded sample of the projected rows: copied from held, or, when held is null, from the sample
 // projected once (sample rows x pca_dims, well below the final store).
 tqd::CoarseQuantizer train_coarse(const State& s, const Projector& projector, const HeldProjections* held,
@@ -143,11 +150,7 @@ tqd::CoarseQuantizer train_coarse(const State& s, const Projector& projector, co
         std::copy_n(sample_z.data() + size_t(positions[i]) * pca, pca, out + i * pca);
     });
   };
-  TieredQCoarseTraining training;
-  training.assignment_supers = 0;
-  training.sample_rows_per_list = s.config.sample_rows_per_list;
-  training.emeans_epochs = s.config.coarse_epochs;
-  return tqd::train_coarse_rows(source, sample, pca, s.lists, s.config.seed, training);
+  return tqd::train_coarse_rows(source, sample, pca, s.lists, s.config.seed, coarse_training(s));
 }
 
 // Every row's coarse list. float16 rows are decoded slab by slab; without held rows, rows are re-projected slab by
@@ -155,7 +158,7 @@ tqd::CoarseQuantizer train_coarse(const State& s, const Projector& projector, co
 std::vector<uint32_t> assign_lists(const State& s, const tqd::CoarseQuantizer& coarse, const Projector& projector,
                                    const HeldProjections* held, size_t count, std::vector<float>& outside2) {
   std::vector<uint32_t> assignment(count);
-  const tqd::BlasAssigner assigner(coarse);
+  const tqd::ListAssigner assigner(coarse, coarse_training(s), s.config.seed);
   if (held && !held->half()) {
     assigner.assign(held->f32(), count, assignment.data());
     return assignment;

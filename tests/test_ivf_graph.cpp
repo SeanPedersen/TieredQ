@@ -373,6 +373,31 @@ void padding_and_validation() {
   require(rejects([&] { index.search_params(0.0); }), "effort must be positive");
 }
 
+// From TieredQCoarseTraining::grouped_lists coarse lists on, rows are assigned through groups of lists: recall stays
+// near that of the exact assignment one list below the threshold, and builds stay deterministic.
+void grouped_coarse_lists_keep_recall() {
+  constexpr size_t dims = 64, rows = 12000, queries = 200;
+  constexpr double max_recall_loss = 0.03;
+  const auto data = clustered_rows(rows, dims, 31), query = clustered_rows(queries, dims, 32);
+  const auto truth = brute_force(data, query, dims);
+  for (const auto projections : {IVFGraphProjections::fp32, IVFGraphProjections::fp16, IVFGraphProjections::stream}) {
+    IVFGraphConfig config;
+    config.dimensions = dims;
+    config.fine_per_coarse = 4;
+    config.graph_k = 0;
+    config.projections = projections;
+    const auto recall_at = [&](uint32_t lists) {
+      config.coarse_lists = lists;
+      const auto index = IVFGraphIndex::build(config, data.data(), rows);
+      return recall(run(index, query, index.search_params(4.0)).ids, truth);
+    };
+    const double exact = recall_at(TieredQCoarseTraining::grouped_lists - 1);
+    const double grouped = recall_at(TieredQCoarseTraining::grouped_lists);
+    require_recall(grouped, exact - max_recall_loss, "recall@10 with grouped coarse lists");
+    require(recall_at(TieredQCoarseTraining::grouped_lists) == grouped, "grouped builds are deterministic");
+  }
+}
+
 std::vector<float> normalize_rows(std::vector<float> rows, size_t dims) {
   const size_t n = rows.size() / dims;
   for (size_t i = 0; i < n; ++i) {
@@ -650,6 +675,7 @@ int main(int argc, char** argv) {
     high_dims_nav_walk();
     serialization_and_determinism();
     padding_and_validation();
+    grouped_coarse_lists_keep_recall();
     pooled_engines_keep_results();
     deferred_centroids_match_query_weights();
     tieredq_rejects_non_finite_queries();

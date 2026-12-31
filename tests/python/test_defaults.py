@@ -12,6 +12,8 @@ FAST_TRAINING = TieredQCoarseTraining(iterations=4, assignment_supers=256, assig
 BOUNDED_TRAINING = TieredQCoarseTraining(iterations=4, assignment_supers=256, assignment_probes=16, sample_rows_per_list=256,
                                          emeans_epochs=2.0, emeans_probes=4, assignment_bound_dimensions=224)
 EXACT_TRAINING = TieredQCoarseTraining(sample_rows_per_list=256, emeans_epochs=2.5)
+GROUPED_TRAINING = TieredQCoarseTraining(assignment_supers=32, assignment_probes=6, sample_rows_per_list=256,
+                                         emeans_epochs=2.5)
 FAST_LLOYD = TieredQCoarseTraining(iterations=4, assignment_supers=256, assignment_probes=16, sample_rows_per_list=40)
 MANY_LISTS = TieredQRouterConfig.automatic_lists
 
@@ -102,7 +104,9 @@ def test_nested_defaults_and_round_trip(tmp_path):
 
 
 def test_coarse_training_switches_at_the_threshold():
-    assert TieredQCoarseTraining.automatic(TieredQCoarseTraining.fast_lists - 1) == EXACT_TRAINING
+    assert TieredQCoarseTraining.automatic(TieredQCoarseTraining.grouped_lists - 1) == EXACT_TRAINING
+    assert TieredQCoarseTraining.automatic(TieredQCoarseTraining.grouped_lists) == GROUPED_TRAINING
+    assert TieredQCoarseTraining.automatic(TieredQCoarseTraining.fast_lists - 1).assignment_supers == 91
     assert TieredQCoarseTraining.automatic(TieredQCoarseTraining.fast_lists) == FAST_TRAINING
     assert TieredQCoarseTraining.lloyd(TieredQCoarseTraining.fast_lists - 1) == TieredQCoarseTraining()
     assert TieredQCoarseTraining.lloyd(TieredQCoarseTraining.fast_lists) == FAST_LLOYD

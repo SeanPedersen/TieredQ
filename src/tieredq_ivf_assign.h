@@ -13,6 +13,7 @@
 #include "tieredq_ivf_bound.h"
 #include "tieredq_ivf_coarse.h"
 #include "tieredq_train_linalg.h"
+#include <cmath>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -262,6 +263,15 @@ class RestrictedAssigner {
   // where a row spans d / 32 (gathering columns made the bounded assignment slower than the unbounded one).
   std::vector<std::vector<uint16_t>> member_halves_;
 };
+
+// Restricts training's batch and final assignment to sqrt(lists) supers where that beats exact assignment.
+inline TieredQCoarseTraining grouped_training(TieredQCoarseTraining training,size_t lists) {
+  constexpr uint32_t grouped_probes=6;
+  if (lists<TieredQCoarseTraining::grouped_lists) return training;
+  training.assignment_supers=uint32_t(std::lround(std::sqrt(double(lists))));
+  training.assignment_probes=grouped_probes;
+  return training;
+}
 
 // Labels rows with the coarse quantizer's nearest list: exactly (BLAS), or restricted when training sets supers.
 class ListAssigner {

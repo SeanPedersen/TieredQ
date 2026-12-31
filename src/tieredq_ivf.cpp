@@ -49,8 +49,9 @@ static_assert(ivf_scan_chunk%fast_list_alignment==0 && ivf_scan_chunk%selection_
 // Coarse training sample: at least the codec's sample size (and the training's rows per list).
 constexpr size_t coarse_minimum_sample=32768;
 constexpr uint64_t coarse_sample_salt=0x9e3779b97f4a7c15ULL;
-// TieredQCoarseTraining::automatic (e-means) and ::lloyd recipes: exact below fast_lists lists, restricted from there.
-constexpr TieredQCoarseTraining exact_emeans_training{20,0,16,256,2.5};
+// TieredQCoarseTraining::automatic (e-means) and ::lloyd recipes. Below fast_lists lists, e-means groups
+// from grouped_lists lists on (grouped_training) and Lloyd is exact; from fast_lists on, both are restricted.
+constexpr TieredQCoarseTraining small_emeans_training{20,0,16,256,2.5};
 constexpr uint32_t fast_bound_dimensions=224;
 constexpr TieredQCoarseTraining fast_emeans_training{4,256,16,256,2.0,4};
 constexpr TieredQCoarseTraining fast_lloyd_training{4,256,16,40};
@@ -131,7 +132,8 @@ static TieredQCoarseTraining bounded(TieredQCoarseTraining training,size_t lists
 }
 
 TieredQCoarseTraining TieredQCoarseTraining::automatic(size_t lists) {
-  return lists>=fast_lists ? bounded(fast_emeans_training,lists) : exact_emeans_training;
+  return lists>=fast_lists ? bounded(fast_emeans_training,lists)
+                           : tieredq_detail::grouped_training(small_emeans_training,lists);
 }
 
 TieredQCoarseTraining TieredQCoarseTraining::lloyd(size_t lists) {

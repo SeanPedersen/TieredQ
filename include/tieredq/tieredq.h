@@ -649,7 +649,10 @@ struct TieredQCoarseTraining {
   // slowed assignment at 8K lists (4.6 -> 7.6 s, ~512 candidates) and 32K (8.8 -> 11.9 s, ~2K). 0 scores every
   // member in full.
   uint32_t assignment_bound_dimensions = 0;
-  // Restricted assignment from this many lists on (both recipes below).
+  // automatic() groups the lists into round(sqrt(lists)) supers and probes 6 of them from this many lists on, as do the
+  // coarse lists of IVFGraphIndex. At 512 lists grouping only breaks even with exact assignment.
+  static constexpr uint32_t grouped_lists = 1024;
+  // The large-index recipes below, with 256 supers, from this many lists on.
   static constexpr uint32_t fast_lists = 8192;
   // The final assignment bounds on 224 dimensions from this many lists on (both recipes).
   static constexpr uint32_t bounded_lists = 65536;
@@ -657,8 +660,9 @@ struct TieredQCoarseTraining {
   // probing 4 of 256 supers, the final assignment 16. On Qwen/MS MARCO 8.84M x 1024 (64K lists, the #52 shipping
   // build) against lloyd(): build 179 vs 203 s, peak build RSS 15.4 vs 20.9 GB, recall@10 +0.003-0.009 at equal p50
   // latency (nprobe 96-1024), same serving RAM. From bounded_lists the final assignment bounds on 224 dimensions. Below:
-  // exact e-means, 2.5 epochs over 256 rows per list (1M, 2,048 lists: training 5.9 vs 12.5 s, recall@10 at equal
-  // rows scanned equal or higher).
+  // e-means, 2.5 epochs over 256 rows per list, grouped from grouped_lists lists on and exact below. Against exact
+  // assignment, grouping cut training, assignment and encoding by 47-61% on SIFT-1M (2,048 lists) and 22-34% on
+  // landmark-nomic-760k (1,024 lists), 3 seeds each, for at most 0.0024 recall@10 from nprobe 16 on (0.0044 at 8).
   static TieredQCoarseTraining automatic(size_t lists);
   // Lloyd. From fast_lists lists on: 4 iterations on 40 rows per list (Faiss's budget) with 256 x 16 restricted
   // assignment (#52: within 0.002 recall@10 of exact Lloyd at 8K-32K lists on Qwen 1M, 25-43x faster); exact below.

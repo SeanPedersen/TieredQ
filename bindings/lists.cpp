@@ -34,9 +34,10 @@ void bind_lists(nb::module_& module) {
       .def_rw("emeans_probes", &Training::emeans_probes)
       .def_rw("assignment_bound_dimensions", &Training::assignment_bound_dimensions)
       .def_static("automatic", &Training::automatic, "lists"_a,
-                  "The training an index with this many lists uses by default: e-means, restricted from fast_lists lists on.")
+                  "The training an index with this many lists uses by default: e-means, with grouped assignment from grouped_lists lists on.")
       .def_static("lloyd", &Training::lloyd, "lists"_a,
                   "The Lloyd recipe automatic() replaced (#45): fast from fast_lists lists on, else exact.")
+      .def_ro_static("grouped_lists", &Training::grouped_lists)
       .def_ro_static("fast_lists", &Training::fast_lists)
       .def_ro_static("bounded_lists", &Training::bounded_lists)
       .def("__eq__", [](const Training& a, const Training& b) {
